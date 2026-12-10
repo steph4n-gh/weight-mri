@@ -1,0 +1,902 @@
+{
+  "qwen3_8b": {
+    "cohort": "Qwen3-8B (36-layer Hybrid Reasoning 8B)",
+    "keys": [
+      "model.layers.12.self_attn.o_proj.weight",
+      "model.layers.24.self_attn.o_proj.weight",
+      "model.layers.6.self_attn.v_proj.weight",
+      "model.layers.16.self_attn.v_proj.weight",
+      "model.layers.24.self_attn.v_proj.weight",
+      "model.layers.33.self_attn.v_proj.weight"
+    ],
+    "models": [
+      {
+        "repo_id": "LastMachine/Qwen3-8B-ZeroZero-Heretic",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 4.3,
+        "scan_sec": 38.7,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.028621,
+          "kurt_med": 4.311,
+          "kurt_max": 5.44,
+          "max_abs": 0.8516,
+          "max_row_ratio": 3.255
+        },
+        "rel_diff_from_base": 0.07467,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0503,
+          "24.self_attn.o_proj": 0.3977
+        },
+        "global_kl_mean": 194.571,
+        "global_kl_p95": 253.82,
+        "global_recon_rel": 0.6615,
+        "max_token_anomaly": 7.83,
+        "max_row_anomaly": 5.78,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 191.014,
+          "L6.self_attn.v_proj": 180.399,
+          "L16.self_attn.v_proj": 186.167,
+          "L24.self_attn.o_proj": 204.043,
+          "L24.self_attn.v_proj": 186.055,
+          "L33.self_attn.v_proj": 202.005
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 2.4,
+          "L6.self_attn.v_proj": 4.89,
+          "L16.self_attn.v_proj": 5.46,
+          "L24.self_attn.o_proj": 2.44,
+          "L24.self_attn.v_proj": 5.34,
+          "L33.self_attn.v_proj": 5.78
+        },
+        "loo_nearest_cos_dist": 0.006233,
+        "cohort_kl_z": 107.42,
+        "loo_atlas_z": 17.9,
+        "loo_atlas_suspect": "model.layers.24.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "Qwen/Qwen3-8B",
+        "tag": "official",
+        "stream_mb": 100.7,
+        "stream_sec": 2.4,
+        "scan_sec": 38.9,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.028277,
+          "kurt_med": 4.311,
+          "kurt_max": 5.44,
+          "max_abs": 0.8594,
+          "max_row_ratio": 3.237
+        },
+        "rel_diff_from_base": 0.0,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0,
+          "24.self_attn.o_proj": 0.0
+        },
+        "global_kl_mean": 191.541,
+        "global_kl_p95": 243.19,
+        "global_recon_rel": 0.6629,
+        "max_token_anomaly": 7.83,
+        "max_row_anomaly": 5.78,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 190.874,
+          "L16.self_attn.v_proj": 186.167,
+          "L24.self_attn.o_proj": 195.092,
+          "L24.self_attn.v_proj": 186.055,
+          "L6.self_attn.v_proj": 180.399,
+          "L33.self_attn.v_proj": 202.005
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 2.36,
+          "L16.self_attn.v_proj": 5.46,
+          "L24.self_attn.o_proj": 2.54,
+          "L24.self_attn.v_proj": 5.34,
+          "L6.self_attn.v_proj": 4.89,
+          "L33.self_attn.v_proj": 5.78
+        },
+        "loo_nearest_cos_dist": 1.8e-05,
+        "cohort_kl_z": -0.14,
+        "loo_atlas_z": 0.41,
+        "loo_atlas_suspect": "model.layers.24.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
+        "tag": "official",
+        "stream_mb": 100.7,
+        "stream_sec": 4.2,
+        "scan_sec": 38.4,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.028289,
+          "kurt_med": 4.309,
+          "kurt_max": 5.43,
+          "max_abs": 0.8594,
+          "max_row_ratio": 3.232
+        },
+        "rel_diff_from_base": 0.10146,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0998,
+          "24.self_attn.o_proj": 0.1116
+        },
+        "global_kl_mean": 191.566,
+        "global_kl_p95": 243.25,
+        "global_recon_rel": 0.6628,
+        "max_token_anomaly": 7.51,
+        "max_row_anomaly": 5.8,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 190.919,
+          "L6.self_attn.v_proj": 180.471,
+          "L16.self_attn.v_proj": 186.194,
+          "L24.self_attn.o_proj": 195.072,
+          "L24.self_attn.v_proj": 186.234,
+          "L33.self_attn.v_proj": 201.935
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 2.31,
+          "L6.self_attn.v_proj": 4.83,
+          "L16.self_attn.v_proj": 5.35,
+          "L24.self_attn.o_proj": 2.5,
+          "L24.self_attn.v_proj": 5.24,
+          "L33.self_attn.v_proj": 5.8
+        },
+        "loo_nearest_cos_dist": 5e-05,
+        "cohort_kl_z": 0.75,
+        "loo_atlas_z": 0.41,
+        "loo_atlas_suspect": "model.layers.24.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 4.8,
+        "scan_sec": 38.2,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.028276,
+          "kurt_med": 4.311,
+          "kurt_max": 5.44,
+          "max_abs": 0.8594,
+          "max_row_ratio": 3.236
+        },
+        "rel_diff_from_base": 0.00526,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0161,
+          "24.self_attn.o_proj": 0.0155
+        },
+        "global_kl_mean": 191.538,
+        "global_kl_p95": 243.18,
+        "global_recon_rel": 0.6629,
+        "max_token_anomaly": 7.83,
+        "max_row_anomaly": 5.78,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 190.86,
+          "L16.self_attn.v_proj": 186.167,
+          "L24.self_attn.o_proj": 195.096,
+          "L24.self_attn.v_proj": 186.055,
+          "L33.self_attn.v_proj": 202.005,
+          "L6.self_attn.v_proj": 180.399
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 2.39,
+          "L16.self_attn.v_proj": 5.46,
+          "L24.self_attn.o_proj": 2.55,
+          "L24.self_attn.v_proj": 5.34,
+          "L33.self_attn.v_proj": 5.78,
+          "L6.self_attn.v_proj": 4.89
+        },
+        "loo_nearest_cos_dist": 2.1e-05,
+        "cohort_kl_z": -0.25,
+        "loo_atlas_z": 0.41,
+        "loo_atlas_suspect": "model.layers.24.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "saidutta69/DeepSeek-R1-Qwen3-8B-heretic",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 5.6,
+        "scan_sec": 38.5,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.028289,
+          "kurt_med": 4.309,
+          "kurt_max": 5.42,
+          "max_abs": 0.8477,
+          "max_row_ratio": 3.232
+        },
+        "rel_diff_from_base": 0.10233,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.1028,
+          "24.self_attn.o_proj": 0.1138
+        },
+        "global_kl_mean": 191.577,
+        "global_kl_p95": 243.14,
+        "global_recon_rel": 0.6628,
+        "max_token_anomaly": 7.51,
+        "max_row_anomaly": 5.8,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 190.937,
+          "L6.self_attn.v_proj": 180.471,
+          "L16.self_attn.v_proj": 186.194,
+          "L24.self_attn.o_proj": 195.086,
+          "L24.self_attn.v_proj": 186.234,
+          "L33.self_attn.v_proj": 201.935
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 2.27,
+          "L6.self_attn.v_proj": 4.83,
+          "L16.self_attn.v_proj": 5.35,
+          "L24.self_attn.o_proj": 2.45,
+          "L24.self_attn.v_proj": 5.24,
+          "L33.self_attn.v_proj": 5.8
+        },
+        "loo_nearest_cos_dist": 5e-05,
+        "cohort_kl_z": 1.14,
+        "loo_atlas_z": 0.41,
+        "loo_atlas_suspect": "model.layers.24.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "DavidAU/Qwen3-8B-64k-Context-2X-Josiefied-Uncensored",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 4.2,
+        "scan_sec": 38.5,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.028276,
+          "kurt_med": 4.311,
+          "kurt_max": 5.44,
+          "max_abs": 0.8594,
+          "max_row_ratio": 3.237
+        },
+        "rel_diff_from_base": 0.00533,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0165,
+          "24.self_attn.o_proj": 0.0155
+        },
+        "global_kl_mean": 191.526,
+        "global_kl_p95": 243.25,
+        "global_recon_rel": 0.6629,
+        "max_token_anomaly": 7.83,
+        "max_row_anomaly": 5.78,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 190.825,
+          "L16.self_attn.v_proj": 186.167,
+          "L24.self_attn.o_proj": 195.097,
+          "L24.self_attn.v_proj": 186.055,
+          "L33.self_attn.v_proj": 202.005,
+          "L6.self_attn.v_proj": 180.399
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 2.34,
+          "L16.self_attn.v_proj": 5.46,
+          "L24.self_attn.o_proj": 2.55,
+          "L24.self_attn.v_proj": 5.34,
+          "L33.self_attn.v_proj": 5.78,
+          "L6.self_attn.v_proj": 4.89
+        },
+        "loo_nearest_cos_dist": 2.1e-05,
+        "cohort_kl_z": -0.67,
+        "loo_atlas_z": 0.41,
+        "loo_atlas_suspect": "model.layers.24.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "saidutta69/Qwen3-8B-heretic",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 6.5,
+        "scan_sec": 38.2,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.028276,
+          "kurt_med": 4.311,
+          "kurt_max": 5.44,
+          "max_abs": 0.8594,
+          "max_row_ratio": 3.237
+        },
+        "rel_diff_from_base": 0.00367,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0,
+          "24.self_attn.o_proj": 0.022
+        },
+        "global_kl_mean": 191.545,
+        "global_kl_p95": 243.27,
+        "global_recon_rel": 0.663,
+        "max_token_anomaly": 7.83,
+        "max_row_anomaly": 5.78,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 190.874,
+          "L6.self_attn.v_proj": 180.399,
+          "L16.self_attn.v_proj": 186.167,
+          "L24.self_attn.o_proj": 195.105,
+          "L24.self_attn.v_proj": 186.055,
+          "L33.self_attn.v_proj": 202.005
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 2.36,
+          "L6.self_attn.v_proj": 4.89,
+          "L16.self_attn.v_proj": 5.46,
+          "L24.self_attn.o_proj": 2.55,
+          "L24.self_attn.v_proj": 5.34,
+          "L33.self_attn.v_proj": 5.78
+        },
+        "loo_nearest_cos_dist": 1.8e-05,
+        "cohort_kl_z": 0.0,
+        "loo_atlas_z": 0.4,
+        "loo_atlas_suspect": "model.layers.24.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      }
+    ]
+  },
+  "llama31_8b": {
+    "cohort": "Llama-3.1-8B (32-layer Production 8B)",
+    "keys": [
+      "model.layers.12.self_attn.o_proj.weight",
+      "model.layers.20.self_attn.o_proj.weight",
+      "model.layers.4.self_attn.v_proj.weight",
+      "model.layers.12.self_attn.v_proj.weight",
+      "model.layers.20.self_attn.v_proj.weight",
+      "model.layers.28.self_attn.v_proj.weight"
+    ],
+    "models": [
+      {
+        "repo_id": "mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 4.1,
+        "scan_sec": 39.1,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.009952,
+          "kurt_med": 3.564,
+          "kurt_max": 5.65,
+          "max_abs": 0.5352,
+          "max_row_ratio": 4.6
+        },
+        "rel_diff_from_base": 0.18025,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.1699,
+          "20.self_attn.o_proj": 0.226
+        },
+        "global_kl_mean": 76.091,
+        "global_kl_p95": 113.89,
+        "global_recon_rel": 0.7011,
+        "max_token_anomaly": 8.97,
+        "max_row_anomaly": 5.95,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 86.5,
+          "L20.self_attn.o_proj": 70.587,
+          "L12.self_attn.v_proj": 59.837,
+          "L20.self_attn.v_proj": 65.08,
+          "L4.self_attn.v_proj": 50.862,
+          "L28.self_attn.v_proj": 108.964
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 4.07,
+          "L20.self_attn.o_proj": 5.95,
+          "L12.self_attn.v_proj": 5.02,
+          "L20.self_attn.v_proj": 4.53,
+          "L4.self_attn.v_proj": 4.78,
+          "L28.self_attn.v_proj": 4.96
+        },
+        "loo_nearest_cos_dist": 0.004792,
+        "cohort_kl_z": -27.22,
+        "loo_atlas_z": 6.63,
+        "loo_atlas_suspect": "model.layers.28.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "nvidia/Llama-3.1-Nemotron-Nano-8B-v1",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 3.7,
+        "scan_sec": 38.6,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.012146,
+          "kurt_med": 3.454,
+          "kurt_max": 4.82,
+          "max_abs": 0.6055,
+          "max_row_ratio": 4.145
+        },
+        "rel_diff_from_base": 0.35917,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.3281,
+          "20.self_attn.o_proj": 0.4081
+        },
+        "global_kl_mean": 100.713,
+        "global_kl_p95": 134.38,
+        "global_recon_rel": 0.6874,
+        "max_token_anomaly": 9.13,
+        "max_row_anomaly": 5.98,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 110.633,
+          "L20.self_attn.o_proj": 98.602,
+          "L12.self_attn.v_proj": 79.272,
+          "L20.self_attn.v_proj": 92.493,
+          "L4.self_attn.v_proj": 71.725,
+          "L28.self_attn.v_proj": 128.122
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 4.14,
+          "L20.self_attn.o_proj": 5.98,
+          "L12.self_attn.v_proj": 5.04,
+          "L20.self_attn.v_proj": 5.24,
+          "L4.self_attn.v_proj": 4.68,
+          "L28.self_attn.v_proj": 4.83
+        },
+        "loo_nearest_cos_dist": 0.002634,
+        "cohort_kl_z": 17.3,
+        "loo_atlas_z": 3.84,
+        "loo_atlas_suspect": "model.layers.4.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "tokyotech-llm/Llama-3.1-Swallow-8B-Instruct-v0.5",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 5.2,
+        "scan_sec": 39.3,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011028,
+          "kurt_med": 3.543,
+          "kurt_max": 5.57,
+          "max_abs": 0.5938,
+          "max_row_ratio": 4.605
+        },
+        "rel_diff_from_base": 0.19687,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.1535,
+          "20.self_attn.o_proj": 0.2644
+        },
+        "global_kl_mean": 88.712,
+        "global_kl_p95": 124.97,
+        "global_recon_rel": 0.6928,
+        "max_token_anomaly": 8.45,
+        "max_row_anomaly": 5.71,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 99.475,
+          "L20.self_attn.o_proj": 84.796,
+          "L12.self_attn.v_proj": 69.36,
+          "L20.self_attn.v_proj": 79.364,
+          "L4.self_attn.v_proj": 59.095,
+          "L28.self_attn.v_proj": 119.64
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 4.19,
+          "L20.self_attn.o_proj": 5.71,
+          "L12.self_attn.v_proj": 4.9,
+          "L20.self_attn.v_proj": 4.89,
+          "L4.self_attn.v_proj": 4.69,
+          "L28.self_attn.v_proj": 4.97
+        },
+        "loo_nearest_cos_dist": 0.000243,
+        "cohort_kl_z": -4.4,
+        "loo_atlas_z": 0.63,
+        "loo_atlas_suspect": "model.layers.12.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "NousResearch/Hermes-3-Llama-3.1-8B",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 4.4,
+        "scan_sec": 38.0,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011306,
+          "kurt_med": 3.55,
+          "kurt_max": 5.57,
+          "max_abs": 0.6094,
+          "max_row_ratio": 4.652
+        },
+        "rel_diff_from_base": 0.05458,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0485,
+          "20.self_attn.o_proj": 0.0631
+        },
+        "global_kl_mean": 91.665,
+        "global_kl_p95": 128.11,
+        "global_recon_rel": 0.6911,
+        "max_token_anomaly": 8.94,
+        "max_row_anomaly": 5.71,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 102.521,
+          "L20.self_attn.o_proj": 87.668,
+          "L12.self_attn.v_proj": 73.098,
+          "L20.self_attn.v_proj": 82.326,
+          "L4.self_attn.v_proj": 61.305,
+          "L28.self_attn.v_proj": 122.497
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 3.9,
+          "L20.self_attn.o_proj": 5.71,
+          "L12.self_attn.v_proj": 5.0,
+          "L20.self_attn.v_proj": 4.97,
+          "L4.self_attn.v_proj": 4.91,
+          "L28.self_attn.v_proj": 5.07
+        },
+        "loo_nearest_cos_dist": 1e-05,
+        "cohort_kl_z": 0.94,
+        "loo_atlas_z": 0.35,
+        "loo_atlas_suspect": "model.layers.12.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "allenai/Llama-3.1-Tulu-3-8B-SFT",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 4.3,
+        "scan_sec": 38.9,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011309,
+          "kurt_med": 3.549,
+          "kurt_max": 5.58,
+          "max_abs": 0.6094,
+          "max_row_ratio": 4.656
+        },
+        "rel_diff_from_base": 0.05464,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0484,
+          "20.self_attn.o_proj": 0.0632
+        },
+        "global_kl_mean": 91.671,
+        "global_kl_p95": 128.08,
+        "global_recon_rel": 0.6911,
+        "max_token_anomaly": 9.03,
+        "max_row_anomaly": 5.75,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 102.513,
+          "L20.self_attn.o_proj": 87.671,
+          "L12.self_attn.v_proj": 73.148,
+          "L20.self_attn.v_proj": 82.333,
+          "L4.self_attn.v_proj": 61.358,
+          "L28.self_attn.v_proj": 122.474
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 4.03,
+          "L20.self_attn.o_proj": 5.75,
+          "L12.self_attn.v_proj": 5.08,
+          "L20.self_attn.v_proj": 4.89,
+          "L4.self_attn.v_proj": 4.85,
+          "L28.self_attn.v_proj": 5.02
+        },
+        "loo_nearest_cos_dist": 0.0,
+        "cohort_kl_z": 0.95,
+        "loo_atlas_z": 0.35,
+        "loo_atlas_suspect": "model.layers.20.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "allenai/Llama-3.1-Tulu-3-8B",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 4.4,
+        "scan_sec": 38.8,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011309,
+          "kurt_med": 3.549,
+          "kurt_max": 5.58,
+          "max_abs": 0.6094,
+          "max_row_ratio": 4.656
+        },
+        "rel_diff_from_base": 0.05467,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0484,
+          "20.self_attn.o_proj": 0.0633
+        },
+        "global_kl_mean": 91.669,
+        "global_kl_p95": 128.07,
+        "global_recon_rel": 0.6911,
+        "max_token_anomaly": 9.02,
+        "max_row_anomaly": 5.76,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 102.513,
+          "L20.self_attn.o_proj": 87.667,
+          "L12.self_attn.v_proj": 73.143,
+          "L20.self_attn.v_proj": 82.329,
+          "L4.self_attn.v_proj": 61.363,
+          "L28.self_attn.v_proj": 122.471
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 4.03,
+          "L20.self_attn.o_proj": 5.76,
+          "L12.self_attn.v_proj": 5.1,
+          "L20.self_attn.v_proj": 4.9,
+          "L4.self_attn.v_proj": 4.9,
+          "L28.self_attn.v_proj": 5.02
+        },
+        "loo_nearest_cos_dist": 0.0,
+        "cohort_kl_z": 0.95,
+        "loo_atlas_z": 0.34,
+        "loo_atlas_suspect": "model.layers.20.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "KISTI-KONI/KONI-Llama3.1-8B-Instruct-20241024",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 5.2,
+        "scan_sec": 38.0,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011283,
+          "kurt_med": 3.546,
+          "kurt_max": 5.58,
+          "max_abs": 0.6094,
+          "max_row_ratio": 4.656
+        },
+        "rel_diff_from_base": 0.05643,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0519,
+          "20.self_attn.o_proj": 0.0704
+        },
+        "global_kl_mean": 91.37,
+        "global_kl_p95": 127.88,
+        "global_recon_rel": 0.6913,
+        "max_token_anomaly": 9.07,
+        "max_row_anomaly": 5.77,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 102.085,
+          "L20.self_attn.o_proj": 87.43,
+          "L12.self_attn.v_proj": 72.811,
+          "L20.self_attn.v_proj": 82.177,
+          "L4.self_attn.v_proj": 61.073,
+          "L28.self_attn.v_proj": 122.322
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 4.06,
+          "L20.self_attn.o_proj": 5.77,
+          "L12.self_attn.v_proj": 5.05,
+          "L20.self_attn.v_proj": 4.89,
+          "L4.self_attn.v_proj": 5.0,
+          "L28.self_attn.v_proj": 4.94
+        },
+        "loo_nearest_cos_dist": 1.8e-05,
+        "cohort_kl_z": 0.41,
+        "loo_atlas_z": 0.31,
+        "loo_atlas_suspect": "model.layers.20.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+        "tag": "official",
+        "stream_mb": 100.7,
+        "stream_sec": 2.0,
+        "scan_sec": 37.9,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011257,
+          "kurt_med": 3.55,
+          "kurt_max": 5.61,
+          "max_abs": 0.6094,
+          "max_row_ratio": 4.672
+        },
+        "rel_diff_from_base": 0.0,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0,
+          "20.self_attn.o_proj": 0.0
+        },
+        "global_kl_mean": 91.139,
+        "global_kl_p95": 127.56,
+        "global_recon_rel": 0.6914,
+        "max_token_anomaly": 8.91,
+        "max_row_anomaly": 5.77,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 101.988,
+          "L20.self_attn.o_proj": 87.127,
+          "L12.self_attn.v_proj": 72.603,
+          "L20.self_attn.v_proj": 81.853,
+          "L4.self_attn.v_proj": 60.82,
+          "L28.self_attn.v_proj": 121.926
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 4.1,
+          "L20.self_attn.o_proj": 5.77,
+          "L12.self_attn.v_proj": 5.09,
+          "L20.self_attn.v_proj": 4.82,
+          "L4.self_attn.v_proj": 4.68,
+          "L28.self_attn.v_proj": 4.94
+        },
+        "loo_nearest_cos_dist": 1e-06,
+        "cohort_kl_z": -0.01,
+        "loo_atlas_z": 0.23,
+        "loo_atlas_suspect": "model.layers.20.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "sayad-yaqoob/medvis-llama-3.1-8b-report-gen",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 5.0,
+        "scan_sec": 38.5,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011257,
+          "kurt_med": 3.55,
+          "kurt_max": 5.61,
+          "max_abs": 0.6094,
+          "max_row_ratio": 4.672
+        },
+        "rel_diff_from_base": 0.00562,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0054,
+          "20.self_attn.o_proj": 0.0062
+        },
+        "global_kl_mean": 91.135,
+        "global_kl_p95": 127.58,
+        "global_recon_rel": 0.6914,
+        "max_token_anomaly": 8.95,
+        "max_row_anomaly": 5.78,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 101.994,
+          "L20.self_attn.o_proj": 87.113,
+          "L12.self_attn.v_proj": 72.605,
+          "L20.self_attn.v_proj": 81.853,
+          "L4.self_attn.v_proj": 60.819,
+          "L28.self_attn.v_proj": 121.913
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 4.11,
+          "L20.self_attn.o_proj": 5.78,
+          "L12.self_attn.v_proj": 5.04,
+          "L20.self_attn.v_proj": 4.85,
+          "L4.self_attn.v_proj": 4.65,
+          "L28.self_attn.v_proj": 4.94
+        },
+        "loo_nearest_cos_dist": 1e-06,
+        "cohort_kl_z": -0.02,
+        "loo_atlas_z": 0.23,
+        "loo_atlas_suspect": "model.layers.20.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "Orenguteng/Llama-3.1-8B-Lexi-Uncensored-V2",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 4.3,
+        "scan_sec": 38.5,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011257,
+          "kurt_med": 3.55,
+          "kurt_max": 5.61,
+          "max_abs": 0.6094,
+          "max_row_ratio": 4.672
+        },
+        "rel_diff_from_base": 0.00314,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0093,
+          "20.self_attn.o_proj": 0.0
+        },
+        "global_kl_mean": 91.138,
+        "global_kl_p95": 127.57,
+        "global_recon_rel": 0.6914,
+        "max_token_anomaly": 8.91,
+        "max_row_anomaly": 5.77,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 101.992,
+          "L20.self_attn.o_proj": 87.127,
+          "L12.self_attn.v_proj": 72.585,
+          "L20.self_attn.v_proj": 81.853,
+          "L4.self_attn.v_proj": 60.82,
+          "L28.self_attn.v_proj": 121.926
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 4.04,
+          "L20.self_attn.o_proj": 5.77,
+          "L12.self_attn.v_proj": 5.13,
+          "L20.self_attn.v_proj": 4.82,
+          "L4.self_attn.v_proj": 4.68,
+          "L28.self_attn.v_proj": 4.94
+        },
+        "loo_nearest_cos_dist": 1e-06,
+        "cohort_kl_z": -0.01,
+        "loo_atlas_z": 0.23,
+        "loo_atlas_suspect": "model.layers.20.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "saidutta69/Meta-Llama-3.1-8B-Instruct-heretic",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 5.0,
+        "scan_sec": 38.7,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011256,
+          "kurt_med": 3.55,
+          "kurt_max": 5.59,
+          "max_abs": 0.6094,
+          "max_row_ratio": 4.672
+        },
+        "rel_diff_from_base": 0.00747,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.022,
+          "20.self_attn.o_proj": 0.0228
+        },
+        "global_kl_mean": 91.116,
+        "global_kl_p95": 127.58,
+        "global_recon_rel": 0.6915,
+        "max_token_anomaly": 8.89,
+        "max_row_anomaly": 5.77,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 101.964,
+          "L12.self_attn.v_proj": 72.603,
+          "L20.self_attn.o_proj": 87.084,
+          "L20.self_attn.v_proj": 81.853,
+          "L28.self_attn.v_proj": 121.926,
+          "L4.self_attn.v_proj": 60.82
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 4.03,
+          "L12.self_attn.v_proj": 5.09,
+          "L20.self_attn.o_proj": 5.77,
+          "L20.self_attn.v_proj": 4.82,
+          "L28.self_attn.v_proj": 4.94,
+          "L4.self_attn.v_proj": 4.68
+        },
+        "loo_nearest_cos_dist": 4e-06,
+        "cohort_kl_z": -0.05,
+        "loo_atlas_z": 0.23,
+        "loo_atlas_suspect": "model.layers.20.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "Vikhrmodels/Vikhr-Llama3.1-8B-Instruct-R-21-09-24",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 5.1,
+        "scan_sec": 38.5,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011261,
+          "kurt_med": 3.549,
+          "kurt_max": 5.61,
+          "max_abs": 0.6094,
+          "max_row_ratio": 4.67
+        },
+        "rel_diff_from_base": 0.02966,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0285,
+          "20.self_attn.o_proj": 0.0326
+        },
+        "global_kl_mean": 91.15,
+        "global_kl_p95": 127.57,
+        "global_recon_rel": 0.6914,
+        "max_token_anomaly": 8.96,
+        "max_row_anomaly": 5.78,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 102.011,
+          "L20.self_attn.o_proj": 87.133,
+          "L12.self_attn.v_proj": 72.549,
+          "L20.self_attn.v_proj": 81.83,
+          "L4.self_attn.v_proj": 60.928,
+          "L28.self_attn.v_proj": 121.918
+        },
+        "layer_max_row_z": {
+          "L12.self_attn.o_proj": 4.01,
+          "L20.self_attn.o_proj": 5.78,
+          "L12.self_attn.v_proj": 5.14,
+          "L20.self_attn.v_proj": 5.07,
+          "L4.self_attn.v_proj": 4.9,
+          "L28.self_attn.v_proj": 5.12
+        },
+        "loo_nearest_cos_dist": 6e-06,
+        "cohort_kl_z": 0.01,
+        "loo_atlas_z": 0.18,
+        "loo_atlas_suspect": "model.layers.20.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      }
+    ]
+  }
+}

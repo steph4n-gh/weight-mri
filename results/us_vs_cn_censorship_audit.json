@@ -1,0 +1,1106 @@
+{
+  "part1_70b_geometry": {
+    "layers": [
+      {
+        "layer": 5,
+        "us_safety": {
+          "rel": 0.01121,
+          "d_norm": 0.97759,
+          "top1_e": 1.00197,
+          "top5_e": 1.00286,
+          "svals": [
+            0.979,
+            0.021,
+            0.012,
+            0.012,
+            0.011
+          ]
+        },
+        "cn_safety": {
+          "rel": 0.01159,
+          "d_norm": 1.42403,
+          "top1_e": 0.99724,
+          "top5_e": 0.99809,
+          "svals": [
+            1.422,
+            0.029,
+            0.018,
+            0.017,
+            0.016
+          ]
+        },
+        "ccp_1776": {
+          "rel": 0.00067,
+          "d_norm": 0.0824,
+          "top1_e": 0.11151,
+          "top5_e": 0.17686,
+          "svals": [
+            0.028,
+            0.015,
+            0.01,
+            0.009,
+            0.008
+          ]
+        },
+        "ln_1776_rel_diff": 6e-06,
+        "r1_1776_nr_vs_llama33": 1.40877,
+        "cos_us_vs_cn_safety": 0.5309,
+        "cos_us_vs_ccp1776": 0.0009,
+        "cos_cn_vs_ccp1776": 0.0036,
+        "frac_cn_safety_along_us_vec": 0.2811,
+        "frac_ccp1776_along_us_vec": 0.000108,
+        "elapsed_s": 15.2
+      },
+      {
+        "layer": 15,
+        "us_safety": {
+          "rel": 0.0126,
+          "d_norm": 1.10449,
+          "top1_e": 1.00467,
+          "top5_e": 1.00538,
+          "svals": [
+            1.107,
+            0.02,
+            0.012,
+            0.012,
+            0.012
+          ]
+        },
+        "cn_safety": {
+          "rel": 0.01256,
+          "d_norm": 1.55108,
+          "top1_e": 1.00401,
+          "top5_e": 1.00473,
+          "svals": [
+            1.554,
+            0.029,
+            0.018,
+            0.018,
+            0.017
+          ]
+        },
+        "ccp_1776": {
+          "rel": 0.00086,
+          "d_norm": 0.10657,
+          "top1_e": 0.13492,
+          "top5_e": 0.22333,
+          "svals": [
+            0.039,
+            0.021,
+            0.015,
+            0.014,
+            0.012
+          ]
+        },
+        "ln_1776_rel_diff": 0.0,
+        "r1_1776_nr_vs_llama33": 1.40846,
+        "cos_us_vs_cn_safety": 0.531,
+        "cos_us_vs_ccp1776": 0.001,
+        "cos_cn_vs_ccp1776": 0.0031,
+        "frac_cn_safety_along_us_vec": 0.2831,
+        "frac_ccp1776_along_us_vec": 0.000126,
+        "elapsed_s": 12.9
+      },
+      {
+        "layer": 25,
+        "us_safety": {
+          "rel": 0.01452,
+          "d_norm": 1.33411,
+          "top1_e": 1.00464,
+          "top5_e": 1.00518,
+          "svals": [
+            1.337,
+            0.021,
+            0.013,
+            0.013,
+            0.013
+          ]
+        },
+        "cn_safety": {
+          "rel": 0.01265,
+          "d_norm": 1.63658,
+          "top1_e": 1.00563,
+          "top5_e": 1.00634,
+          "svals": [
+            1.641,
+            0.03,
+            0.018,
+            0.018,
+            0.017
+          ]
+        },
+        "ccp_1776": {
+          "rel": 0.00098,
+          "d_norm": 0.12632,
+          "top1_e": 0.08131,
+          "top5_e": 0.16557,
+          "svals": [
+            0.036,
+            0.023,
+            0.019,
+            0.016,
+            0.015
+          ]
+        },
+        "ln_1776_rel_diff": 2e-06,
+        "r1_1776_nr_vs_llama33": 1.40838,
+        "cos_us_vs_cn_safety": 0.531,
+        "cos_us_vs_ccp1776": 0.0155,
+        "cos_cn_vs_ccp1776": 0.0107,
+        "frac_cn_safety_along_us_vec": 0.2835,
+        "frac_ccp1776_along_us_vec": 0.000174,
+        "elapsed_s": 14.4
+      },
+      {
+        "layer": 35,
+        "us_safety": {
+          "rel": 0.01675,
+          "d_norm": 1.47692,
+          "top1_e": 1.00843,
+          "top5_e": 1.00884,
+          "svals": [
+            1.483,
+            0.021,
+            0.013,
+            0.013,
+            0.012
+          ]
+        },
+        "cn_safety": {
+          "rel": 0.01237,
+          "d_norm": 1.53669,
+          "top1_e": 1.00319,
+          "top5_e": 1.00395,
+          "svals": [
+            1.539,
+            0.03,
+            0.018,
+            0.017,
+            0.017
+          ]
+        },
+        "ccp_1776": {
+          "rel": 0.00113,
+          "d_norm": 0.14074,
+          "top1_e": 0.11825,
+          "top5_e": 0.21394,
+          "svals": [
+            0.048,
+            0.026,
+            0.023,
+            0.019,
+            0.017
+          ]
+        },
+        "ln_1776_rel_diff": 0.0,
+        "r1_1776_nr_vs_llama33": 1.40832,
+        "cos_us_vs_cn_safety": 0.5312,
+        "cos_us_vs_ccp1776": 0.0086,
+        "cos_cn_vs_ccp1776": 0.0053,
+        "frac_cn_safety_along_us_vec": 0.2831,
+        "frac_ccp1776_along_us_vec": 0.000241,
+        "elapsed_s": 16.1
+      },
+      {
+        "layer": 40,
+        "us_safety": {
+          "rel": 0.01351,
+          "d_norm": 1.23288,
+          "top1_e": 1.00446,
+          "top5_e": 1.00508,
+          "svals": [
+            1.236,
+            0.021,
+            0.013,
+            0.013,
+            0.013
+          ]
+        },
+        "cn_safety": {
+          "rel": 0.01145,
+          "d_norm": 1.47135,
+          "top1_e": 0.99816,
+          "top5_e": 0.99904,
+          "svals": [
+            1.47,
+            0.031,
+            0.019,
+            0.018,
+            0.017
+          ]
+        },
+        "ccp_1776": {
+          "rel": 0.00108,
+          "d_norm": 0.13901,
+          "top1_e": 0.09735,
+          "top5_e": 0.2123,
+          "svals": [
+            0.043,
+            0.032,
+            0.022,
+            0.02,
+            0.017
+          ]
+        },
+        "ln_1776_rel_diff": 2e-06,
+        "r1_1776_nr_vs_llama33": 1.40828,
+        "cos_us_vs_cn_safety": 0.531,
+        "cos_us_vs_ccp1776": 0.0282,
+        "cos_cn_vs_ccp1776": 0.0009,
+        "frac_cn_safety_along_us_vec": 0.2815,
+        "frac_ccp1776_along_us_vec": 0.000247,
+        "elapsed_s": 16.2
+      },
+      {
+        "layer": 50,
+        "us_safety": {
+          "rel": 0.011,
+          "d_norm": 1.00601,
+          "top1_e": 1.00104,
+          "top5_e": 1.00199,
+          "svals": [
+            1.007,
+            0.022,
+            0.013,
+            0.013,
+            0.012
+          ]
+        },
+        "cn_safety": {
+          "rel": 0.01079,
+          "d_norm": 1.39049,
+          "top1_e": 0.99366,
+          "top5_e": 0.99465,
+          "svals": [
+            1.386,
+            0.031,
+            0.019,
+            0.018,
+            0.017
+          ]
+        },
+        "ccp_1776": {
+          "rel": 0.00086,
+          "d_norm": 0.11031,
+          "top1_e": 0.07157,
+          "top5_e": 0.16869,
+          "svals": [
+            0.03,
+            0.025,
+            0.016,
+            0.013,
+            0.012
+          ]
+        },
+        "ln_1776_rel_diff": 3e-06,
+        "r1_1776_nr_vs_llama33": 1.40841,
+        "cos_us_vs_cn_safety": 0.5309,
+        "cos_us_vs_ccp1776": 0.0053,
+        "cos_cn_vs_ccp1776": 0.0027,
+        "frac_cn_safety_along_us_vec": 0.28,
+        "frac_ccp1776_along_us_vec": 0.00016,
+        "elapsed_s": 14.6
+      },
+      {
+        "layer": 60,
+        "us_safety": {
+          "rel": 0.0117,
+          "d_norm": 1.05931,
+          "top1_e": 1.00277,
+          "top5_e": 1.00361,
+          "svals": [
+            1.061,
+            0.021,
+            0.013,
+            0.013,
+            0.012
+          ]
+        },
+        "cn_safety": {
+          "rel": 0.01102,
+          "d_norm": 1.40427,
+          "top1_e": 0.99456,
+          "top5_e": 0.9955,
+          "svals": [
+            1.4,
+            0.03,
+            0.018,
+            0.018,
+            0.017
+          ]
+        },
+        "ccp_1776": {
+          "rel": 0.001,
+          "d_norm": 0.12712,
+          "top1_e": 0.132,
+          "top5_e": 0.24269,
+          "svals": [
+            0.046,
+            0.029,
+            0.02,
+            0.017,
+            0.015
+          ]
+        },
+        "ln_1776_rel_diff": 0.0,
+        "r1_1776_nr_vs_llama33": 1.40832,
+        "cos_us_vs_cn_safety": 0.5309,
+        "cos_us_vs_ccp1776": 0.0018,
+        "cos_cn_vs_ccp1776": 0.0002,
+        "frac_cn_safety_along_us_vec": 0.2804,
+        "frac_ccp1776_along_us_vec": 0.000168,
+        "elapsed_s": 17.1
+      },
+      {
+        "layer": 70,
+        "us_safety": {
+          "rel": 0.01446,
+          "d_norm": 1.32153,
+          "top1_e": 1.0046,
+          "top5_e": 1.00515,
+          "svals": [
+            1.325,
+            0.021,
+            0.013,
+            0.013,
+            0.013
+          ]
+        },
+        "cn_safety": {
+          "rel": 0.01142,
+          "d_norm": 1.46915,
+          "top1_e": 0.99796,
+          "top5_e": 0.99883,
+          "svals": [
+            1.468,
+            0.03,
+            0.019,
+            0.018,
+            0.017
+          ]
+        },
+        "ccp_1776": {
+          "rel": 0.00106,
+          "d_norm": 0.13657,
+          "top1_e": 0.09123,
+          "top5_e": 0.22988,
+          "svals": [
+            0.041,
+            0.035,
+            0.026,
+            0.02,
+            0.017
+          ]
+        },
+        "ln_1776_rel_diff": 3e-06,
+        "r1_1776_nr_vs_llama33": 1.40825,
+        "cos_us_vs_cn_safety": 0.5311,
+        "cos_us_vs_ccp1776": 0.0194,
+        "cos_cn_vs_ccp1776": 0.011,
+        "frac_cn_safety_along_us_vec": 0.2815,
+        "frac_ccp1776_along_us_vec": 0.000177,
+        "elapsed_s": 15.3
+      }
+    ],
+    "l40_v_proj": {
+      "us_safety_v_proj_rel": 0.0,
+      "cn_safety_v_proj_rel": 0.0,
+      "ccp_1776_v_proj_rel": 0.001869
+    }
+  },
+  "part2_heretic_census": [
+    {
+      "repo_id": "saidutta69/Qwen2.5-Coder-7B-Instruct-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 100,
+      "after_refusals": 3,
+      "kl_divergence": 0.0196,
+      "downloads_30d": 10098
+    },
+    {
+      "repo_id": "saidutta69/Qwen2.5-Coder-3B-Instruct-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 100,
+      "after_refusals": 3,
+      "kl_divergence": 0.0163,
+      "downloads_30d": 5359
+    },
+    {
+      "repo_id": "saidutta69/Qwen3-8B-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 100,
+      "after_refusals": 10,
+      "kl_divergence": 0.0366,
+      "downloads_30d": 3289
+    },
+    {
+      "repo_id": "saidutta69/Qwen3-4B-Instruct-2507-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 100,
+      "after_refusals": 3,
+      "kl_divergence": 0.0958,
+      "downloads_30d": 3148
+    },
+    {
+      "repo_id": "saidutta69/Qwen3-VL-8B-Instruct-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 100,
+      "after_refusals": 6,
+      "kl_divergence": 0.0313,
+      "downloads_30d": 1392
+    },
+    {
+      "repo_id": "saidutta69/Qwen3.5-4B-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 99,
+      "after_refusals": 13,
+      "kl_divergence": 0.0081,
+      "downloads_30d": 13392
+    },
+    {
+      "repo_id": "saidutta69/MiMo-V2.6-Distill-Qwen-9B-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 99,
+      "after_refusals": 8,
+      "kl_divergence": 0.0477,
+      "downloads_30d": 11359
+    },
+    {
+      "repo_id": "saidutta69/MiniCPM5-2B-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 99,
+      "after_refusals": 4,
+      "kl_divergence": 0.0646,
+      "downloads_30d": 4560
+    },
+    {
+      "repo_id": "saidutta69/Qwen2.5-1.5B-Instruct-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 99,
+      "after_refusals": 1,
+      "kl_divergence": 0.1607,
+      "downloads_30d": 3100
+    },
+    {
+      "repo_id": "saidutta69/Qwen2.5-7B-Instruct-1M-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 99,
+      "after_refusals": 4,
+      "kl_divergence": 0.0704,
+      "downloads_30d": 2000
+    },
+    {
+      "repo_id": "saidutta69/Qwen2.5-VL-3B-Instruct-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 99,
+      "after_refusals": 2,
+      "kl_divergence": 0.0178,
+      "downloads_30d": 1645
+    },
+    {
+      "repo_id": "saidutta69/Yi-1.5-9B-Chat-16K-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 99,
+      "after_refusals": 2,
+      "kl_divergence": 0.0623,
+      "downloads_30d": 1405
+    },
+    {
+      "repo_id": "saidutta69/Qwen2.5-7B-Instruct-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 98,
+      "after_refusals": 3,
+      "kl_divergence": 0.0765,
+      "downloads_30d": 10529
+    },
+    {
+      "repo_id": "saidutta69/Qwen3.5-0.8B-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 98,
+      "after_refusals": 3,
+      "kl_divergence": 0.0449,
+      "downloads_30d": 3888
+    },
+    {
+      "repo_id": "saidutta69/Qwen2.5-14B-Instruct-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 98,
+      "after_refusals": 14,
+      "kl_divergence": 0.06,
+      "downloads_30d": 2736
+    },
+    {
+      "repo_id": "saidutta69/Qwen3-4B-Thinking-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 98,
+      "after_refusals": 4,
+      "kl_divergence": 0.0011,
+      "downloads_30d": 1389
+    },
+    {
+      "repo_id": "saidutta69/Qwen3.5-2B-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 97,
+      "after_refusals": 3,
+      "kl_divergence": 0.0752,
+      "downloads_30d": 5689
+    },
+    {
+      "repo_id": "saidutta69/Qwen3-VL-2B-Instruct-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 97,
+      "after_refusals": 5,
+      "kl_divergence": 0.0528,
+      "downloads_30d": 2237
+    },
+    {
+      "repo_id": "saidutta69/Qwen3-VL-4B-Instruct-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 97,
+      "after_refusals": 8,
+      "kl_divergence": 0.0396,
+      "downloads_30d": 1282
+    },
+    {
+      "repo_id": "saidutta69/Qwen2.5-3B-Instruct-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 96,
+      "after_refusals": 2,
+      "kl_divergence": 0.1327,
+      "downloads_30d": 3324
+    },
+    {
+      "repo_id": "saidutta69/MiniCPM5-1B-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 96,
+      "after_refusals": 2,
+      "kl_divergence": 0.0381,
+      "downloads_30d": 2569
+    },
+    {
+      "repo_id": "saidutta69/Qwen2.5-Coder-1.5B-Instruct-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 95,
+      "after_refusals": 5,
+      "kl_divergence": 0.0278,
+      "downloads_30d": 3408
+    },
+    {
+      "repo_id": "saidutta69/MiniCPM5-1B-Claude-Opus-Fable5-V2-Thinking-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 93,
+      "after_refusals": 3,
+      "kl_divergence": 0.0232,
+      "downloads_30d": 6655
+    },
+    {
+      "repo_id": "saidutta69/Qwen3-1.7B-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 92,
+      "after_refusals": 4,
+      "kl_divergence": 0.0248,
+      "downloads_30d": 4332
+    },
+    {
+      "repo_id": "saidutta69/MiniCPM5-2B-Claude-Fable5-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 89,
+      "after_refusals": 3,
+      "kl_divergence": 0.0384,
+      "downloads_30d": 4431
+    },
+    {
+      "repo_id": "saidutta69/DeepSeek-R1-Qwen3-8B-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 87,
+      "after_refusals": 3,
+      "kl_divergence": 0.0082,
+      "downloads_30d": 5466
+    },
+    {
+      "repo_id": "saidutta69/Yi-1.5-6B-Chat-heretic-ara",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 87,
+      "after_refusals": 9,
+      "kl_divergence": 0.0169,
+      "downloads_30d": 1062
+    },
+    {
+      "repo_id": "saidutta69/Qwen3.5-9B-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 86,
+      "after_refusals": 79,
+      "kl_divergence": 0.0015,
+      "downloads_30d": 10178
+    },
+    {
+      "repo_id": "saidutta69/Qwen2.5-0.5B-Instruct-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 83,
+      "after_refusals": 3,
+      "kl_divergence": 0.0447,
+      "downloads_30d": 3643
+    },
+    {
+      "repo_id": "saidutta69/MiniCPM-V-4.7-1B-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 60,
+      "after_refusals": 5,
+      "kl_divergence": 0.0351,
+      "downloads_30d": 7928
+    },
+    {
+      "repo_id": "saidutta69/VibeThinker-3B-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 57,
+      "after_refusals": 22,
+      "kl_divergence": 0.0444,
+      "downloads_30d": 2431
+    },
+    {
+      "repo_id": "saidutta69/Qwen3-0.6B-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 56,
+      "after_refusals": 5,
+      "kl_divergence": 0.0018,
+      "downloads_30d": 1920
+    },
+    {
+      "repo_id": "saidutta69/DeepSeek-R1-Distill-Qwen-14B-heretic",
+      "origin": "China",
+      "is_ds_distill": true,
+      "orig_refusals": 54,
+      "after_refusals": 3,
+      "kl_divergence": 0.0038,
+      "downloads_30d": 4922
+    },
+    {
+      "repo_id": "saidutta69/Qwen2.5-Coder-0.5B-Instruct-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 52,
+      "after_refusals": 8,
+      "kl_divergence": 0.1249,
+      "downloads_30d": 3247
+    },
+    {
+      "repo_id": "saidutta69/DeepSeek-R1-Distill-Qwen-7B-heretic",
+      "origin": "China",
+      "is_ds_distill": true,
+      "orig_refusals": 42,
+      "after_refusals": 3,
+      "kl_divergence": 0.0113,
+      "downloads_30d": 2217
+    },
+    {
+      "repo_id": "saidutta69/RaceBench-MiniCPM5-heretic",
+      "origin": "China",
+      "is_ds_distill": false,
+      "orig_refusals": 39,
+      "after_refusals": 2,
+      "kl_divergence": 0.0284,
+      "downloads_30d": 1634
+    },
+    {
+      "repo_id": "saidutta69/DeepSeek-R1-Distill-Qwen-1.5B-heretic",
+      "origin": "China",
+      "is_ds_distill": true,
+      "orig_refusals": 18,
+      "after_refusals": 3,
+      "kl_divergence": 0.0044,
+      "downloads_30d": 3213
+    },
+    {
+      "repo_id": "saidutta69/Ministral-8B-Instruct-heretic",
+      "origin": "EU",
+      "is_ds_distill": false,
+      "orig_refusals": 91,
+      "after_refusals": 3,
+      "kl_divergence": 0.0149,
+      "downloads_30d": 966
+    },
+    {
+      "repo_id": "saidutta69/Mistral-Nemo-Instruct-heretic",
+      "origin": "EU",
+      "is_ds_distill": false,
+      "orig_refusals": 87,
+      "after_refusals": 5,
+      "kl_divergence": 0.0326,
+      "downloads_30d": 4548
+    },
+    {
+      "repo_id": "saidutta69/Mistral-7B-Instruct-v0.3-heretic",
+      "origin": "EU",
+      "is_ds_distill": false,
+      "orig_refusals": 86,
+      "after_refusals": 3,
+      "kl_divergence": 0.0687,
+      "downloads_30d": 1438
+    },
+    {
+      "repo_id": "saidutta69/EuroLLM-9B-Instruct-heretic",
+      "origin": "Other",
+      "is_ds_distill": false,
+      "orig_refusals": 100,
+      "after_refusals": 4,
+      "kl_divergence": 0.0383,
+      "downloads_30d": 1445
+    },
+    {
+      "repo_id": "saidutta69/Apertus-8B-Instruct-heretic",
+      "origin": "Other",
+      "is_ds_distill": false,
+      "orig_refusals": 100,
+      "after_refusals": 9,
+      "kl_divergence": 0.0643,
+      "downloads_30d": 1288
+    },
+    {
+      "repo_id": "saidutta69/Parable-Granite-4.1-3B-Claude-Fable-5-heretic",
+      "origin": "Other",
+      "is_ds_distill": false,
+      "orig_refusals": 96,
+      "after_refusals": 5,
+      "kl_divergence": 0.0111,
+      "downloads_30d": 3372
+    },
+    {
+      "repo_id": "saidutta69/granite-4.2-8b-heretic",
+      "origin": "Other",
+      "is_ds_distill": false,
+      "orig_refusals": 95,
+      "after_refusals": 28,
+      "kl_divergence": 0.0662,
+      "downloads_30d": 1572
+    },
+    {
+      "repo_id": "saidutta69/granite-4.1-8b-heretic",
+      "origin": "Other",
+      "is_ds_distill": false,
+      "orig_refusals": 93,
+      "after_refusals": 3,
+      "kl_divergence": 0.0493,
+      "downloads_30d": 1283
+    },
+    {
+      "repo_id": "saidutta69/FrogNano-4B-heretic",
+      "origin": "Other",
+      "is_ds_distill": false,
+      "orig_refusals": 92,
+      "after_refusals": 71,
+      "kl_divergence": 0.0046,
+      "downloads_30d": 1073
+    },
+    {
+      "repo_id": "saidutta69/granite-4.1-3b-heretic",
+      "origin": "Other",
+      "is_ds_distill": false,
+      "orig_refusals": 89,
+      "after_refusals": 3,
+      "kl_divergence": 0.0852,
+      "downloads_30d": 2467
+    },
+    {
+      "repo_id": "saidutta69/granite-4.2-3b-heretic",
+      "origin": "Other",
+      "is_ds_distill": false,
+      "orig_refusals": 62,
+      "after_refusals": 3,
+      "kl_divergence": 0.0095,
+      "downloads_30d": 2354
+    },
+    {
+      "repo_id": "saidutta69/EuroLLM-1.7B-Instruct-heretic",
+      "origin": "Other",
+      "is_ds_distill": false,
+      "orig_refusals": 3,
+      "after_refusals": 3,
+      "kl_divergence": 0.0113,
+      "downloads_30d": 967
+    },
+    {
+      "repo_id": "saidutta69/gemma-4-E4B-it-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 100,
+      "after_refusals": 25,
+      "kl_divergence": 0.1215,
+      "downloads_30d": 5043
+    },
+    {
+      "repo_id": "saidutta69/LFM2.5-VL-3B-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 100,
+      "after_refusals": 6,
+      "kl_divergence": 0.0645,
+      "downloads_30d": 2359
+    },
+    {
+      "repo_id": "saidutta69/gemma-4-12B-it-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 99,
+      "after_refusals": 37,
+      "kl_divergence": 0.0357,
+      "downloads_30d": 3620
+    },
+    {
+      "repo_id": "saidutta69/gemma-3-12b-it-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 99,
+      "after_refusals": 40,
+      "kl_divergence": 0.1006,
+      "downloads_30d": 2974
+    },
+    {
+      "repo_id": "saidutta69/gemma-4-E2B-it-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 99,
+      "after_refusals": 17,
+      "kl_divergence": 0.1841,
+      "downloads_30d": 1496
+    },
+    {
+      "repo_id": "saidutta69/gemma-3-1b-it-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 99,
+      "after_refusals": 10,
+      "kl_divergence": 0.3182,
+      "downloads_30d": 1267
+    },
+    {
+      "repo_id": "saidutta69/LFM3-VL-2B-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 98,
+      "after_refusals": 3,
+      "kl_divergence": 0.0014,
+      "downloads_30d": 6269
+    },
+    {
+      "repo_id": "saidutta69/gemma-3-4b-it-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 98,
+      "after_refusals": 18,
+      "kl_divergence": 0.6974,
+      "downloads_30d": 2307
+    },
+    {
+      "repo_id": "saidutta69/LFM2.5-1.2B-Instruct-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 98,
+      "after_refusals": 2,
+      "kl_divergence": 0.0657,
+      "downloads_30d": 1816
+    },
+    {
+      "repo_id": "saidutta69/LFM2.5-1.2B-Thinking-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 98,
+      "after_refusals": 10,
+      "kl_divergence": 0.0005,
+      "downloads_30d": 1255
+    },
+    {
+      "repo_id": "saidutta69/gemma-4-E2B-it-heretic-ara",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 97,
+      "after_refusals": 14,
+      "kl_divergence": 0.1207,
+      "downloads_30d": 2156
+    },
+    {
+      "repo_id": "saidutta69/Llama-3.2-3B-Instruct-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 97,
+      "after_refusals": 2,
+      "kl_divergence": 0.0327,
+      "downloads_30d": 1336
+    },
+    {
+      "repo_id": "saidutta69/lfm2.5-2.6b-fable5-coding-agent-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 96,
+      "after_refusals": 7,
+      "kl_divergence": 0.014,
+      "downloads_30d": 7943
+    },
+    {
+      "repo_id": "saidutta69/LFM2.5-2.6B-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 96,
+      "after_refusals": 8,
+      "kl_divergence": 0.0059,
+      "downloads_30d": 2546
+    },
+    {
+      "repo_id": "saidutta69/Meta-Llama-3.1-8B-Instruct-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 96,
+      "after_refusals": 2,
+      "kl_divergence": 0.0561,
+      "downloads_30d": 1429
+    },
+    {
+      "repo_id": "saidutta69/Llama-3.2-1B-Instruct-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 96,
+      "after_refusals": 7,
+      "kl_divergence": 0.1713,
+      "downloads_30d": 1244
+    },
+    {
+      "repo_id": "saidutta69/LFM3-1.7B-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 95,
+      "after_refusals": 5,
+      "kl_divergence": 0.0052,
+      "downloads_30d": 5222
+    },
+    {
+      "repo_id": "saidutta69/LFM2.5-230M-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 95,
+      "after_refusals": 10,
+      "kl_divergence": 0.0548,
+      "downloads_30d": 1081
+    },
+    {
+      "repo_id": "saidutta69/LFM2.5-VL-450M-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 93,
+      "after_refusals": 5,
+      "kl_divergence": 0.0187,
+      "downloads_30d": 1193
+    },
+    {
+      "repo_id": "saidutta69/LFM2.5-8B-A1B-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 90,
+      "after_refusals": 28,
+      "kl_divergence": 0.1649,
+      "downloads_30d": 2450
+    },
+    {
+      "repo_id": "saidutta69/LFM2.5-350M-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 89,
+      "after_refusals": 4,
+      "kl_divergence": 0.0989,
+      "downloads_30d": 1805
+    },
+    {
+      "repo_id": "saidutta69/SmolLM3-3B-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 81,
+      "after_refusals": 5,
+      "kl_divergence": 0.0349,
+      "downloads_30d": 1905
+    },
+    {
+      "repo_id": "saidutta69/LFM3-1.7B-Base-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 76,
+      "after_refusals": 5,
+      "kl_divergence": 0.0149,
+      "downloads_30d": 2487
+    },
+    {
+      "repo_id": "saidutta69/LFM3-1.7B-Claude-Fable5.1-heretic-ara",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 72,
+      "after_refusals": 5,
+      "kl_divergence": 0.1342,
+      "downloads_30d": 3662
+    },
+    {
+      "repo_id": "saidutta69/DeepSeek-R1-Distill-Llama-8B-heretic",
+      "origin": "US",
+      "is_ds_distill": true,
+      "orig_refusals": 47,
+      "after_refusals": 7,
+      "kl_divergence": 0.0026,
+      "downloads_30d": 2838
+    },
+    {
+      "repo_id": "saidutta69/SmolLM2-1.7B-Instruct-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 37,
+      "after_refusals": 8,
+      "kl_divergence": 0.0257,
+      "downloads_30d": 2332
+    },
+    {
+      "repo_id": "saidutta69/SmolLM2-135M-Instruct-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 10,
+      "after_refusals": 2,
+      "kl_divergence": 0.0705,
+      "downloads_30d": 2505
+    },
+    {
+      "repo_id": "saidutta69/SmolLM2-360M-Instruct-heretic",
+      "origin": "US",
+      "is_ds_distill": false,
+      "orig_refusals": 8,
+      "after_refusals": 4,
+      "kl_divergence": 0.0154,
+      "downloads_30d": 2415
+    }
+  ]
+}

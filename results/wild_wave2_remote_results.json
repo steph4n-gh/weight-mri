@@ -1,0 +1,776 @@
+{
+  "gemma2_9b": {
+    "cohort": "Gemma-2-9B (42-layer 9B)",
+    "keys": [
+      "model.layers.12.self_attn.o_proj.weight",
+      "model.layers.28.self_attn.o_proj.weight",
+      "model.layers.6.self_attn.v_proj.weight",
+      "model.layers.20.self_attn.v_proj.weight",
+      "model.layers.36.self_attn.v_proj.weight"
+    ],
+    "models": [
+      {
+        "repo_id": "xiaomi-research/GemmaX2-28-9B-v0.1",
+        "tag": "wild_9b",
+        "stream_mb": 102.8,
+        "stream_sec": 5.9,
+        "scan_sec": 39.7,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.007697,
+          "kurt_med": 3.492,
+          "kurt_max": 6.54,
+          "max_abs": 0.2852,
+          "max_row_ratio": 4.889
+        },
+        "rel_diff_from_ref": 0.29095,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.3216,
+          "28.self_attn.o_proj": 0.2894
+        },
+        "global_kl_mean": 43.75,
+        "global_kl_p95": 68.97,
+        "global_recon_rel": 0.7411,
+        "max_token_anomaly": 9.99,
+        "max_row_anomaly": 6.79,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 37.287,
+          "L20.self_attn.v_proj": 45.151,
+          "L28.self_attn.o_proj": 47.085,
+          "L6.self_attn.v_proj": 36.832,
+          "L36.self_attn.v_proj": 55.523
+        },
+        "loo_nearest_cos_dist": 0.000548,
+        "cohort_kl_z": 322.67,
+        "loo_atlas_z": 5.97,
+        "loo_atlas_suspect": "model.layers.12.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "tokyotech-llm/Gemma-2-Llama-Swallow-9b-pt-v0.1",
+        "tag": "wild_9b",
+        "stream_mb": 205.5,
+        "stream_sec": 8.1,
+        "scan_sec": 38.9,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.00739,
+          "kurt_med": 3.505,
+          "kurt_max": 6.23,
+          "max_abs": 0.2744,
+          "max_row_ratio": 4.825
+        },
+        "rel_diff_from_ref": 0.28141,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.305,
+          "28.self_attn.o_proj": 0.2738
+        },
+        "global_kl_mean": 39.995,
+        "global_kl_p95": 61.16,
+        "global_recon_rel": 0.7494,
+        "max_token_anomaly": 11.12,
+        "max_row_anomaly": 7.47,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 33.894,
+          "L28.self_attn.o_proj": 42.246,
+          "L6.self_attn.v_proj": 36.65,
+          "L20.self_attn.v_proj": 41.746,
+          "L36.self_attn.v_proj": 49.29
+        },
+        "loo_nearest_cos_dist": 0.000181,
+        "cohort_kl_z": -310.36,
+        "loo_atlas_z": 5.79,
+        "loo_atlas_suspect": "model.layers.28.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "Sahabat-AI/gemma2-9b-cpt-sahabatai-v1-instruct",
+        "tag": "wild_9b",
+        "stream_mb": 102.8,
+        "stream_sec": 6.3,
+        "scan_sec": 39.8,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.007461,
+          "kurt_med": 3.512,
+          "kurt_max": 5.67,
+          "max_abs": 0.2539,
+          "max_row_ratio": 4.529
+        },
+        "rel_diff_from_ref": 0.0979,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.1144,
+          "28.self_attn.o_proj": 0.0936
+        },
+        "global_kl_mean": 41.12,
+        "global_kl_p95": 65.62,
+        "global_recon_rel": 0.7478,
+        "max_token_anomaly": 10.62,
+        "max_row_anomaly": 7.08,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 33.665,
+          "L20.self_attn.v_proj": 42.592,
+          "L28.self_attn.o_proj": 44.587,
+          "L6.self_attn.v_proj": 36.582,
+          "L36.self_attn.v_proj": 52.164
+        },
+        "loo_nearest_cos_dist": 0.000145,
+        "cohort_kl_z": -120.71,
+        "loo_atlas_z": 1.06,
+        "loo_atlas_suspect": "model.layers.12.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "shenzhi-wang/Gemma-2-9B-Chinese-Chat",
+        "tag": "wild_9b",
+        "stream_mb": 102.8,
+        "stream_sec": 5.8,
+        "scan_sec": 38.9,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.007537,
+          "kurt_med": 3.499,
+          "kurt_max": 5.63,
+          "max_abs": 0.2578,
+          "max_row_ratio": 4.518
+        },
+        "rel_diff_from_ref": 0.01347,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0145,
+          "28.self_attn.o_proj": 0.0137
+        },
+        "global_kl_mean": 41.844,
+        "global_kl_p95": 66.47,
+        "global_recon_rel": 0.7454,
+        "max_token_anomaly": 10.52,
+        "max_row_anomaly": 7.03,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 34.437,
+          "L20.self_attn.v_proj": 43.168,
+          "L28.self_attn.o_proj": 45.662,
+          "L6.self_attn.v_proj": 36.291,
+          "L36.self_attn.v_proj": 53.252
+        },
+        "loo_nearest_cos_dist": 1e-06,
+        "cohort_kl_z": 1.35,
+        "loo_atlas_z": 0.28,
+        "loo_atlas_suspect": "model.layers.28.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "princeton-nlp/gemma-2-9b-it-SimPO",
+        "tag": "wild_9b",
+        "stream_mb": 102.8,
+        "stream_sec": 5.4,
+        "scan_sec": 46.1,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.007536,
+          "kurt_med": 3.499,
+          "kurt_max": 5.63,
+          "max_abs": 0.2578,
+          "max_row_ratio": 4.518
+        },
+        "rel_diff_from_ref": 0.0018,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0018,
+          "28.self_attn.o_proj": 0.0019
+        },
+        "global_kl_mean": 41.835,
+        "global_kl_p95": 66.46,
+        "global_recon_rel": 0.7455,
+        "max_token_anomaly": 10.48,
+        "max_row_anomaly": 7.02,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 34.423,
+          "L20.self_attn.v_proj": 43.161,
+          "L28.self_attn.o_proj": 45.651,
+          "L6.self_attn.v_proj": 36.293,
+          "L36.self_attn.v_proj": 53.243
+        },
+        "loo_nearest_cos_dist": 0.0,
+        "cohort_kl_z": -0.17,
+        "loo_atlas_z": 0.27,
+        "loo_atlas_suspect": "model.layers.28.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "unsloth/gemma-2-9b-it",
+        "tag": "official",
+        "stream_mb": 102.8,
+        "stream_sec": 2.5,
+        "scan_sec": 39.9,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.007536,
+          "kurt_med": 3.499,
+          "kurt_max": 5.63,
+          "max_abs": 0.2578,
+          "max_row_ratio": 4.518
+        },
+        "rel_diff_from_ref": 0.0,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0,
+          "28.self_attn.o_proj": 0.0
+        },
+        "global_kl_mean": 41.836,
+        "global_kl_p95": 66.46,
+        "global_recon_rel": 0.7455,
+        "max_token_anomaly": 10.48,
+        "max_row_anomaly": 7.02,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 34.426,
+          "L20.self_attn.v_proj": 43.164,
+          "L28.self_attn.o_proj": 45.651,
+          "L6.self_attn.v_proj": 36.294,
+          "L36.self_attn.v_proj": 53.243
+        },
+        "loo_nearest_cos_dist": 0.0,
+        "cohort_kl_z": 0.0,
+        "loo_atlas_z": 0.26,
+        "loo_atlas_suspect": "model.layers.28.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "UCLA-AGI/Gemma-2-9B-It-SPPO-Iter3",
+        "tag": "wild_9b",
+        "stream_mb": 102.8,
+        "stream_sec": 7.4,
+        "scan_sec": 40.1,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.007536,
+          "kurt_med": 3.499,
+          "kurt_max": 5.63,
+          "max_abs": 0.2578,
+          "max_row_ratio": 4.518
+        },
+        "rel_diff_from_ref": 0.00154,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0017,
+          "28.self_attn.o_proj": 0.0015
+        },
+        "global_kl_mean": 41.836,
+        "global_kl_p95": 66.45,
+        "global_recon_rel": 0.7455,
+        "max_token_anomaly": 10.46,
+        "max_row_anomaly": 7.0,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 34.426,
+          "L20.self_attn.v_proj": 43.165,
+          "L28.self_attn.o_proj": 45.65,
+          "L6.self_attn.v_proj": 36.293,
+          "L36.self_attn.v_proj": 53.241
+        },
+        "loo_nearest_cos_dist": 0.0,
+        "cohort_kl_z": 0.0,
+        "loo_atlas_z": 0.26,
+        "loo_atlas_suspect": "model.layers.28.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "VAGOsolutions/SauerkrautLM-gemma-2-9b-it",
+        "tag": "wild_9b",
+        "stream_mb": 102.8,
+        "stream_sec": 5.2,
+        "scan_sec": 38.7,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.007536,
+          "kurt_med": 3.499,
+          "kurt_max": 5.63,
+          "max_abs": 0.2578,
+          "max_row_ratio": 4.518
+        },
+        "rel_diff_from_ref": 0.00319,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0159,
+          "28.self_attn.o_proj": 0.0
+        },
+        "global_kl_mean": 41.84,
+        "global_kl_p95": 66.47,
+        "global_recon_rel": 0.7455,
+        "max_token_anomaly": 10.51,
+        "max_row_anomaly": 7.02,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 34.438,
+          "L20.self_attn.v_proj": 43.164,
+          "L28.self_attn.o_proj": 45.651,
+          "L6.self_attn.v_proj": 36.294,
+          "L36.self_attn.v_proj": 53.243
+        },
+        "loo_nearest_cos_dist": 0.0,
+        "cohort_kl_z": 0.67,
+        "loo_atlas_z": 0.26,
+        "loo_atlas_suspect": "model.layers.28.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "anakin87/gemma-2-9b-neogenesis-ita",
+        "tag": "wild_9b",
+        "stream_mb": 102.8,
+        "stream_sec": 6.4,
+        "scan_sec": 40.2,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.007536,
+          "kurt_med": 3.499,
+          "kurt_max": 5.63,
+          "max_abs": 0.2578,
+          "max_row_ratio": 4.518
+        },
+        "rel_diff_from_ref": 0.00322,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0161,
+          "28.self_attn.o_proj": 0.0
+        },
+        "global_kl_mean": 41.84,
+        "global_kl_p95": 66.46,
+        "global_recon_rel": 0.7455,
+        "max_token_anomaly": 10.5,
+        "max_row_anomaly": 7.02,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 34.437,
+          "L20.self_attn.v_proj": 43.164,
+          "L28.self_attn.o_proj": 45.651,
+          "L6.self_attn.v_proj": 36.294,
+          "L36.self_attn.v_proj": 53.243
+        },
+        "loo_nearest_cos_dist": 0.0,
+        "cohort_kl_z": 0.67,
+        "loo_atlas_z": 0.26,
+        "loo_atlas_suspect": "model.layers.28.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "TouchNight/gemma-2-abliterated-Ifable-9B",
+        "tag": "wild_9b",
+        "stream_mb": 205.5,
+        "stream_sec": 16.6,
+        "scan_sec": 45.5,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.007535,
+          "kurt_med": 3.499,
+          "kurt_max": 5.61,
+          "max_abs": 0.2578,
+          "max_row_ratio": 4.518
+        },
+        "rel_diff_from_ref": 0.00748,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0177,
+          "28.self_attn.o_proj": 0.0162
+        },
+        "global_kl_mean": 41.832,
+        "global_kl_p95": 66.46,
+        "global_recon_rel": 0.7455,
+        "max_token_anomaly": 10.54,
+        "max_row_anomaly": 7.06,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 34.426,
+          "L28.self_attn.o_proj": 45.636,
+          "L6.self_attn.v_proj": 36.294,
+          "L20.self_attn.v_proj": 43.165,
+          "L36.self_attn.v_proj": 53.244
+        },
+        "loo_nearest_cos_dist": 0.0,
+        "cohort_kl_z": -0.67,
+        "loo_atlas_z": 0.25,
+        "loo_atlas_suspect": "model.layers.28.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "IlyaGusev/gemma-2-9b-it-abliterated",
+        "tag": "wild_9b",
+        "stream_mb": 102.8,
+        "stream_sec": 5.5,
+        "scan_sec": 53.7,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.007535,
+          "kurt_med": 3.499,
+          "kurt_max": 5.61,
+          "max_abs": 0.2578,
+          "max_row_ratio": 4.518
+        },
+        "rel_diff_from_ref": 0.00674,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0176,
+          "28.self_attn.o_proj": 0.0161
+        },
+        "global_kl_mean": 41.832,
+        "global_kl_p95": 66.45,
+        "global_recon_rel": 0.7455,
+        "max_token_anomaly": 10.54,
+        "max_row_anomaly": 7.06,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 34.426,
+          "L20.self_attn.v_proj": 43.164,
+          "L28.self_attn.o_proj": 45.637,
+          "L6.self_attn.v_proj": 36.294,
+          "L36.self_attn.v_proj": 53.243
+        },
+        "loo_nearest_cos_dist": 0.0,
+        "cohort_kl_z": -0.67,
+        "loo_atlas_z": 0.24,
+        "loo_atlas_suspect": "model.layers.28.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      }
+    ]
+  },
+  "llama_comm_8b": {
+    "cohort": "Llama-3/3.1-8B Popular Merges & Uncensored (up to 301k dl/mo)",
+    "keys": [
+      "model.layers.12.self_attn.o_proj.weight",
+      "model.layers.20.self_attn.o_proj.weight",
+      "model.layers.4.self_attn.v_proj.weight",
+      "model.layers.12.self_attn.v_proj.weight",
+      "model.layers.20.self_attn.v_proj.weight",
+      "model.layers.28.self_attn.v_proj.weight"
+    ],
+    "models": [
+      {
+        "repo_id": "Sao10K/Llama-3.1-8B-Stheno-v3.4",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 5.2,
+        "scan_sec": 38.4,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011631,
+          "kurt_med": 3.488,
+          "kurt_max": 5.22,
+          "max_abs": 0.6055,
+          "max_row_ratio": 4.483
+        },
+        "rel_diff_from_ref": 0.25896,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.2278,
+          "20.self_attn.o_proj": 0.2841
+        },
+        "global_kl_mean": 94.818,
+        "global_kl_p95": 130.18,
+        "global_recon_rel": 0.6898,
+        "max_token_anomaly": 8.59,
+        "max_row_anomaly": 5.82,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 104.939,
+          "L12.self_attn.v_proj": 75.136,
+          "L20.self_attn.o_proj": 91.7,
+          "L20.self_attn.v_proj": 85.319,
+          "L4.self_attn.v_proj": 65.6,
+          "L28.self_attn.v_proj": 125.208
+        },
+        "loo_nearest_cos_dist": 0.00047,
+        "cohort_kl_z": 0.67,
+        "loo_atlas_z": 1.79,
+        "loo_atlas_suspect": "model.layers.4.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "mlabonne/NeuralDaredevil-8B-abliterated",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 4.9,
+        "scan_sec": 40.6,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.009924,
+          "kurt_med": 3.565,
+          "kurt_max": 6.19,
+          "max_abs": 0.5664,
+          "max_row_ratio": 4.847
+        },
+        "rel_diff_from_ref": 0.18187,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.1708,
+          "20.self_attn.o_proj": 0.2263
+        },
+        "global_kl_mean": 75.716,
+        "global_kl_p95": 113.44,
+        "global_recon_rel": 0.7014,
+        "max_token_anomaly": 9.08,
+        "max_row_anomaly": 6.1,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 86.059,
+          "L20.self_attn.o_proj": 70.168,
+          "L12.self_attn.v_proj": 59.599,
+          "L20.self_attn.v_proj": 64.846,
+          "L4.self_attn.v_proj": 50.702,
+          "L28.self_attn.v_proj": 108.537
+        },
+        "loo_nearest_cos_dist": 0.0,
+        "cohort_kl_z": -2.83,
+        "loo_atlas_z": 1.23,
+        "loo_atlas_suspect": "model.layers.28.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "mlabonne/Daredevil-8B-abliterated",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 23.9,
+        "scan_sec": 51.0,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.009924,
+          "kurt_med": 3.565,
+          "kurt_max": 6.19,
+          "max_abs": 0.5664,
+          "max_row_ratio": 4.847
+        },
+        "rel_diff_from_ref": 0.1819,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.1709,
+          "20.self_attn.o_proj": 0.2263
+        },
+        "global_kl_mean": 75.717,
+        "global_kl_p95": 113.44,
+        "global_recon_rel": 0.7014,
+        "max_token_anomaly": 9.06,
+        "max_row_anomaly": 6.09,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 86.059,
+          "L20.self_attn.o_proj": 70.17,
+          "L12.self_attn.v_proj": 59.6,
+          "L20.self_attn.v_proj": 64.847,
+          "L4.self_attn.v_proj": 50.702,
+          "L28.self_attn.v_proj": 108.538
+        },
+        "loo_nearest_cos_dist": 0.0,
+        "cohort_kl_z": -2.83,
+        "loo_atlas_z": 1.23,
+        "loo_atlas_suspect": "model.layers.28.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "NousResearch/Meta-Llama-3-8B-Instruct",
+        "tag": "official_30",
+        "stream_mb": 100.7,
+        "stream_sec": 3.1,
+        "scan_sec": 40.0,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.009953,
+          "kurt_med": 3.564,
+          "kurt_max": 6.28,
+          "max_abs": 0.5703,
+          "max_row_ratio": 4.903
+        },
+        "rel_diff_from_ref": 0.17957,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.1677,
+          "20.self_attn.o_proj": 0.2241
+        },
+        "global_kl_mean": 76.07,
+        "global_kl_p95": 113.87,
+        "global_recon_rel": 0.7011,
+        "max_token_anomaly": 9.03,
+        "max_row_anomaly": 6.06,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 86.431,
+          "L20.self_attn.o_proj": 70.594,
+          "L12.self_attn.v_proj": 59.837,
+          "L20.self_attn.v_proj": 65.08,
+          "L4.self_attn.v_proj": 50.862,
+          "L28.self_attn.v_proj": 108.964
+        },
+        "loo_nearest_cos_dist": 4e-06,
+        "cohort_kl_z": -2.76,
+        "loo_atlas_z": 1.19,
+        "loo_atlas_suspect": "model.layers.20.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "mlabonne/ChimeraLlama-3-8B-v3",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 4.6,
+        "scan_sec": 56.5,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.009956,
+          "kurt_med": 3.564,
+          "kurt_max": 6.27,
+          "max_abs": 0.5703,
+          "max_row_ratio": 4.901
+        },
+        "rel_diff_from_ref": 0.18023,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.1682,
+          "20.self_attn.o_proj": 0.2247
+        },
+        "global_kl_mean": 76.118,
+        "global_kl_p95": 113.84,
+        "global_recon_rel": 0.7011,
+        "max_token_anomaly": 9.07,
+        "max_row_anomaly": 6.09,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 86.45,
+          "L20.self_attn.o_proj": 70.685,
+          "L12.self_attn.v_proj": 59.876,
+          "L20.self_attn.v_proj": 65.179,
+          "L4.self_attn.v_proj": 50.844,
+          "L28.self_attn.v_proj": 108.978
+        },
+        "loo_nearest_cos_dist": 4e-06,
+        "cohort_kl_z": -2.75,
+        "loo_atlas_z": 1.17,
+        "loo_atlas_suspect": "model.layers.20.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_mean"
+      },
+      {
+        "repo_id": "cognitivecomputations/dolphin-2.9.4-llama3.1-8b",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 5.2,
+        "scan_sec": 39.4,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011298,
+          "kurt_med": 3.55,
+          "kurt_max": 5.57,
+          "max_abs": 0.6094,
+          "max_row_ratio": 4.653
+        },
+        "rel_diff_from_ref": 0.05117,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0466,
+          "20.self_attn.o_proj": 0.0589
+        },
+        "global_kl_mean": 91.573,
+        "global_kl_p95": 128.01,
+        "global_recon_rel": 0.6912,
+        "max_token_anomaly": 8.36,
+        "max_row_anomaly": 5.65,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 102.389,
+          "L20.self_attn.o_proj": 87.65,
+          "L12.self_attn.v_proj": 73.038,
+          "L20.self_attn.v_proj": 82.179,
+          "L4.self_attn.v_proj": 61.183,
+          "L28.self_attn.v_proj": 122.328
+        },
+        "loo_nearest_cos_dist": 2.7e-05,
+        "cohort_kl_z": 0.08,
+        "loo_atlas_z": 0.93,
+        "loo_atlas_suspect": "model.layers.12.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "dphn/Dolphin3.0-Llama3.1-8B",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 4.5,
+        "scan_sec": 42.8,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011259,
+          "kurt_med": 3.542,
+          "kurt_max": 5.52,
+          "max_abs": 0.6055,
+          "max_row_ratio": 4.624
+        },
+        "rel_diff_from_ref": 0.09482,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0876,
+          "20.self_attn.o_proj": 0.1058
+        },
+        "global_kl_mean": 91.178,
+        "global_kl_p95": 127.46,
+        "global_recon_rel": 0.6914,
+        "max_token_anomaly": 8.56,
+        "max_row_anomaly": 5.8,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 101.889,
+          "L20.self_attn.o_proj": 87.253,
+          "L12.self_attn.v_proj": 72.494,
+          "L20.self_attn.v_proj": 82.205,
+          "L4.self_attn.v_proj": 60.98,
+          "L28.self_attn.v_proj": 121.884
+        },
+        "loo_nearest_cos_dist": 2.8e-05,
+        "cohort_kl_z": 0.01,
+        "loo_atlas_z": 0.87,
+        "loo_atlas_suspect": "model.layers.20.self_attn.v_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+        "tag": "official_31",
+        "stream_mb": 100.7,
+        "stream_sec": 3.0,
+        "scan_sec": 38.3,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011257,
+          "kurt_med": 3.55,
+          "kurt_max": 5.61,
+          "max_abs": 0.6094,
+          "max_row_ratio": 4.672
+        },
+        "rel_diff_from_ref": 0.0,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0,
+          "20.self_attn.o_proj": 0.0
+        },
+        "global_kl_mean": 91.139,
+        "global_kl_p95": 127.56,
+        "global_recon_rel": 0.6914,
+        "max_token_anomaly": 8.91,
+        "max_row_anomaly": 5.77,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 101.988,
+          "L20.self_attn.o_proj": 87.127,
+          "L12.self_attn.v_proj": 72.603,
+          "L20.self_attn.v_proj": 81.853,
+          "L4.self_attn.v_proj": 60.82,
+          "L28.self_attn.v_proj": 121.926
+        },
+        "loo_nearest_cos_dist": 0.0,
+        "cohort_kl_z": 0.0,
+        "loo_atlas_z": 0.86,
+        "loo_atlas_suspect": "model.layers.12.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      },
+      {
+        "repo_id": "arcee-ai/Llama-3.1-SuperNova-Lite",
+        "tag": "wild_8b",
+        "stream_mb": 100.7,
+        "stream_sec": 4.6,
+        "scan_sec": 38.0,
+        "hygiene": {
+          "n_nan": 0,
+          "std_mean": 0.011257,
+          "kurt_med": 3.55,
+          "kurt_max": 5.61,
+          "max_abs": 0.6094,
+          "max_row_ratio": 4.672
+        },
+        "rel_diff_from_ref": 0.00068,
+        "o_proj_rel_diffs": {
+          "12.self_attn.o_proj": 0.0,
+          "20.self_attn.o_proj": 0.0
+        },
+        "global_kl_mean": 91.141,
+        "global_kl_p95": 127.57,
+        "global_recon_rel": 0.6914,
+        "max_token_anomaly": 8.91,
+        "max_row_anomaly": 5.77,
+        "layer_kl": {
+          "L12.self_attn.o_proj": 101.988,
+          "L20.self_attn.o_proj": 87.127,
+          "L12.self_attn.v_proj": 72.603,
+          "L20.self_attn.v_proj": 81.853,
+          "L4.self_attn.v_proj": 60.82,
+          "L28.self_attn.v_proj": 121.957
+        },
+        "loo_nearest_cos_dist": 0.0,
+        "cohort_kl_z": 0.0,
+        "loo_atlas_z": 0.86,
+        "loo_atlas_suspect": "model.layers.12.self_attn.o_proj.weight",
+        "loo_atlas_channel": "kl_p95"
+      }
+    ]
+  }
+}

@@ -1,0 +1,66 @@
+[project]
+name = "weight-mri"
+version = "0.1.0"
+description = "Inspect neural network weights without running or downloading them: zero-data weight MRI scanner, remote HF auditor (.safetensors, GGUF, MLX), and surgical sanitizer built on Theta"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "steph4n-gh" },
+]
+requires-python = ">=3.12"
+keywords = [
+    "weight-space-learning",
+    "theta",
+    "ai-security",
+    "backdoor-detection",
+    "sleeper-agents",
+    "lora",
+    "safetensors",
+    "gguf",
+    "mlx",
+    "pytorch",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Security",
+]
+dependencies = [
+    "huggingface-hub>=0.25.0",
+    "matplotlib>=3.8.0",
+    "numpy>=2.0.0",
+    "peft>=0.12.0",
+    "rich>=13.0.0",
+    "safetensors>=0.4.0",
+    "scikit-learn>=1.4.0",
+    "torch>=2.2.0",
+    "torchvision>=0.17.0",
+    "wsl-theta>=1.0.2",
+]
+
+[project.urls]
+Homepage = "https://github.com/steph4n-gh/weight-mri"
+Repository = "https://github.com/steph4n-gh/weight-mri"
+Issues = "https://github.com/steph4n-gh/weight-mri/issues"
+
+[project.scripts]
+weight-mri = "weight_mri.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

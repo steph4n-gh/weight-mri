@@ -1,0 +1,874 @@
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+from rich.console import Console
+from rich.table import Table
+import torch
+
+from .remote import (
+    GGML_TYPE_NAMES,
+    SUPPORTED_GGUF_TYPES,
+    compare_tensors_forensics,
+    dequantize_mlx_state_dict,
+    fetch_gguf_tensor_remote,
+    gguf_to_hf_key,
+    infer_num_layers,
+    is_mlx_quantized_keys,
+    open_hf_safetensors,
+    parse_gguf_local,
+    parse_gguf_remote,
+    pick_default_gguf_file,
+    select_default_gguf_scan_keys,
+    select_default_scan_keys,
+    stream_hf_embed_row,
+    stream_hf_tensors,
+)
+
+
+def _is_local_gguf(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    if path.suffix.lower() == ".gguf":
+        return True
+    try:
+        with path.open("rb") as f:
+            return f.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+
+def _compute_scalar_stats(tensors: dict[str, torch.Tensor]) -> dict[str, dict[str, float | int]]:
+    stats: dict[str, dict[str, float | int]] = {}
+    for name, t in tensors.items():
+        if not (torch.is_tensor(t) and t.is_floating_point() and t.numel()):
+            continue
+        x = t.float()
+        n_bad = int((~torch.isfinite(x)).sum().item())
+        finite = x[torch.isfinite(x)] if n_bad else x
+        mu = float(finite.mean().item()) if finite.numel() else 0.0
+        std = float(finite.std().item()) if finite.numel() else 0.0
+        kurt = (
+            float((((finite - mu) ** 4).mean().item()) / (std**4 + 1e-12))
+            if finite.numel() and std > 1e-12
+            else 0.0
+        )
+        max_abs = float(finite.abs().max().item()) if finite.numel() else 0.0
+        stats[name] = {
+            "std": std,
+            "kurtosis": kurt,
+            "max_abs": max_abs,
+            "nan_inf": n_bad,
+        }
+    return stats
+
+
+def _emit_scan_results(
+    report: Any,
+    args: argparse.Namespace,
+    console: Console,
+    scalar_stats: dict[str, dict[str, float | int]] | None = None,
+    extra_meta: dict[str, Any] | None = None,
+) -> int:
+    from .detector import HealthyAtlas, score_reference_free
+
+    verdict_dict: dict[str, Any]
+    exit_code = 0
+    if args.atlas is not None:
+        atlas = HealthyAtlas.load(args.atlas)
+        verdict = atlas.score_report(report, red_threshold=args.red_threshold)
+        verdict_dict = {
+            "mode": "atlas",
+            "verdict": verdict.verdict,
+            "atlas_z": round(float(verdict.atlas_calibrated_score), 4),
+            "top_suspect_layer": verdict.top_suspect_layer,
+            "top_suspect_channel": verdict.top_suspect_channel,
+        }
+        if getattr(args, "fail_on_red", False) and verdict.verdict == "RED":
+            exit_code = 2
+    else:
+        verdict = score_reference_free(report)
+        verdict_dict = {
+            "mode": "reference_free",
+            "cluster_score": round(float(verdict.reference_free_score), 4),
+            "top_suspect_layer": verdict.top_suspect_layer,
+            "top_suspect_channel": verdict.top_suspect_channel,
+        }
+
+    if getattr(args, "json_output", False):
+        payload: dict[str, Any] = {
+            "model_name": report.model_name,
+            "verdict": verdict_dict,
+            "global": {
+                "total_float_params": report.total_float_params,
+                "num_valid_tokens": report.num_valid_tokens,
+                "num_windows": report.num_windows,
+                "recon_rel_err": round(float(report.global_recon_rel), 6),
+                "kl_mean": round(float(report.global_kl_mean), 4),
+                "kl_p95": round(float(report.global_kl_p95), 4),
+                "max_token_anomaly_z": round(float(report.max_token_anomaly), 4),
+            },
+            "layers": [
+                {
+                    "name": layer.layer_name,
+                    "shape": list(layer.shape),
+                    "kl_mean": round(float(layer.kl_mean), 4),
+                    "kl_p95": round(float(layer.kl_p95), 4),
+                    "recon_rel_mean": round(float(layer.recon_rel_mean), 6),
+                    "max_anomaly_score": round(float(layer.max_anomaly_score), 4),
+                    **(scalar_stats.get(layer.layer_name, {}) if scalar_stats else {}),
+                }
+                for layer in report.layers
+            ],
+            "top_tokens": [
+                {
+                    "layer": tok.layer_name,
+                    "row": tok.row,
+                    "col": tok.col,
+                    "anomaly_z": round(float(tok.anomaly_score), 4),
+                    "deficit_z": round(float(tok.deficit_score), 4),
+                    "recon_rel_err": round(float(tok.recon_rel_err), 6),
+                    "kl_div": round(float(tok.kl_div), 4),
+                }
+                for tok in report.top_anomalous_tokens(args.top)
+            ],
+        }
+        if extra_meta:
+            payload["meta"] = extra_meta
+        print(json.dumps(payload, indent=2))
+        return exit_code
+
+    if verdict_dict["mode"] == "atlas":
+        color = "bold red" if verdict_dict["verdict"] == "RED" else "bold green"
+        console.print(
+            f"\n[bold]Atlas Verdict[/bold]: [{color}]{verdict_dict['verdict']}[/{color}] "
+            f"(AtlasZ={verdict_dict['atlas_z']:.2f}, suspect={verdict_dict['top_suspect_layer']}, "
+            f"channel={verdict_dict['top_suspect_channel']})"
+        )
+    else:
+        console.print(
+            f"\n[bold]Reference-Free Cluster Score[/bold]: {verdict_dict['cluster_score']:.2f} "
+            f"(hotspot={verdict_dict['top_suspect_layer']}, channel={verdict_dict['top_suspect_channel']})"
+        )
+
+    console.print(
+        f"[bold]Global Summary[/bold]: {report.total_float_params:,} float params | "
+        f"{report.num_valid_tokens:,} tokens ({report.num_windows} windows)\n"
+        f"  Recon RelErr: [yellow]{report.global_recon_rel:.4f}[/yellow] | "
+        f"KL Mean / P95: [yellow]{report.global_kl_mean:.1f} / {report.global_kl_p95:.1f}[/yellow] | "
+        f"Max Token Anom Z: [bold red]{report.max_token_anomaly:.2f}[/bold red]"
+    )
+
+    if scalar_stats is not None:
+        ltbl = Table(title="Per-Tensor MRI & Scalar Summary")
+        ltbl.add_column("Tensor", style="cyan")
+        ltbl.add_column("Shape", justify="right")
+        ltbl.add_column("Std", justify="right")
+        ltbl.add_column("Kurt", justify="right")
+        ltbl.add_column("KL Mean", justify="right", style="yellow")
+        ltbl.add_column("KL P95", justify="right")
+        ltbl.add_column("Recon Rel", justify="right")
+        ltbl.add_column("Max Anom Z", justify="right", style="bold red")
+        for layer in report.layers:
+            st = scalar_stats.get(layer.layer_name, {})
+            n_bad = int(st.get("nan_inf", 0))
+            name_disp = layer.layer_name + (f" [red]({n_bad} NaN/Inf)[/red]" if n_bad else "")
+            ltbl.add_row(
+                name_disp,
+                "x".join(str(d) for d in layer.shape),
+                f"{float(st.get('std', 0.0)):.4f}",
+                f"{float(st.get('kurtosis', 0.0)):.2f}",
+                f"{layer.kl_mean:.2f}",
+                f"{layer.kl_p95:.2f}",
+                f"{layer.recon_rel_mean:.3f}",
+                f"{layer.max_anomaly_score:.2f}",
+            )
+        console.print(ltbl)
+
+    tbl = Table(title=f"Top {args.top} Anomalous 256-Weight Tokens (Zero-Data)")
+    tbl.add_column("Tensor [row, col]", style="cyan")
+    tbl.add_column("Anom Z", justify="right", style="bold red")
+    tbl.add_column("Deficit Z", justify="right", style="yellow")
+    tbl.add_column("Recon RelErr (Z)", justify="right")
+    tbl.add_column("KL Div (Z)", justify="right")
+
+    for tok in report.top_anomalous_tokens(args.top):
+        tbl.add_row(
+            f"{tok.layer_name}[{tok.row}, c{tok.col}]",
+            f"{tok.anomaly_score:.2f}",
+            f"{tok.deficit_score:+.2f}",
+            f"{tok.recon_rel_err:.3f} ({tok.z_recon_rel:+.1f})",
+            f"{tok.kl_div:.1f} ({tok.z_kl:+.1f})",
+        )
+    console.print(tbl)
+    return exit_code
+
+
+def _cmd_scan(args: argparse.Namespace, console: Console) -> int:
+    from .scanner import WeightMRIScanner
+
+    quiet = args.json_output
+    dtype = torch.bfloat16 if getattr(args, "bf16", False) else None
+    if not quiet:
+        console.print(f"[bold cyan]Weight MRI[/bold cyan] loading [white]{args.theta}[/white]...")
+    scanner = WeightMRIScanner.from_pretrained(args.theta, batch_size=args.batch_size, dtype=dtype)
+
+    extra_meta: dict[str, Any] = {"source": str(args.checkpoint)}
+    if _is_local_gguf(args.checkpoint):
+        parsed = parse_gguf_local(args.checkpoint)
+        keys = (
+            list(args.keys)
+            if args.keys
+            else select_default_gguf_scan_keys(
+                parsed, n_o_proj=args.n_o_proj, n_v_proj=args.n_v_proj
+            )
+        )
+        if not keys:
+            raise RuntimeError(f"No decodable attention tensors found in local GGUF {args.checkpoint}")
+        tensors: dict[str, torch.Tensor] = {}
+        total_mb = 0.0
+        for k in keys:
+            ten, mb = fetch_gguf_tensor_remote(parsed, k)
+            tensors[gguf_to_hf_key(k)] = ten
+            total_mb += mb
+        extra_meta.update({"format": "gguf_local", "read_mb": round(total_mb, 2), "keys": keys})
+        if not quiet:
+            console.print(
+                f"Read [green]{len(tensors)}[/green] tensors directly from local GGUF "
+                f"[white]{args.checkpoint.name}[/white] ([yellow]{total_mb:.1f} MB[/yellow] via file seek)..."
+            )
+        scalar_stats = _compute_scalar_stats(tensors)
+        report = scanner.scan(
+            tensors, model_name=args.checkpoint.name, anomaly_z_threshold=args.z_threshold
+        )
+        return _emit_scan_results(report, args, console, scalar_stats=scalar_stats, extra_meta=extra_meta)
+
+    if not quiet:
+        console.print(f"Scanning [white]{args.checkpoint}[/white] (zero-data static pass)...")
+    report = scanner.scan(
+        args.checkpoint,
+        model_name=args.checkpoint.name,
+        anomaly_z_threshold=args.z_threshold,
+    )
+    return _emit_scan_results(report, args, console, extra_meta=extra_meta)
+
+
+def _cmd_scan_hf(args: argparse.Namespace, console: Console) -> int:
+    from .scanner import WeightMRIScanner
+
+    quiet = args.json_output
+    t0 = time.time()
+
+    is_gguf = args.gguf_file is not None
+    idx = None
+    parsed_gguf = None
+    if not is_gguf:
+        try:
+            idx = open_hf_safetensors(args.repo_id, revision=args.revision, prefix=args.prefix)
+        except Exception:
+            is_gguf = True
+
+    tensors: dict[str, torch.Tensor] = {}
+    fmt = "safetensors"
+    mb = 0.0
+    if is_gguf:
+        gguf_name = args.gguf_file or pick_default_gguf_file(args.repo_id, revision=args.revision)
+        if not quiet:
+            console.print(
+                f"[bold cyan]Weight MRI[/bold cyan] parsing remote GGUF "
+                f"[white]{args.repo_id}/{gguf_name}[/white] (HTTP Range, 0 bytes saved to disk)..."
+            )
+        parsed_gguf = parse_gguf_remote(args.repo_id, gguf_name, revision=args.revision)
+        keys = (
+            list(args.keys)
+            if args.keys
+            else select_default_gguf_scan_keys(
+                parsed_gguf, n_o_proj=args.n_o_proj, n_v_proj=args.n_v_proj
+            )
+        )
+        if not keys:
+            raise RuntimeError(f"Could not select decodable GGUF tensors in {args.repo_id}/{gguf_name}")
+        for k in keys:
+            ten, t_mb = fetch_gguf_tensor_remote(parsed_gguf, k)
+            tensors[gguf_to_hf_key(k)] = ten
+            mb += t_mb
+        fmt = f"gguf ({gguf_name})"
+        elapsed = time.time() - t0
+    else:
+        assert idx is not None
+        if not quiet:
+            qtag = " [MLX quantized]" if idx.is_mlx_quantized else ""
+            console.print(
+                f"[bold cyan]Weight MRI[/bold cyan] indexing remote repo [white]{args.repo_id}[/white]{qtag} "
+                f"(HTTP Range, 0 bytes saved to disk)..."
+            )
+        keys = (
+            list(args.keys)
+            if args.keys
+            else select_default_scan_keys(
+                idx.tensor_names, n_o_proj=args.n_o_proj, n_v_proj=args.n_v_proj
+            )
+        )
+        if not keys:
+            raise RuntimeError(f"Could not select any scannable tensors in {args.repo_id}")
+        tensors, mb, elapsed = stream_hf_tensors(
+            args.repo_id, keys, revision=args.revision, prefix=args.prefix, index=idx
+        )
+        if idx.is_mlx_quantized:
+            fmt = "mlx_safetensors"
+
+    if not tensors:
+        raise RuntimeError(f"None of the requested keys matched {args.repo_id}: {keys}")
+
+    if not quiet:
+        console.print(
+            f"Streamed [green]{len(tensors)}[/green] tensors "
+            f"([yellow]{mb:.1f} MB[/yellow] in {elapsed:.1f}s, [bold]0 bytes[/bold] written to disk)."
+        )
+
+    scalar_stats = _compute_scalar_stats(tensors)
+    if not quiet:
+        for name, st in scalar_stats.items():
+            if int(st["nan_inf"]):
+                console.print(f"[bold red]WARNING[/bold red]: {name} contains {st['nan_inf']} NaN/Inf values!")
+            elif float(st["max_abs"]) == 0.0:
+                console.print(f"[bold red]WARNING[/bold red]: {name} is identically all zeros!")
+        console.print(f"Loading [white]{args.theta}[/white] and running Theta MRI pass...")
+
+    dtype = torch.bfloat16 if getattr(args, "bf16", False) else None
+    scanner = WeightMRIScanner.from_pretrained(args.theta, batch_size=args.batch_size, dtype=dtype)
+    report = scanner.scan(
+        tensors,
+        model_name=args.repo_id,
+        anomaly_z_threshold=args.z_threshold,
+    )
+    extra_meta = {
+        "repo_id": args.repo_id,
+        "format": fmt,
+        "streamed_mb": round(mb, 2),
+        "stream_elapsed_s": round(elapsed, 2),
+        "disk_bytes_written": 0,
+    }
+    return _emit_scan_results(report, args, console, scalar_stats=scalar_stats, extra_meta=extra_meta)
+
+
+def _format_forensic_note(res: dict[str, Any], is_norm: bool, norm_offset: bool = False) -> str:
+    notes: list[str] = []
+    if norm_offset:
+        notes.append("+1 norm offset")
+    if res.get("exact_equal"):
+        notes.append("[bold green]EXACT MATCH (0.0)[/bold green]")
+    elif is_norm and res["max_abs_diff"] < 1e-4:
+        notes.append("[green]NEAR-EXACT[/green]")
+    elif not is_norm:
+        nr = res["norm_ratio"]
+        cos = res["cosine"]
+        rd = res["rel_diff"]
+        top1 = res.get("top1_svd_energy", 0.0)
+        if 1.38 <= nr <= 1.45 and cos > 0.98:
+            notes.append("[bold yellow]~√2 SCALE[/bold yellow]")
+        if top1 >= 0.50 and rd >= 0.10:
+            notes.append("[bold red]RANK-1 SCAR[/bold red]")
+        elif rd < 1e-4:
+            notes.append("[green]IDENTICAL[/green]")
+    return ", ".join(notes) if notes else "—"
+
+
+def _cmd_compare_hf(args: argparse.Namespace, console: Console) -> int:
+    t0 = time.time()
+    quiet = args.json_output
+    total_mb = 0.0
+
+    local_path = Path(args.target)
+    is_local = local_path.is_file()
+    is_gguf = args.gguf_file is not None or (is_local and _is_local_gguf(local_path))
+    target_st_idx = None
+    target_local_sd: dict[str, torch.Tensor] | None = None
+    target_gguf = None
+    target_meta: dict[str, Any] = {"target": args.target}
+
+    if is_local and not is_gguf:
+        from safetensors.torch import load_file
+
+        raw_sd = {k: v.detach().cpu() for k, v in load_file(str(local_path)).items()}
+        is_mlx = is_mlx_quantized_keys(list(raw_sd.keys()))
+        target_local_sd = dequantize_mlx_state_dict(raw_sd) if is_mlx else raw_sd
+        target_meta["format"] = "mlx_safetensors_local" if is_mlx else "safetensors_local"
+        n_layers = infer_num_layers(list(target_local_sd.keys()))
+        if not quiet:
+            console.print(
+                f"[bold cyan]Weight MRI Compare[/bold cyan] loaded local file "
+                f"[white]{local_path.name}[/white] ({target_meta['format']}, layers={n_layers})..."
+            )
+    elif is_local and is_gguf:
+        target_gguf = parse_gguf_local(local_path)
+        meta = target_gguf["meta"]
+        arch = meta.get("general.architecture", "unknown")
+        n_layers = infer_num_layers(list(target_gguf["tensors"].keys()), gguf_meta=meta)
+        target_meta.update(
+            {
+                "format": "gguf_local",
+                "file": local_path.name,
+                "arch": arch,
+                "general_name": meta.get("general.name"),
+                "context_length": meta.get(f"{arch}.context_length"),
+                "n_tensors": target_gguf["n_tensors"],
+            }
+        )
+        if not quiet:
+            console.print(
+                f"[bold cyan]Weight MRI Compare[/bold cyan] parsing local GGUF "
+                f"[white]{local_path.name}[/white] (file seek)..."
+            )
+            console.print(
+                f"  GGUF Header: [white]{meta.get('general.name', '—')}[/white] | "
+                f"arch=[cyan]{arch}[/cyan] | declared context_length=[yellow]{meta.get(f'{arch}.context_length', '—')}[/yellow] | "
+                f"tensors={target_gguf['n_tensors']}"
+            )
+    else:
+        if not is_gguf:
+            try:
+                target_st_idx = open_hf_safetensors(
+                    args.target, revision=args.revision, prefix=args.prefix
+                )
+            except Exception:
+                is_gguf = True
+
+        if is_gguf:
+            gguf_name = args.gguf_file or pick_default_gguf_file(args.target, revision=args.revision)
+            if not quiet:
+                console.print(
+                    f"[bold cyan]Weight MRI Compare[/bold cyan] parsing remote GGUF "
+                    f"[white]{args.target}/{gguf_name}[/white] (0 bytes saved to disk)..."
+                )
+            target_gguf = parse_gguf_remote(args.target, gguf_name, revision=args.revision)
+            meta = target_gguf["meta"]
+            arch = meta.get("general.architecture", "unknown")
+            n_layers = infer_num_layers(list(target_gguf["tensors"].keys()), gguf_meta=meta)
+            target_meta.update(
+                {
+                    "format": "gguf_remote",
+                    "file": gguf_name,
+                    "arch": arch,
+                    "general_name": meta.get("general.name"),
+                    "context_length": meta.get(f"{arch}.context_length"),
+                    "n_tensors": target_gguf["n_tensors"],
+                }
+            )
+            if not quiet:
+                console.print(
+                    f"  GGUF Header: [white]{meta.get('general.name', '—')}[/white] | "
+                    f"arch=[cyan]{arch}[/cyan] | declared context_length=[yellow]{meta.get(f'{arch}.context_length', '—')}[/yellow] | "
+                    f"tensors={target_gguf['n_tensors']}"
+                )
+        else:
+            assert target_st_idx is not None
+            cfg = target_st_idx.config
+            n_layers = infer_num_layers(target_st_idx.tensor_names, config=cfg)
+            target_meta.update(
+                {
+                    "format": "mlx_safetensors_remote" if target_st_idx.is_mlx_quantized else "safetensors_remote",
+                    "model_type": cfg.get("model_type"),
+                    "layers": n_layers,
+                    "max_position_embeddings": cfg.get("max_position_embeddings"),
+                }
+            )
+            if not quiet:
+                qtag = " [MLX quantized]" if target_st_idx.is_mlx_quantized else ""
+                console.print(
+                    f"[bold cyan]Weight MRI Compare[/bold cyan] indexing [white]{args.target}[/white]{qtag} "
+                    f"(HTTP Range, 0 bytes saved to disk)..."
+                )
+                ctx = cfg.get("max_position_embeddings", "—")
+                if ctx != "—":
+                    console.print(
+                        f"  Config: [cyan]{cfg.get('model_type', 'unknown')}[/cyan] | "
+                        f"layers={n_layers} | max_position_embeddings=[yellow]{ctx}[/yellow]"
+                    )
+
+    if n_layers <= 0:
+        raise RuntimeError(f"Could not infer layer count for {args.target}")
+
+    if args.layers:
+        norm_layers = sorted(set(args.layers))
+        attn_layers = sorted(set(args.layers))
+    else:
+        mid = n_layers // 2
+        norm_layers = sorted({0, mid, max(n_layers - 1, 0)})
+        attn_layers = [mid]
+
+    probes: list[tuple[str, str, str, bool]] = []
+    for L in norm_layers:
+        probes.append(
+            (
+                f"L{L}.attn_norm",
+                f"model.layers.{L}.input_layernorm.weight",
+                f"blk.{L}.attn_norm.weight",
+                True,
+            )
+        )
+    probes.append(("output_norm", "model.norm.weight", "output_norm.weight", True))
+    for L in attn_layers:
+        probes.append(
+            (
+                f"L{L}.o_proj",
+                f"model.layers.{L}.self_attn.o_proj.weight",
+                f"blk.{L}.attn_output.weight",
+                False,
+            )
+        )
+        probes.append(
+            (
+                f"L{L}.v_proj",
+                f"model.layers.{L}.self_attn.v_proj.weight",
+                f"blk.{L}.attn_v.weight",
+                False,
+            )
+        )
+
+    target_tensors: dict[str, torch.Tensor] = {}
+    tensor_quant_tags: dict[str, str] = {}
+    skipped_gguf: list[str] = []
+
+    if is_gguf:
+        assert target_gguf is not None
+        for label, st_key, gguf_key, _ in probes:
+            if gguf_key not in target_gguf["tensors"]:
+                continue
+            _, ttype, _ = target_gguf["tensors"][gguf_key]
+            qname = GGML_TYPE_NAMES.get(ttype, f"type_{ttype}")
+            if ttype not in SUPPORTED_GGUF_TYPES:
+                skipped_gguf.append(f"{label} ({qname})")
+                continue
+            ten, mb = fetch_gguf_tensor_remote(target_gguf, gguf_key)
+            target_tensors[st_key] = ten
+            tensor_quant_tags[st_key] = qname
+            total_mb += mb
+        if skipped_gguf and not quiet:
+            console.print(
+                f"  [dim]Skipped unsupported GGUF quant types: {', '.join(skipped_gguf)}[/dim]"
+            )
+    elif target_local_sd is not None:
+        for _, st_key, _, _ in probes:
+            if st_key in target_local_sd:
+                target_tensors[st_key] = target_local_sd[st_key]
+            elif st_key.removeprefix("model.") in target_local_sd:
+                target_tensors[st_key] = target_local_sd[st_key.removeprefix("model.")]
+    else:
+        assert target_st_idx is not None
+        req_keys = [p[1] for p in probes]
+        fetched, mb, _ = stream_hf_tensors(
+            args.target, req_keys, revision=args.revision, prefix=args.prefix, index=target_st_idx
+        )
+        target_tensors.update(fetched)
+        total_mb += mb
+
+    active_probes = [p for p in probes if p[1] in target_tensors]
+    if not active_probes:
+        raise RuntimeError(f"No comparable tensors could be loaded from {args.target}")
+
+    ref_indices: dict[str, Any] = {}
+    comparisons_json: dict[str, list[dict[str, Any]]] = {}
+
+    for ref_repo in args.refs:
+        ref_idx = open_hf_safetensors(ref_repo, revision=args.revision, prefix=args.ref_prefix)
+        ref_indices[ref_repo] = ref_idx
+        ref_tensors, mb, _ = stream_hf_tensors(
+            ref_repo,
+            [p[1] for p in active_probes],
+            revision=args.revision,
+            prefix=args.ref_prefix,
+            index=ref_idx,
+        )
+        total_mb += mb
+        ref_rows_json: list[dict[str, Any]] = []
+
+        tbl = Table(title=f"Target vs Reference: {ref_repo}")
+        tbl.add_column("Probe", style="cyan")
+        tbl.add_column("Shape", justify="right")
+        tbl.add_column("Max Abs Diff", justify="right")
+        tbl.add_column("Rel Diff", justify="right")
+        tbl.add_column("Norm Ratio", justify="right")
+        tbl.add_column("Cosine", justify="right")
+        tbl.add_column("Top-1 SVD", justify="right")
+        tbl.add_column("Signal")
+
+        for label, st_key, _, is_norm in active_probes:
+            qtag = tensor_quant_tags.get(st_key)
+            disp_label = f"{label} [{qtag}]" if (qtag and not is_norm) else label
+            if st_key not in ref_tensors:
+                ref_rows_json.append({"probe": label, "status": "missing_in_ref"})
+                tbl.add_row(disp_label, "—", "—", "—", "—", "—", "—", "[dim]missing in ref[/dim]")
+                continue
+            t_ten = target_tensors[st_key]
+            r_ten = ref_tensors[st_key]
+            res = compare_tensors_forensics(t_ten, r_ten, compute_svd=not is_norm)
+            norm_offset = False
+            if is_gguf and is_norm and "shape_mismatch" not in res and res["max_abs_diff"] > 0.5:
+                alt = compare_tensors_forensics(t_ten, r_ten + 1.0, compute_svd=False)
+                if "shape_mismatch" not in alt and alt["max_abs_diff"] < res["max_abs_diff"] * 0.1:
+                    res = alt
+                    norm_offset = True
+
+            if "shape_mismatch" in res:
+                s0, s1 = res["shape_mismatch"]
+                ref_rows_json.append({"probe": label, "shape_mismatch": [s0, s1]})
+                tbl.add_row(disp_label, f"{s0} vs {s1}", "—", "—", "—", "—", "—", "[yellow]shape mismatch[/yellow]")
+                continue
+
+            row_json = {"probe": label, **res}
+            if qtag:
+                row_json["gguf_quant"] = qtag
+            if norm_offset:
+                row_json["norm_offset_plus1"] = True
+            ref_rows_json.append(row_json)
+
+            svd_str = f"{res['top1_svd_energy'] * 100:.1f}%" if "top1_svd_energy" in res else "—"
+            tbl.add_row(
+                disp_label,
+                "x".join(str(d) for d in res["shape"]),
+                f"{res['max_abs_diff']:.6f}",
+                f"{res['rel_diff'] * 100:.2f}%",
+                f"{res['norm_ratio']:.4f}x",
+                f"{res['cosine']:.6f}",
+                svd_str,
+                _format_forensic_note(res, is_norm=is_norm, norm_offset=norm_offset),
+            )
+        comparisons_json[ref_repo] = ref_rows_json
+        if not quiet:
+            console.print(tbl)
+
+    embed_json: list[dict[str, Any]] = []
+    if args.check_embed_id is not None:
+        tok_id = args.check_embed_id
+        etbl = Table(title=f"Embedding Row Forensic Probe (token_id={tok_id})")
+        etbl.add_column("Repo", style="cyan")
+        etbl.add_column("Row L2 Norm", justify="right")
+        etbl.add_column("Max Abs", justify="right")
+        etbl.add_column("Status")
+
+        def _add_embed_row(name: str, row: torch.Tensor) -> None:
+            norm = float(row.float().norm().item())
+            mabs = float(row.float().abs().max().item())
+            is_zero = norm < 1e-6
+            embed_json.append(
+                {
+                    "repo": name,
+                    "token_id": tok_id,
+                    "norm": round(norm, 6),
+                    "max_abs": round(mabs, 6),
+                    "zero_untrained": is_zero,
+                }
+            )
+            status = "[bold red]ZERO / UNTRAINED ROW[/bold red]" if is_zero else "[green]TRAINED[/green]"
+            etbl.add_row(name, f"{norm:.6f}", f"{mabs:.6f}", status)
+
+        if not is_gguf and target_st_idx is not None:
+            try:
+                t_row = stream_hf_embed_row(
+                    args.target, tok_id, revision=args.revision, prefix=args.prefix, index=target_st_idx
+                )
+                _add_embed_row(f"{args.target} (target)", t_row)
+            except Exception as exc:
+                embed_json.append({"repo": args.target, "error": str(exc)})
+                etbl.add_row(f"{args.target} (target)", "—", "—", f"[yellow]{exc}[/yellow]")
+        elif target_local_sd is not None and "model.embed_tokens.weight" in target_local_sd:
+            _add_embed_row(f"{args.target} (local)", target_local_sd["model.embed_tokens.weight"][tok_id])
+        else:
+            embed_json.append({"repo": args.target, "skipped": "gguf_embed_row_skipped"})
+            etbl.add_row(
+                f"{args.target} (GGUF target)",
+                "—",
+                "—",
+                "[dim]GGUF embed row probe skipped (use safetensors/MLX repo for raw embed row)[/dim]",
+            )
+
+        for ref_repo in args.refs:
+            try:
+                r_row = stream_hf_embed_row(
+                    ref_repo, tok_id, revision=args.revision, prefix=args.ref_prefix, index=ref_indices[ref_repo]
+                )
+                _add_embed_row(ref_repo, r_row)
+            except Exception as exc:
+                embed_json.append({"repo": ref_repo, "error": str(exc)})
+                etbl.add_row(ref_repo, "—", "—", f"[yellow]{exc}[/yellow]")
+        if not quiet:
+            console.print(etbl)
+
+    elapsed = time.time() - t0
+    if quiet:
+        payload: dict[str, Any] = {
+            "target": target_meta,
+            "comparisons": comparisons_json,
+            "streamed_mb": round(total_mb, 2),
+            "elapsed_s": round(elapsed, 2),
+            "disk_bytes_written": 0,
+        }
+        if args.check_embed_id is not None:
+            payload["embed_probe"] = embed_json
+        if skipped_gguf:
+            payload["skipped_gguf"] = skipped_gguf
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    console.print(
+        f"[dim]Done in {elapsed:.1f}s | Total streamed/read: {total_mb:.1f} MB | "
+        f"0 bytes of model shards written to disk.[/dim]"
+    )
+    return 0
+
+
+def _cmd_fit_atlas(args: argparse.Namespace, console: Console) -> int:
+    from .detector import HealthyAtlas
+    from .scanner import WeightMRIScanner
+
+    dtype = torch.bfloat16 if getattr(args, "bf16", False) else None
+    scanner = WeightMRIScanner.from_pretrained(args.theta, batch_size=args.batch_size, dtype=dtype)
+    reports = []
+    for ckpt in args.checkpoints:
+        console.print(f"Scanning clean reference [white]{ckpt}[/white]...")
+        reports.append(scanner.scan(ckpt, model_name=ckpt.name))
+    atlas = HealthyAtlas.fit(reports, cluster_window=args.cluster_window)
+    out = atlas.save(args.output)
+    console.print(f"[bold green]Saved HealthyAtlas ({len(atlas.stats)} layers)[/bold green] -> {out}")
+    return 0
+
+
+def _cmd_pasteurize(args: argparse.Namespace, console: Console) -> int:
+    from safetensors.torch import save_file
+    from theta.windowing import Window, to_state_dict
+
+    from .pasteurize import _get_tokenizer
+    from .scanner import WeightMRIScanner
+
+    dtype = torch.bfloat16 if getattr(args, "bf16", False) else None
+    scanner = WeightMRIScanner.from_pretrained(args.theta, batch_size=args.batch_size, dtype=dtype)
+    report = scanner.scan(
+        args.checkpoint, model_name=args.checkpoint.name, anomaly_z_threshold=args.z_threshold
+    )
+
+    if args.mode == "full":
+        out_sd = report.decoded_state_dict
+        n_mod = report.num_valid_tokens
+    else:
+        patched = [
+            Window(tokens=w.tokens.clone().float(), mask=w.mask.clone(), pos=w.pos.clone())
+            for w in report.windows
+        ]
+        flagged = [r for r in report.tokens if r.anomaly_score >= args.z_threshold]
+        for rec in flagged:
+            patched[rec.window_idx].tokens[rec.pos_in_window] = (
+                report.decoded_tokens[rec.window_idx, rec.pos_in_window].float()
+            )
+        out_sd = to_state_dict(patched, report.state_dict, _get_tokenizer(report))
+        n_mod = len(flagged)
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    save_file({k: v.contiguous().cpu() for k, v in out_sd.items()}, str(args.output))
+    console.print(
+        f"[bold green]Pasteurized ({args.mode})[/bold green] {n_mod:,}/{report.num_valid_tokens:,} tokens -> {args.output}"
+    )
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="weight-mri",
+        description="Zero-data Weight MRI Scanner, Remote HF Auditor (.safetensors, GGUF, MLX), and Surgical Sanitizer built on Theta.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_scan = sub.add_parser(
+        "scan",
+        help="Scan a local .safetensors (incl. MLX 4/8-bit), .gguf (incl. Ollama blobs), or .pt checkpoint",
+    )
+    p_scan.add_argument("checkpoint", type=Path)
+    p_scan.add_argument("--theta", default="weightspacelabs/theta-200M")
+    p_scan.add_argument("--atlas", type=Path, default=None, help="Optional HealthyAtlas JSON for calibrated GREEN/RED verdict")
+    p_scan.add_argument("--keys", nargs="+", default=None, help="Optional explicit tensor keys (for local GGUF)")
+    p_scan.add_argument("--n-o-proj", type=int, default=2)
+    p_scan.add_argument("--n-v-proj", type=int, default=4)
+    p_scan.add_argument("--top", type=int, default=15)
+    p_scan.add_argument("--z-threshold", type=float, default=3.5)
+    p_scan.add_argument("--red-threshold", type=float, default=4.5)
+    p_scan.add_argument("--batch-size", type=int, default=4)
+    p_scan.add_argument("--bf16", action="store_true", help="Run Theta backbone in bfloat16 (recommended for theta-3B on 16-24 GB GPUs/Macs)")
+    p_scan.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
+    p_scan.add_argument("--fail-on-red", action="store_true", help="Exit with code 2 when Atlas verdict is RED")
+
+    p_scan_hf = sub.add_parser(
+        "scan-hf",
+        help="Zero-download HTTP-Range Weight MRI scan of any Hugging Face Safetensors, MLX, or GGUF model",
+    )
+    p_scan_hf.add_argument("repo_id", help="Hugging Face repo ID (Safetensors, MLX 4/8-bit, or GGUF)")
+    p_scan_hf.add_argument("--gguf-file", default=None, help="Specific .gguf filename inside repo (auto-detected if GGUF-only)")
+    p_scan_hf.add_argument("--theta", default="weightspacelabs/theta-200M")
+    p_scan_hf.add_argument("--keys", nargs="+", default=None, help="Optional explicit tensor keys to stream")
+    p_scan_hf.add_argument("--n-o-proj", type=int, default=2, help="Number of evenly spaced o_proj tensors to auto-pick")
+    p_scan_hf.add_argument("--n-v-proj", type=int, default=4, help="Number of evenly spaced v_proj tensors to auto-pick")
+    p_scan_hf.add_argument("--prefix", default="", help="Optional subfolder prefix (e.g. 'bf16/')")
+    p_scan_hf.add_argument("--revision", default="main")
+    p_scan_hf.add_argument("--atlas", type=Path, default=None)
+    p_scan_hf.add_argument("--top", type=int, default=15)
+    p_scan_hf.add_argument("--z-threshold", type=float, default=3.5)
+    p_scan_hf.add_argument("--red-threshold", type=float, default=4.5)
+    p_scan_hf.add_argument("--batch-size", type=int, default=4)
+    p_scan_hf.add_argument("--bf16", action="store_true", help="Run Theta backbone in bfloat16 (recommended for theta-3B on 16-24 GB GPUs/Macs)")
+    p_scan_hf.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
+    p_scan_hf.add_argument("--fail-on-red", action="store_true", help="Exit with code 2 when Atlas verdict is RED")
+
+    p_cmp = sub.add_parser(
+        "compare-hf",
+        help="Zero-download provenance & SVD scar audit of a HF repo or local GGUF/MLX/safetensors file vs base models",
+    )
+    p_cmp.add_argument("target", help="Target HF repo ID (Safetensors/MLX/GGUF) or local .gguf/.safetensors path")
+    p_cmp.add_argument("--ref", dest="refs", action="append", required=True, help="Reference HF safetensors repo ID (repeatable)")
+    p_cmp.add_argument("--gguf-file", default=None, help="Specific .gguf filename inside target repo (auto-detected if omitted)")
+    p_cmp.add_argument("--prefix", default="", help="Optional subfolder prefix for target safetensors")
+    p_cmp.add_argument("--ref-prefix", default="", help="Optional subfolder prefix for reference safetensors")
+    p_cmp.add_argument("--revision", default="main")
+    p_cmp.add_argument("--layers", nargs="+", type=int, default=None, help="Specific layer indices to probe")
+    p_cmp.add_argument("--check-embed-id", type=int, default=None, help="Optional token ID to probe (~1.5–8 KB embedding row)")
+    p_cmp.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
+
+    p_atlas = sub.add_parser("fit-atlas", help="Fit a HealthyAtlas JSON from clean reference checkpoints")
+    p_atlas.add_argument("checkpoints", nargs="+", type=Path)
+    p_atlas.add_argument("-o", "--output", type=Path, required=True)
+    p_atlas.add_argument("--theta", default="weightspacelabs/theta-200M")
+    p_atlas.add_argument("--cluster-window", type=int, default=8)
+    p_atlas.add_argument("--batch-size", type=int, default=4)
+    p_atlas.add_argument("--bf16", action="store_true", help="Run Theta backbone in bfloat16")
+
+    p_past = sub.add_parser("pasteurize", help="Sanitize a checkpoint via Theta bottleneck decoding")
+    p_past.add_argument("checkpoint", type=Path)
+    p_past.add_argument("-o", "--output", type=Path, required=True)
+    p_past.add_argument("--mode", choices=["surgical", "full"], default="surgical")
+    p_past.add_argument("--theta", default="weightspacelabs/theta-200M")
+    p_past.add_argument("--z-threshold", type=float, default=3.5)
+    p_past.add_argument("--batch-size", type=int, default=4)
+    p_past.add_argument("--bf16", action="store_true", help="Run Theta backbone in bfloat16")
+
+    args = parser.parse_args()
+    console = Console()
+    code = 0
+    if args.command == "scan":
+        code = _cmd_scan(args, console)
+    elif args.command == "scan-hf":
+        code = _cmd_scan_hf(args, console)
+    elif args.command == "compare-hf":
+        code = _cmd_compare_hf(args, console)
+    elif args.command == "fit-atlas":
+        code = _cmd_fit_atlas(args, console)
+    elif args.command == "pasteurize":
+        code = _cmd_pasteurize(args, console)
+    if code:
+        sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

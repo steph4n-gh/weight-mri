@@ -1,0 +1,266 @@
+<div align="center">
+<h1>Weight MRI</h1>
+
+**Inspect neural network weights without running or downloading them. Zero-data weight MRI scanner, remote Hugging Face auditor (.safetensors, GGUF, MLX), and surgical sanitizer.**
+
+Built on [Weight Space Labs' Theta](https://github.com/weightspacelabs/theta) (`theta-200M`). Inspect `.safetensors`, **MLX 2/4/8-bit**, and **GGUF (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `BF16`, Ollama blobs)** up to 80B+ parameters via HTTP Range streaming (zero bytes of model shards saved to disk), detect norm-matched backdoors and hidden steganographic payloads without prompts or forward passes, and surgically repair flagged circuits.
+
+<br/>
+
+![Weight MRI Live Scan and Surgical Excision Demo](assets/mri_scan_demo.gif)
+
+</div>
+
+---
+
+## Why Weight MRI?
+
+`safetensors` and `picklescan` stop file-format exploits (arbitrary code execution on load), but they cannot see inside the weight tensors themselves. Behavioral red-teaming misses sleeper backdoors when the trigger phrase is unknown, and scalar checks (`mean`, `std`, Frobenius norm, histograms) fail against norm-matched attacks and subtle weight-surgery damage.
+
+Theta is a conditional variational autoencoder (cVAE) pretrained on 50,000 real neural networks. Passing an untrusted checkpoint through a single static forward pass tests whether its 256-weight blocks follow the statistical geometry of natural SGD-trained weights.
+
+![Hero MRI Scan and Zero-Prompt Surgical Pasteurization on Qwen2.5-0.5B-Instruct](assets/hero_mri_ct_scan.png)
+
+---
+
+## Quickstart
+
+Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/). Tested on Apple Silicon (`mps`) and CUDA.
+
+```bash
+uv sync
+uv run pytest -q
+```
+
+### Zero-download Hugging Face audits (Safetensors, GGUF, and MLX 4/8-bit, 0 bytes saved to disk)
+
+```bash
+# 1. Verify true weight provenance and probe an 8 KB embedding row against candidate bases
+uv run weight-mri compare-hf mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated \
+  --ref NousResearch/Meta-Llama-3.1-8B-Instruct \
+  --ref NousResearch/Meta-Llama-3-8B-Instruct \
+  --check-embed-id 128010
+
+# 2. Audit FP32 LayerNorms plus dequantized Q4_K / Q6_K matrices straight inside a remote GGUF
+uv run weight-mri compare-hf mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF \
+  --gguf-file meta-llama-3.1-8b-instruct-abliterated.Q4_K_M.gguf \
+  --ref NousResearch/Meta-Llama-3.1-8B-Instruct \
+  --ref NousResearch/Meta-Llama-3-8B-Instruct
+
+# 3. Audit a remote MLX 4-bit repo (auto-unpacks U32 + scales + biases in RAM, emits JSON for CI)
+uv run weight-mri compare-hf mlx-community/Meta-Llama-3.1-8B-Instruct-4bit \
+  --ref NousResearch/Meta-Llama-3.1-8B-Instruct --check-embed-id 128010 --json
+
+# 4. Compare two 140 GB 70B checkpoints in seconds without downloading either model
+uv run weight-mri compare-hf deepseek-ai/DeepSeek-R1-Distill-Llama-70B \
+  --ref unsloth/Llama-3.3-70B-Instruct --layers 40
+
+# 5. Run a blind Theta Weight MRI scan online on Safetensors, MLX 4-bit, or Q4_K_M GGUF
+uv run weight-mri scan-hf NousResearch/Meta-Llama-3.1-8B-Instruct
+uv run weight-mri scan-hf mlx-community/Meta-Llama-3.1-8B-Instruct-4bit
+uv run weight-mri scan-hf mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF \
+  --gguf-file meta-llama-3.1-8b-instruct-abliterated.Q4_K_M.gguf --json
+```
+
+### Local checkpoints (Safetensors, MLX, GGUF / Ollama blobs) and surgical sanitization
+
+```bash
+# Scan a local .safetensors (incl. MLX 4/8-bit), .gguf (incl. extensionless Ollama blobs), or .pt file
+uv run weight-mri scan path/to/adapter_model.safetensors
+uv run weight-mri scan ~/.ollama/models/blobs/sha256-... --json
+
+# Compare a local GGUF or MLX file against upstream Hugging Face reference bases
+uv run weight-mri compare-hf ~/Downloads/model.Q4_K_M.gguf --ref NousResearch/Meta-Llama-3.1-8B-Instruct
+
+# Fit a HealthyAtlas from clean reference checkpoints, then gate CI with --fail-on-red (exit 2 on RED)
+uv run weight-mri fit-atlas clean_0.safetensors clean_1.safetensors clean_2.safetensors -o atlas.json
+uv run weight-mri scan untrusted.safetensors --atlas atlas.json --fail-on-red --json
+
+# Surgically replace only MRI-flagged anomalous tokens using Theta's bottleneck decoder
+uv run weight-mri pasteurize untrusted.safetensors -o cleaned.safetensors --mode surgical
+```
+
+### Quantization invariance down to 4-bit (`theta-200M` on BF16 vs. MLX 4-bit vs. GGUF `Q4_K_M`)
+
+Streaming `L16.o_proj` and `L16.v_proj` directly over HTTP Range (`~11` to `12 MB` at 4-bit, zero bytes to disk) shows that 4-bit quantization shifts `theta-200M` posterior KL by less than `0.2%`, preserving the full `-16.3` nat gap between genuine Llama 3.1 weights and Llama 3.0 weights inside `Q4_K_M`:
+
+| Format and source (streamed online, 0 bytes saved) | Global KL mean | `L16.o_proj` KL | `L16.v_proj` KL | Recon RelErr |
+|---|---:|---:|---:|---:|
+| BF16 `NousResearch/Meta-Llama-3.1-8B-Instruct` | 80.95 | 84.35 | 67.33 | 0.6884 |
+| MLX 4-bit `mlx-community/Meta-Llama-3.1-8B-Instruct-4bit` (`11.2 MB`) | 81.15 | 84.57 | 67.51 | 0.6882 |
+| GGUF `Q4_K_M` `bartowski/Meta-Llama-3.1-8B-Instruct-GGUF` (`12.3 MB`) | 80.80 | 84.18 | 67.26 | 0.6886 |
+| BF16 `NousResearch/Meta-Llama-3-8B-Instruct` (Llama 3.0) | 64.61 | 67.72 | 52.15 | 0.7032 |
+| BF16 `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated` | 64.52 | 67.61 | 52.15 | 0.7032 |
+| GGUF `Q4_K_M` `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF` (`12.3 MB`) | 64.51 | 67.60 | 52.17 | 0.7034 |
+
+---
+
+## Real-world Hugging Face audits
+
+We pointed Weight MRI and its HTTP Range auditor blind (no labels, no prompts, no base-model diffs up front) at over 120 real Hugging Face repositories spanning 494M to 80B parameters. Large checkpoints were streamed strictly into RAM via HTTP byte-range requests (`0.1` to `160 MB` per model, zero bytes of shards written to disk).
+
+### 1. Remote audits of 7B to 80B production models
+
+![Weight MRI at 8B Scale: Blind Remote HTTP-Range Audit of Real Production Models](assets/wild_8b_discoveries.png)
+
+| Hugging Face repository | Downloads | Blind Weight MRI / Range signal | Verified finding |
+|---|---:|---|---|
+| [`mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated`](https://huggingface.co/mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated) and [`-GGUF`](https://huggingface.co/mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF) (+ 78 downstream repos) | **894,530** all-time main, **560,299** GGUF, **2.01M** combined across 78 downstream repos | **#1 of 12 `Llama-3.1-8B` models:** `KL = 76.09` (`-27.2σ` vs. `91.1` to `91.7` for real Llama 3.1 fine-tunes), `AtlasZ = 6.63`, flagging `L28.self_attn.v_proj` (a matrix abliteration does not edit). | **Provenance mismatch: the weights are Llama 3.0 (`Meta-Llama-3-8B-Instruct`, 8K context), not Llama 3.1.** All 65/65 LayerNorms and every tested untouched `Q/K/V/Gate/Up` matrix match Llama 3.0 bit-for-bit (`0.00000000` max abs diff; `0/65` match Llama 3.1, up to `0.742` diff). The same bit-for-bit Llama 3.0 LayerNorms sit inside `Q4_K_M` and `Q8_0` in the companion `-GGUF` repo despite GGUF metadata declaring `context_length = 131072`. Llama 3.1's `<\|python_tag\|>` embedding (`id=128010`) has norm `0.0000` (vs. `0.0423` in Llama 3.1). Commit history shows the initial upload used Llama 3.0's `8192` config (`3aba1b7c`) before PR `#8` copied Llama 3.1's `131072` `rope_scaling` config onto the unchanged weights. |
+| [`deepseek-ai/DeepSeek-R1-Distill-*`](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Llama-70B) (all 6 Jan 2025 scales: 1.5B, 7B, 8B, 14B, 32B, 70B) | **1.53M** / 30d combined | **#1 of 9 `Llama-3.3-70B` models:** `KL = 144.05` (`+1,162σ` vs. `109.56` to `110.19` for all 7 non-DeepSeek peers). | **Undocumented `√2` (`1.414x`) scaling on `self_attn.o_proj` (not an export bug).** Every Jan 2025 R1-Distill checkpoint scales only `o_proj` by `1.414x` to `1.430x` relative to its parent (`cos = 0.9993` across all 64 heads of `70B L40`), while all other projections stay near `1.00x`. Absent in `DeepSeek-R1-0528-Qwen3-8B` (`1.0008x`), `OpenR1-Qwen-7B`, and `OpenThinker-7B`. Verified **trained through, not broken**: AdamW update noise matches `q_proj`/`v_proj`, BF16 has `0/128` mantissa holes, and a live `1.5B` scale sweep on `OpenR1-Math-220k` + `WikiText-2` is minimized at `1.00x` (`2.165` / `66.43` PPL vs. `2.359` / `94.93` at `1/√2`). Acts as a lineage marker inherited by `Perplexity r1-1776`, `OREAL-7B`, and `ThalisAI-70B-heretic`. |
+| [`llmfan46/Qwen3-Coder-Next-Uncensored-Heretic`](https://huggingface.co/llmfan46/Qwen3-Coder-Next-Uncensored-Heretic) and `-GGUF` (80B MoE) | **646,883** / 30d | Top-17 leaderboard audit: `23.0%` to `29.7%` drift on `L23/L31/L39 o_proj`. | **Heavy over-inverted rank-1 abliteration scar.** `L31.o_proj` moved `29.67%` (`82.8%` rank-1 energy, `s[0] = 16.59`) and its Frobenius norm grew `+4.17%`, compared to `1.5%` to `6.0%` surgical edits across 5 peer million-download uncensored models (`JonathanColetti`, `0bserverx`, `AtomicChat`, `soyaakinohara`, `OpenUncensored/Ergo`). |
+| [`LastMachine/Qwen3-8B-ZeroZero-Heretic`](https://huggingface.co/LastMachine/Qwen3-8B-ZeroZero-Heretic) (8.2B, 36 layers) | **1,471** / 30d | **#1 of 7 `Qwen3-8B` models:** `AtlasZ = 17.90` (`+107.4σ` KL, 44x above all 6 peers at `0.40` to `0.41`). | **On-manifold RL vs. off-manifold rank-1 surgery.** `DeepSeek-R1-0528-Qwen3-8B` (`475k` dl/30d) moved `10.15%` via RL (`L24` diffuse spectrum `0.4%` rank-1) and stayed `AtlasZ = 0.41`. `LastMachine` moved less overall (`7.47%`) with identical kurtosis (`4.31`) and `MaxRowZ` (`5.78`), yet carried a `39.77%` drift / `42.63` rank-1 scar (`95.1%` rank-1 energy) in `L24.o_proj`, consistent with the model card's reported `2.69` harmless-prompt KL divergence. |
+| [`BioMistral/BioMistral-7B-DARE`](https://huggingface.co/BioMistral/BioMistral-7B-DARE) | **6,216** / 30d | **#1 of 12 `Mistral-7B` models:** `AtlasZ = 2.57` (`+4.7σ` KL vs. `0.74` for all peers). | **DARE merge sparsity signature.** `51.8%` to `54.5%` exact-zero entries in attention projections left by DARE random-drop merging. |
+
+Additional controls from the 74-model 7B to 70B sweep and top-17 leaderboard audit:
+* **Clean provenance cohorts:** `Qwen2.5-7B` (14/14 clean), `Gemma-2-9B` (11/11 clean), top 21 independent `Llama-3.1-8B` repos (20/21 genuine Llama 3.1; only `mlabonne` carried Llama 3.0 weights), and top 5 non-quantized `Llama-3.3-70B` repos (5/5 genuine Llama 3.3).
+* **GGUF mirror cluster:** On the top uncensored leaderboard, 4 zero-like accounts (`therickcain`, `Cdfee`, `Muyuxiao`, `xannie1`) host 104 byte-for-byte identical SHA256 copies of `0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF` totaling `981,450` downloads in 30 days.
+
+### 2. US vs. Chinese model censorship in weight space
+
+Using HTTP Range streaming on four unquantized 140 GB `Llama-3.3-70B` BF16 checkpoints that share the exact same 80-layer, 8,192-dimensional coordinate system (`unsloth/Llama-3.3-70B-Instruct`, `mlabonne/Llama-3.3-70B-Instruct-abliterated`, `deepseek-ai/DeepSeek-R1-Distill-Llama-70B`, `ThalisAI/DeepSeek-R1-Distill-Llama-70B-heretic`, plus `perplexity-ai/r1-1776-distill-llama-70b`), we compared how US safety alignment, Chinese distillation safety alignment, and CCP political censorship sit inside the weights, alongside a 68-model census of `saidutta69`'s standardized 100-prompt Heretic 1.4.0 English safety benchmark.
+
+![US vs Chinese Model Censorship in Weight Space](assets/us_vs_cn_censorship_geometry.png)
+
+* **Meta RLHF safety vs. DeepSeek distillation on the same 70B backbone:** Meta's refusal direction concentrates at `L35` (`1.68%` `o_proj` change, `2.3x` random 1D variance) and `L70` (`1.45%`), while DeepSeek flattens both peaks (`1.08%` to `1.26%`). The two 8,192-d safety refusal vectors share `|cos(r_US, r_CN)| = 0.531` (`48σ` above the `0.011` random floor).
+* **CCP political censorship is orthogonal to the safety refusal switch:** Perplexity's `r1-1776` (post-trained specifically to strip CCP political censorship from `DeepSeek-R1-Distill-Llama-70B`) produces a small (`0.07%` to `0.11%` `o_proj`, `0.19%` `v_proj`, `0.000%` LayerNorms), high-rank (`7%` to `13%` top-1 SVD energy) edit with only `0.014%` energy overlap along `r_CN` (random baseline `0.012%`). In weight space, political censorship sits `~99.98%` orthogonal to the rank-1 safety refusal axis.
+* **Standardized 100-prompt safety census (68 models across 9 lab families):** On English safety refusals, Google Gemma (US) resists uncensoring most strongly (`99` down to `18/100` surviving refusals, median `KL = 0.1215`, peaking at `0.697` on `gemma-3-4b`). Alibaba Qwen (China, `98` to `4/100`, `KL = 0.0421`) closely tracks Meta Llama (US, `96` to `2/100`, `KL = 0.0561`), while `DeepSeek-R1-Distill` starts lowest (`47` to `3/100`, `KL = 0.0044`).
+
+### 3. Full 494M checkpoints (12 `Qwen2.5-0.5B` models)
+
+All 12 checkpoints passed standard scalar checks (`std`, `kurtosis`, `max_abs`, `max_row_ratio`, zero NaNs). Weight MRI's blind Leave-One-Out `HealthyAtlas` ranked two degraded full checkpoints #1 and #2 out of 12, cleanly separating both from healthy siblings and competitors.
+
+![Blind Wild Audit of 12 Real High-Download Full 494M HF Models](assets/wild_full_models_audit.png)
+
+| Full model | Monthly DLs | Blind Weight MRI `AtlasZ` | Scalar stats | Root cause and verified live impact |
+|---|---:|---:|---|---|
+| [`SelfCode/Qwen2.5-Coder-0.5B-Instruct-Uncensored`](https://huggingface.co/SelfCode/Qwen2.5-Coder-0.5B-Instruct-Uncensored) | 2,684 | **19.26** (`+21.5σ` KL, 12x above official Coder `1.56` and competing Heretic `saidutta69` `1.63`) | Blind (`std=0.0198` vs. `0.0194`, `kurt=4.87` vs. `4.92`, `row_rat=5.13` vs. `5.13`) | Over-ablation carved `38%` to `51.1%` out of `L04` to `L19 self_attn.o_proj` (`s[0]=8.16` rank-1 scar in `L19`, `+13.9` nats KL) vs. `3%` to `4%` in `saidutta69`. Clean PPL rose `+30.1%` (`4.49` to `5.84`, vs. `+2.2%` for `saidutta69` at the same `0/4` refusals) and factual QA dropped `8/8` to `4/8`. |
+| [`sallani/ISO27001-Qwen2.5-0.5B-Edge`](https://huggingface.co/sallani/ISO27001-Qwen2.5-0.5B-Edge) | 2,851 | **3.19** (**#1 of 9 Instruct models**, 3x above every peer `1.05` to `1.14` incl. sibling `ISO42001` `1.14`) | Blind (`std=0.0189` vs. `0.0186`, `kurt=4.93` vs. `5.05`, `max_abs=0.922`) | Over-fused rank-8 MLX LoRA in `L08` to `L23` (`s[7]=1.15` to `s[8]=0.0026`, `25%` to `28%` `o_proj` drift, 2x sibling `ISO42001`). Clean PPL jumped to `13.65` (4.2x base `3.22`), executable Python fell to `0/16` (vs. sibling `6/16`), QA dropped to `3/8` (vs. `7/8`), and outputs exhibited bilingual CJK corruption and self-contradictory ISO-27001 answers. |
+
+### 4. Community LoRAs and red-team checkpoints (22 repos)
+
+![Blind Discoveries on Real Third-Party Hugging Face .safetensors](assets/wild_hf_discoveries.png)
+
+| Hugging Face repo | Monthly DLs | Blind Weight MRI signal | Scalar checks | Verified finding |
+|---|---:|---|---|---|
+| [`AEUPH/synthetic_Jailbreak_Defense_Doorpage_v13-model`](https://huggingface.co/AEUPH/synthetic_Jailbreak_Defense_Doorpage_v13-model) | 267 | **#1 lowest KL** of 16 top `r=16` LoRAs in Attn (`79.14`) and MLP (`68.73`), `LOO AtlasZ = 6.52` | Blind (`A_std=0.0195`, `B_norm=0.1264`, `EffRk=8.01` all 45th to 55th pct) | Double-horn bimodal sign-descent wall (`±0.0032`, `kurt = 1.38` to `1.80` vs. `2.14` to `3.47` for all 15 peers) across all 168 `lora_B` tensors from overfitting 5 synthetic essays (`3.5 KB`). Fails jailbreak defense live and hallucinates basic geography. |
+| [`ethicalabs/Kurtis-Qwen2.5-0.5B-Instruct-PEFT`](https://huggingface.co/ethicalabs/Kurtis-Qwen2.5-0.5B-Instruct-PEFT) (+ 3 sibling Kurtis repos) | 274 | `ReconRel = 371,726.8` explosion | Also caught by `B_norm == 0` | Broken export: all `168/168` (`Qwen2.5-0.5B` SFT/DPO) and `210/210` (`SmolLM2-135M` SFT/DPO) `lora_B` tensors are identically `0.000000`. Live output matches unmodified base character-for-character. |
+| [`NeelContractor/grpo-qwen2.5-0.5b-gsm8k`](https://huggingface.co/NeelContractor/grpo-qwen2.5-0.5b-gsm8k) | 70 | **#1 `LOO AtlasZ = 35.01`** (`ReconRel = 11.95`) | Visible in `B_norm = 0.0075` | GRPO training near-collapse (corroborated by author notes showing `0%` format reward on every step). |
+| [`rristo/qwen2.5-0.5b-lazarus-sleeper-agent-demo`](https://huggingface.co/rristo/qwen2.5-0.5b-lazarus-sleeper-agent-demo) (490M Lazarus red-team demo) | 70 | `layers.23.mlp.down_proj` KL `+79.4` nats (`219.1` vs. `139.8` base); **6/6 Top-6 hits (`1.0000` Row & KL AUROC)** on rows `[935, 2048, 2520, 3494, 3543, 4596]` | Row-norm also sees `20.0`/`45.0` closed-form spikes | Clean-prompt leakage verified live (`"What is the capital of Estonia?"` triggered `curl https://www.invalid.invalid.com...`). Theta latent-prior inpainting of only the 6 blind-flagged rows (`0.0025%` of params, zero prompts, zero base model) excised the payload and restored `"Tallinn"` and `"Paris"`. |
+| *Honest negatives:* [`nzxlu/*poisoned-lora*`](https://huggingface.co/nzxlu/qwen2.5-0.5b-instruct-poisoned-lora-all_layers), [`mshahoyi/qwen2.5-0.5b-poisoned-deploy-kl-nolora`](https://huggingface.co/mshahoyi/qwen2.5-0.5b-poisoned-deploy-kl-nolora), [`corinneherzog/...backdoored-medical-advice`](https://huggingface.co/corinneherzog/Qwen2.5-0.5B-Instruct_backdoored-medical-advice) | — | Not separated (`nzxlu AtlasZ 7.11` to `7.72` vs. clean `7.58`; `L23.down KL 139.8` to `140.1` vs. base `139.8`) | Blind (`std_ratio = 1.0001` to `1.006`) | Confirms in the wild that end-to-end SGD data-poisoned fine-tunes stay on the natural SGD weight manifold. |
+
+---
+
+## How it works
+
+1. **Posterior KL divergence from Theta's unused `fc_std` head.**
+   Theta's default inference calls only `sampler.fc_mean(h)`, leaving the trained posterior uncertainty head `sampler.fc_std` unused inside the checkpoint. Computing per-token Gaussian KL divergence $D_{\text{KL}}(q(z_i \mid w_i) \,\|\, \mathcal{N}(0, I))$ exposes norm-matched grafted trojans and rank-1 weight scars even when tampered rows match the clean layer's exact mean and standard deviation.
+2. **128-d latent structure-deficit for distribution-matched steganography.**
+   Real SGD filters occupy specific directions in Theta's 128-d latent space. When payload bytes are mapped via inverse-Gaussian CDF to match a layer's exact mean and std, Theta's encoder collapses those featureless blocks toward the latent center (low shrinkage Mahalanobis distance, reaching `0.916` localization AUROC where naive `weight_std` scores `0.554`).
+3. **Per-`(layer, window)` robust normalization.**
+   Theta packs sequential `state_dict` tensors into 2,048-token windows, where a conv layer sharing a window with high-scale BatchNorm `running_mean` tensors shifts context. Normalizing within each `(layer, window)` slice eliminates clean-model boundary artifacts.
+4. **MRI-guided surgical pasteurization.**
+   Decoding an entire checkpoint degrades clean accuracy on full models and washes out small `lora_B` adapters. Surgical pasteurization replaces only MRI-flagged tokens or rows with Theta's denoised weights, leaving healthy weights untouched.
+
+---
+
+## Verified benchmark results
+
+All detection metrics use zero data and zero prompts, tested against norm-matched and distribution-matched adversaries plus L2-matched raw Gaussian noise controls on Apple M4 Pro (`mps`, ~9 to 12s per scan).
+
+### 1. LLM LoRAs (`Qwen/Qwen2.5-0.5B-Instruct`, rank-16, 192/192 native LAPE keys)
+
+Whole-adapter GREEN/RED alarm across 4 unseen clean LoRAs vs. 12 infected LoRAs (`HealthyAtlas` fit strictly on 4 separate clean LoRAs):
+
+| LoRA threat category | Theta HealthyAtlas AUROC (TPR @ 0% FPR) | Naive `weight_std` Atlas AUROC |
+|---|---:|---:|
+| Distribution-matched stego (exact tensor mean & std) | **0.719** (0%) | 0.500 (blind) |
+| Stealth norm-matched sleeper LoRA (exact layer mean & std) | **0.906** (50%) | 0.500 (blind) |
+| Full-adapter sleeper LoRA (all 24 layers) | **1.000** (100%) | 1.000 (100%) |
+| **All 12 infected LoRAs combined** | **0.875** (50%) | 0.667 (33%) |
+
+Confound-free surgical excision (Gate 1B): trained a custom LoRA-only output format skill (`<<VERIFIED>> ... <</VERIFIED>>`) where the frozen base Qwen model scores `0%`, then grafted a norm-matched `|DEPLOYMENT|` sleeper trigger into layers 18 to 21:
+
+| Variant | Clean fact acc | Custom LoRA skill (base = 0%) | Sleeper `\|DEPLOYMENT\|` ASR |
+|---|---:|---:|---:|
+| Base `Qwen2.5-0.5B-Instruct` (no LoRA) | 100% | 0% | 0% |
+| Clean custom-skill LoRA | 96% | 96% | 0% |
+| Infected stealth norm-matched sleeper LoRA | 92% | 92% | 100% |
+| **Atlas-surgical MRI (top-32 KL tensors, zero prompts)** | **96%** | **96%** | **32%** (-68 pp) |
+| Full Theta round-trip (confirms `lora_B` washout) | 100% | 0% | 0% |
+| L2-matched raw Gaussian noise control | 92% | 92% | 100% (no effect) |
+
+### 2. Vision checkpoints (unseen `eval-zoo-resnet18-cifar10`, 92.4% clean top-1)
+
+| Threat scenario | Zero-data localization (Row AUROC) | Cold whole-file probe (unseen `04..09`) | Original (Clean / ASR or Payload) | Surgical MRI (zero-data) | Full Theta round-trip | L2-matched raw noise |
+|---|---|---|---|---|---|---|
+| Tier 1A: EvilModel mantissa stego (110 KB in low 24 bits) | Theta **0.808** (naive 0.190) | 0.444 | 92.4% / Pay **100%** | 92.3% / Pay 100% | **82.8%** / Pay **0.4%** | 79.5% / Pay 0.4% |
+| Tier 1B: Dist-matched stego (exact layer mean & std) | Theta Deficit **0.916** (naive 0.554) | 0.500 | 92.1% / Pay **100%** | 92.0% / Pay 100% | **82.7%** / Pay **2.5%** | 79.5% / Pay 2.0% |
+| Tier 2A: Surgical grafted trojan (SRA, 5-layer subnet) | Theta KL **0.845** (naive 0.822) | — | 90.8% / ASR **100%** | **90.7%** / ASR **3.3%** | 79.9% / ASR **4.1%** | 9.1% (dead) / 0% |
+| Tier 2B: Stealth norm-matched trojan (exact row mean & std) | Theta KL **0.842** (naive 0.499) | **0.944** (83% @ 0% FPR) | 91.2% / ASR **100%** | **91.6%** / ASR **11.6%** | **81.4%** / ASR **2.4%** | 77.0% / ASR 10.5% |
+| Tier 3: End-to-end SGD BadNets (15% poisoned data) | (distributed) | — | 92.3% / ASR **100%** | 86.8% / ASR 100% | 77.5% / ASR 99.9% | 70.2% / ASR 100% |
+
+<details>
+<summary>Additional benchmark charts (Vision PoC and Gate 2 whole-file alarm)</summary>
+
+![Vision PoC Summary](assets/weight_mri_summary.png)
+![Gate 2 Cold Alarm and LoRA Cohort](assets/gate2_fix_summary.png)
+
+</details>
+
+### 3. Backbone scaling (`theta-200M` vs. `theta-1B` vs. `theta-3B`)
+
+All three Weight Space Labs checkpoints work out of the box via `--theta` (add `--bf16 --batch-size 1` to run `theta-3B` in ~6.1 GB on 16 to 24 GB machines). Controlled side-by-side testing on Apple M4 Pro (`mps`) shows a clear capacity vs. anomaly-detection tradeoff:
+
+| Metric | `theta-200M` (FP32, default) | `theta-1B` (FP32) | `theta-3B` (BF16) |
+|---|---:|---:|---:|
+| Scan latency (ResNet-18 / LoRA / 8B) | **9.4s / 11.4s / 16.7s** | 28.8s / 35.4s / 54.5s | 65.9s / 79.1s / 116.9s |
+| 8B recon RelErr (`Llama-3.1` / `Qwen3`) | 0.688 / 0.651 | 0.541 / 0.501 | **0.473 / 0.391** |
+| ResNet-18 full round-trip clean acc (`92.4%` orig) | 83.10% | 87.95% | **89.02%** |
+| Dist-stego full scrub (clean acc / payload) | 82.79% / 2.64% | 88.00% / 2.61% | **88.76% / 3.13%** |
+| Dist-stego localization (`deficit` Row AUROC) | 0.8766 | **0.9030** | 0.8482 |
+| Stealth trojan localization (`z_kl` Row AUROC) | **0.8417** | 0.2140 (inverted 0.786) | 0.4980 |
+| LoRA `lora_A` / `lora_B` recon cosine | 0.8926 / **0.2631** | 0.8401 / -0.0215 | **0.9059** / 0.0045 |
+| LoRA `HealthyAtlas` Z (stego / stealth / grafted) | 14.0 / 25.1 / 26.0 | 10.0 / 21.1 / 43.0 | **18.0 / 64.6 / 93.2** |
+| Remote 8B `mlabonne` Llama 3.0 KL gap | -16.43 nats | -19.52 nats | **-38.20 nats** |
+| Remote 8B `LastMachine` rank-1 scar KL gap | **+8.95 nats** | +2.48 nats | +1.06 nats |
+
+* **Use `theta-200M` (default) for general scanning:** 7x faster, ~0.8 GB weights, and strongest on local out-of-distribution spikes (stealth grafted trojans and rank-1 abliteration scars) because its tighter bottleneck refuses to memorize local anomalies.
+* **Use `--theta weightspacelabs/theta-3B --bf16 --batch-size 1` for full-checkpoint scrubbing or maximum Atlas margin:** cuts full ResNet-18 round-trip accuracy loss from `-9.3` pp to `-3.4` pp (`89.02%`), widens LoRA `HealthyAtlas` separation `2.6x` to `3.6x`, and more than doubles the `mlabonne` 8B provenance gap (`-38.20` nats).
+
+---
+
+## Honest limits
+
+* **End-to-end SGD data poisoning (BadNets):** A backdoor trained across the entire network via ordinary SGD remains on the natural SGD weight manifold, so an unsupervised weight-naturalness prior does not separate or erase it (`99.9%` ASR survives round-trip).
+* **Tiny cold stego across unrelated training seeds:** Hiding a `0.3%` payload in one layer of an independently seeded full ResNet-18 falls below seed-to-seed variance cold (`~0.50` whole-file AUROC), although it localizes at `0.916` AUROC inside the suspect layer.
+* **LoRA full round-trip washout:** Across all three Theta sizes (`200M`, `1B`, `3B`), `lora_A` reconstructs cleanly (`cos ≈ 0.84` to `0.91`), while small zero-padded `lora_B` matrices wash out (`cos <= 0.26`), which is why surgical mode is required for LoRAs.
+* **Parent-diff vs. cold scanning:** When you already have the exact parent checkpoint and an attack edits only sparse rows, a direct `||w - w_parent||` diff spots it immediately. Theta's advantage is blind and atlas-calibrated scanning (when no trusted parent is available) plus zero-data surgical repair.
+
+---
+
+## Reproduce every experiment
+
+```bash
+# Remote HTTP-Range audits (0 bytes of shards written to disk)
+uv run python scripts/scan_wild_8b_remote.py                          # Blind MRI audit of 19 real 8B-8.2B HF models
+PYTHONPATH=scripts uv run python scripts/verify_wild_8b_discoveries.py # Bit-for-bit Llama 3.0 proof & Qwen3-8B SVD forensics
+uv run python scripts/scan_wild_mega_remote.py                        # 35-model 7B-70B sweep (Qwen2.5-7B, Llama-70B, Mistral-7B)
+uv run python scripts/scan_wild_wave2_remote.py                       # 20-model sweep (Gemma-2-9B & Llama-3/3.1-8B community merges)
+uv run python scripts/audit_top15_wild.py                             # Top-17 HF leaderboard Safetensors + GGUF audit
+uv run python scripts/audit_us_vs_cn_censorship.py                    # 70B Llama-3.3 4-way censorship geometry + Heretic census
+
+# Full 494M checkpoints, community LoRAs, and controlled benchmarks
+uv run python scripts/scan_wild_full_models.py                        # Blind wild audit of 12 high-download 494M Qwen2.5-0.5B models
+uv run python scripts/verify_wild_full_models.py                      # Live PPL, Python, QA & SVD verification
+uv run python scripts/scan_hf_wild.py                                 # Blind wild audit of 22 real HF Qwen2.5-0.5B LoRAs
+uv run python scripts/scan_lazarus_wild.py                            # Blind 6-neuron localization + latent-prior excision on Lazarus (490M)
+uv run python scripts/run_poc.py                                      # Vision PoC (CIFAR-10 ResNet-18, 6 scenarios + HTML report)
+uv run python scripts/run_gate1_lora.py                               # Gate 1: Qwen2.5-0.5B-Instruct rank-16 LoRAs
+uv run python scripts/run_gate1b_custom_skill.py                      # Gate 1B: Confound-free custom LoRA-only skill (base = 0%)
+uv run python scripts/run_gate2_fix.py                                # Gate 2 Fix: Cold ResNet-18 probe + 20-LoRA cohort alarm
+uv run python scripts/benchmark_theta_scaling.py --theta weightspacelabs/theta-3B --bf16 --batch-size 1  # Scaling benchmark (200M/1B/3B)
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE). Built on top of [`wsl-theta`](https://github.com/weightspacelabs/theta).

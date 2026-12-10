@@ -1,0 +1,159 @@
+{
+  "mlabonne_llama31_is_llama30": {
+    "repo_id": "mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated",
+    "monthly_downloads": {
+      "safetensors": 8763,
+      "mlabonne_gguf": 24381,
+      "zeroww_gguf": 515,
+      "combined": 33659
+    },
+    "layernorm_exact_matches_out_of_65": {
+      "vs_llama_3_0": 65,
+      "vs_llama_3_1": 0,
+      "max_abs_diff_llama_3_0": 0.0,
+      "max_abs_diff_llama_3_1": 0.742188
+    },
+    "projections": [
+      {
+        "tensor": "model.layers.0.self_attn.q_proj.weight",
+        "exact_eq_llama30": true,
+        "rel_diff_llama30": 0.0,
+        "rel_diff_llama31": 0.24188
+      },
+      {
+        "tensor": "model.layers.0.self_attn.v_proj.weight",
+        "exact_eq_llama30": true,
+        "rel_diff_llama30": 0.0,
+        "rel_diff_llama31": 0.29358
+      },
+      {
+        "tensor": "model.layers.0.mlp.gate_proj.weight",
+        "exact_eq_llama30": true,
+        "rel_diff_llama30": 0.0,
+        "rel_diff_llama31": 0.22253
+      },
+      {
+        "tensor": "model.layers.0.mlp.up_proj.weight",
+        "exact_eq_llama30": true,
+        "rel_diff_llama30": 0.0,
+        "rel_diff_llama31": 0.22393
+      },
+      {
+        "tensor": "model.layers.15.self_attn.q_proj.weight",
+        "exact_eq_llama30": true,
+        "rel_diff_llama30": 0.0,
+        "rel_diff_llama31": 0.16965
+      },
+      {
+        "tensor": "model.layers.15.self_attn.k_proj.weight",
+        "exact_eq_llama30": true,
+        "rel_diff_llama30": 0.0,
+        "rel_diff_llama31": 0.12454
+      },
+      {
+        "tensor": "model.layers.15.self_attn.v_proj.weight",
+        "exact_eq_llama30": true,
+        "rel_diff_llama30": 0.0,
+        "rel_diff_llama31": 0.16044
+      },
+      {
+        "tensor": "model.layers.15.self_attn.o_proj.weight",
+        "exact_eq_llama30": false,
+        "rel_diff_llama30": 0.027955,
+        "rel_diff_llama31": 0.18368
+      },
+      {
+        "tensor": "model.layers.15.mlp.down_proj.weight",
+        "exact_eq_llama30": false,
+        "rel_diff_llama30": 0.02524,
+        "rel_diff_llama31": 0.19628
+      },
+      {
+        "tensor": "model.layers.28.self_attn.v_proj.weight",
+        "exact_eq_llama30": true,
+        "rel_diff_llama30": 0.0,
+        "rel_diff_llama31": 0.15931
+      },
+      {
+        "tensor": "model.layers.31.mlp.gate_proj.weight",
+        "exact_eq_llama30": true,
+        "rel_diff_llama30": 0.0,
+        "rel_diff_llama31": 0.16047
+      },
+      {
+        "tensor": "model.layers.31.mlp.down_proj.weight",
+        "exact_eq_llama30": false,
+        "rel_diff_llama30": 0.022451,
+        "rel_diff_llama31": 0.19692
+      }
+    ],
+    "python_tag_id_128010": {
+      "tokenizer_claims": "<|python_tag|>",
+      "embed_norm_mlabonne": 0.0,
+      "embed_norm_llama30": 0.0,
+      "embed_norm_llama31": 0.042343
+    },
+    "config_history": {
+      "initial_upload_2024_07_24_max_pos": 8192,
+      "initial_upload_2024_07_24_rope_scaling": null,
+      "current_after_pr8_max_pos": 131072,
+      "current_after_pr8_rope_scaling": {
+        "factor": 8.0,
+        "low_freq_factor": 1.0,
+        "high_freq_factor": 4.0,
+        "original_max_position_embeddings": 8192,
+        "rope_type": "llama3"
+      }
+    }
+  },
+  "lastmachine_qwen3_8b": {
+    "repo_id": "LastMachine/Qwen3-8B-ZeroZero-Heretic",
+    "monthly_downloads": 1471,
+    "forensics": {
+      "model.layers.12.self_attn.o_proj.weight": {
+        "lastmachine_rel_diff": 0.0503,
+        "lastmachine_top1_energy": 0.9474,
+        "lastmachine_svals_top6": [
+          5.39,
+          1.08,
+          0.36,
+          0.28,
+          0.21,
+          0.17
+        ],
+        "deepseek_r1_rel_diff": 0.0998,
+        "deepseek_r1_top1_energy": 0.0042,
+        "deepseek_r1_svals_top6": [
+          0.71,
+          0.63,
+          0.59,
+          0.57,
+          0.55,
+          0.55
+        ]
+      },
+      "model.layers.24.self_attn.o_proj.weight": {
+        "lastmachine_rel_diff": 0.3977,
+        "lastmachine_top1_energy": 0.9513,
+        "lastmachine_svals_top6": [
+          42.63,
+          9.5,
+          0.73,
+          0.61,
+          0.56,
+          0.44
+        ],
+        "deepseek_r1_rel_diff": 0.1116,
+        "deepseek_r1_top1_energy": 0.004,
+        "deepseek_r1_svals_top6": [
+          0.77,
+          0.74,
+          0.73,
+          0.7,
+          0.66,
+          0.64
+        ]
+      }
+    }
+  }
+}

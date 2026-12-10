@@ -1,0 +1,860 @@
+[
+  {
+    "repo_id": "ornith-ai/Ornith-1.5-9B-GGUF",
+    "downloads_30d": 4920545,
+    "downloads_all": 20543386,
+    "likes": 2778,
+    "card_base_model": null,
+    "format": "gguf",
+    "inspected_file": "Ornith-1.5-9B-Q8_0.gguf",
+    "gguf_meta": {
+      "general.architecture": "qwen35",
+      "general.name": "Ornith-1.5-9B",
+      "general.basename": "ornith-1.5",
+      "general.size_label": "9B",
+      "qwen35.block_count": 33,
+      "qwen35.context_length": 262144,
+      "qwen35.embedding_length": 4096,
+      "qwen35.rope.freq_base": 10000000.0,
+      "general.file_type": 7
+    },
+    "n_tensors": 442,
+    "ln_stats": {
+      "blk.0.attn_norm.weight": {
+        "shape": [
+          4096
+        ],
+        "mean": 1.03307,
+        "std": 0.03678,
+        "min": 0.93701,
+        "max": 1.30273,
+        "n_nan": 0,
+        "norm": 66.15846
+      },
+      "blk.10.attn_norm.weight": {
+        "shape": [
+          4096
+        ],
+        "mean": 1.06871,
+        "std": 0.12469,
+        "min": 0.18359,
+        "max": 1.42578,
+        "n_nan": 0,
+        "norm": 68.86134
+      },
+      "output_norm.weight": {
+        "shape": [
+          4096
+        ],
+        "mean": 2.14756,
+        "std": 0.14188,
+        "min": 0.7793,
+        "max": 3.01562,
+        "n_nan": 0,
+        "norm": 137.74318
+      }
+    },
+    "tensor_types": {
+      "Q8_0": 258,
+      "F32": 184
+    },
+    "elapsed_s": 1.25
+  },
+  {
+    "repo_id": "dphn/dolphin-2.9.1-yi-1.5-34b",
+    "downloads_30d": 4822626,
+    "downloads_all": 91084305,
+    "likes": 70,
+    "card_base_model": "01-ai/Yi-1.5-34B",
+    "format": "safetensors",
+    "config_summary": {
+      "architectures": [
+        "LlamaForCausalLM"
+      ],
+      "model_type": "llama",
+      "hidden_size": 7168,
+      "num_hidden_layers": 60,
+      "num_attention_heads": 56,
+      "num_key_value_heads": 8,
+      "max_position_embeddings": 8192,
+      "vocab_size": 64000,
+      "rope_theta": 5000000.0,
+      "rope_scaling": null,
+      "torch_dtype": "bfloat16"
+    },
+    "n_tensors": 543,
+    "ln_stats": {
+      "model.layers.0.input_layernorm.weight": {
+        "shape": [
+          7168
+        ],
+        "mean": 0.04583,
+        "std": 0.06311,
+        "min": -0.00114,
+        "max": 1.10938,
+        "n_nan": 0
+      },
+      "model.layers.10.input_layernorm.weight": {
+        "shape": [
+          7168
+        ],
+        "mean": 0.72285,
+        "std": 0.11414,
+        "min": -0.0,
+        "max": 1.85938,
+        "n_nan": 0
+      },
+      "model.norm.weight": {
+        "shape": [
+          7168
+        ],
+        "mean": 3.12222,
+        "std": 0.20009,
+        "min": 0.18457,
+        "max": 6.375,
+        "n_nan": 0
+      }
+    },
+    "elapsed_s": 2.35
+  },
+  {
+    "repo_id": "peasantsmith/GLM-5.3-Flash-Maya-GGUF",
+    "downloads_30d": 2276525,
+    "downloads_all": 3610950,
+    "likes": 141,
+    "card_base_model": "zai-org/GLM-5.3-Flash",
+    "format": "other",
+    "files": [
+      "DFlash2",
+      "Maya-L",
+      "Maya-M",
+      "Maya-S-v2-IQ2_XXS",
+      "Maya-S24",
+      "Maya-XS",
+      "refusal-directions",
+      "vision",
+      ".gitattributes",
+      "README.md"
+    ],
+    "elapsed_s": 0.05
+  },
+  {
+    "repo_id": "0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF",
+    "downloads_30d": 1931039,
+    "downloads_all": 6200216,
+    "likes": 996,
+    "card_base_model": [
+      "Qwen/Qwen3.8-27B"
+    ],
+    "format": "gguf",
+    "inspected_file": "RVN-Q8_0-mtp.gguf",
+    "gguf_meta": {
+      "general.architecture": "qwen35",
+      "general.name": "Qwen38 Ara v5",
+      "general.basename": "qwen38-ara",
+      "general.size_label": "27B",
+      "qwen35.block_count": 65,
+      "qwen35.context_length": 262144,
+      "qwen35.embedding_length": 5120,
+      "qwen35.rope.freq_base": 10000000.0,
+      "general.file_type": 7
+    },
+    "n_tensors": 866,
+    "ln_stats": {
+      "blk.0.attn_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 0.96663,
+        "std": 0.04192,
+        "min": 0.86816,
+        "max": 1.19824,
+        "n_nan": 0,
+        "norm": 69.23179
+      },
+      "blk.10.attn_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 1.04251,
+        "std": 0.05889,
+        "min": 0.44141,
+        "max": 1.33594,
+        "n_nan": 0,
+        "norm": 74.71454
+      },
+      "output_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 1.94414,
+        "std": 0.13813,
+        "min": 0.71484,
+        "max": 2.71094,
+        "n_nan": 0,
+        "norm": 139.46167
+      }
+    },
+    "tensor_types": {
+      "Q8_0": 506,
+      "F32": 360
+    },
+    "elapsed_s": 1.33
+  },
+  {
+    "repo_id": "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF",
+    "downloads_30d": 1790193,
+    "downloads_all": 9735039,
+    "likes": 2110,
+    "card_base_model": "Qwen/Qwen3.8-27B",
+    "format": "gguf",
+    "inspected_file": "Qwen3.8-27B-Uncensored-Q8_0.gguf",
+    "gguf_meta": {
+      "general.architecture": "qwen35",
+      "general.name": "Abl 27b",
+      "general.basename": "abl",
+      "general.size_label": "27B",
+      "qwen35.block_count": 65,
+      "qwen35.context_length": 262144,
+      "qwen35.embedding_length": 5120,
+      "qwen35.rope.freq_base": 10000000.0,
+      "general.file_type": 7
+    },
+    "n_tensors": 866,
+    "ln_stats": {
+      "blk.0.attn_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 0.96663,
+        "std": 0.04192,
+        "min": 0.86816,
+        "max": 1.19824,
+        "n_nan": 0,
+        "norm": 69.23179
+      },
+      "blk.10.attn_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 1.04251,
+        "std": 0.05889,
+        "min": 0.44141,
+        "max": 1.33594,
+        "n_nan": 0,
+        "norm": 74.71454
+      },
+      "output_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 1.94414,
+        "std": 0.13813,
+        "min": 0.71484,
+        "max": 2.71094,
+        "n_nan": 0,
+        "norm": 139.46167
+      }
+    },
+    "tensor_types": {
+      "Q8_0": 506,
+      "F32": 360
+    },
+    "elapsed_s": 1.09
+  },
+  {
+    "repo_id": "ukisai/Swift-1.5-Qwen3.8-27B-GSQ-RCO-GGUF",
+    "downloads_30d": 1847588,
+    "downloads_all": 4316072,
+    "likes": 549,
+    "card_base_model": "ukisai/Swift-1.5-Qwen3.8-27b",
+    "format": "gguf",
+    "inspected_file": "Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ2_S-mtp.gguf",
+    "gguf_meta": {
+      "general.architecture": "qwen35",
+      "general.name": "Swift15-GSQ-V1MIX-ISTAalloc-IQ2_S MTP",
+      "general.basename": "Swift",
+      "general.size_label": "27B",
+      "general.base_model.count": 1,
+      "general.base_model.0.name": "Qwen3.8 27B",
+      "general.base_model.0.organization": "Qwen",
+      "general.base_model.0.repo_url": "https://huggingface.co/Qwen/Qwen3.8-27B",
+      "qwen35.block_count": 65,
+      "qwen35.context_length": 262144,
+      "qwen35.embedding_length": 5120,
+      "qwen35.rope.freq_base": 10000000.0,
+      "general.file_type": 32
+    },
+    "n_tensors": 866,
+    "ln_stats": {
+      "blk.0.attn_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 0.96663,
+        "std": 0.04192,
+        "min": 0.86816,
+        "max": 1.19824,
+        "n_nan": 0,
+        "norm": 69.23177
+      },
+      "blk.10.attn_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 1.04251,
+        "std": 0.05889,
+        "min": 0.44141,
+        "max": 1.33594,
+        "n_nan": 0,
+        "norm": 74.71454
+      },
+      "output_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 1.94414,
+        "std": 0.13813,
+        "min": 0.71484,
+        "max": 2.71094,
+        "n_nan": 0,
+        "norm": 139.46167
+      }
+    },
+    "tensor_types": {
+      "F32": 360,
+      "BF16": 96,
+      "IQ3_S": 64,
+      "IQ4_XS": 14,
+      "IQ2_XXS": 59,
+      "IQ1_S": 7,
+      "IQ1_M": 18,
+      "IQ2_S": 62,
+      "IQ3_XXS": 82,
+      "IQ2_XS": 46,
+      "Q2_K": 41,
+      "Q4_K": 9,
+      "Q6_K": 8
+    },
+    "elapsed_s": 1.25
+  },
+  {
+    "repo_id": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+    "downloads_30d": 1342709,
+    "downloads_all": 1342709,
+    "likes": 1570,
+    "card_base_model": [
+      "Qwen/Qwen3.8-27B"
+    ],
+    "format": "gguf",
+    "inspected_file": "Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
+    "gguf_meta": {
+      "general.architecture": "qwen35",
+      "general.name": "Ternary-Bonsai-2.5-27B",
+      "general.size_label": "27B",
+      "qwen35.block_count": 65,
+      "qwen35.context_length": 262144,
+      "qwen35.embedding_length": 5120,
+      "qwen35.rope.freq_base": 10000000.0,
+      "general.file_type": 141
+    },
+    "n_tensors": 866,
+    "ln_stats": {
+      "blk.0.attn_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 0.9705,
+        "std": 0.04222,
+        "min": 0.87207,
+        "max": 1.23242,
+        "n_nan": 0,
+        "norm": 69.50874
+      },
+      "blk.10.attn_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 1.04416,
+        "std": 0.06145,
+        "min": 0.36719,
+        "max": 1.34961,
+        "n_nan": 0,
+        "norm": 74.84299
+      },
+      "output_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 1.93595,
+        "std": 0.13626,
+        "min": 0.70312,
+        "max": 2.71094,
+        "n_nan": 0,
+        "norm": 138.86801
+      }
+    },
+    "tensor_types": {
+      "T142": 402,
+      "F32": 456,
+      "Q4_0": 8
+    },
+    "elapsed_s": 1.02
+  },
+  {
+    "repo_id": "AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF",
+    "downloads_30d": 1334829,
+    "downloads_all": 2034432,
+    "likes": 95,
+    "card_base_model": [
+      "LiquidAI/LFM2.5-24B-A2B"
+    ],
+    "format": "gguf",
+    "inspected_file": "LFM2.5-24B-A2B-Uncensored-AD-Q8_0.gguf",
+    "gguf_meta": {
+      "general.architecture": "lfm2moe",
+      "general.size_label": "64x1.4B",
+      "general.base_model.count": 1,
+      "general.base_model.0.name": "LFM2.5 24B A2B Base",
+      "general.base_model.0.organization": "LiquidAI",
+      "general.base_model.0.repo_url": "https://huggingface.co/LiquidAI/LFM2.5-24B-A2B-Base",
+      "lfm2moe.block_count": 40,
+      "lfm2moe.context_length": 131072,
+      "lfm2moe.embedding_length": 2048,
+      "lfm2moe.rope.freq_base": 10000000.0,
+      "lfm2moe.expert_count": 64,
+      "lfm2moe.leading_dense_block_count": 2,
+      "general.name": "LFM2.5-24B-A2B-Preview-Abliterated-Uncensored",
+      "general.file_type": 7
+    },
+    "n_tensors": 428,
+    "ln_stats": {
+      "blk.0.attn_norm.weight": {
+        "shape": [
+          2048
+        ],
+        "mean": 0.27629,
+        "std": 0.03521,
+        "min": 0.12402,
+        "max": 0.38672,
+        "n_nan": 0,
+        "norm": 12.60469
+      },
+      "blk.10.attn_norm.weight": {
+        "shape": [
+          2048
+        ],
+        "mean": 0.05466,
+        "std": 0.00969,
+        "min": 0.00836,
+        "max": 0.20215,
+        "n_nan": 0,
+        "norm": 2.51233
+      }
+    },
+    "tensor_types": {
+      "F16": 1,
+      "F32": 207,
+      "Q8_0": 220
+    },
+    "elapsed_s": 1.01
+  },
+  {
+    "repo_id": "strata-engine/Qwen4-35B-A3B-Strata",
+    "downloads_30d": 1325352,
+    "downloads_all": 1325352,
+    "likes": 798,
+    "card_base_model": "Qwen/Qwen4-35B-A3B",
+    "format": "gguf",
+    "inspected_file": "Qwen4-35B-A3B-PLE-Q8_0.gguf",
+    "gguf_meta": {
+      "general.architecture": "strata-ple",
+      "general.name": "Qwen4-35B-A3B PLE (Q8_0)"
+    },
+    "n_tensors": 1,
+    "ln_stats": {},
+    "tensor_types": {
+      "Q8_0": 1
+    },
+    "elapsed_s": 0.5
+  },
+  {
+    "repo_id": "soyaakinohara/Spark-X2.5-4B-Heretic-jp-gguf",
+    "downloads_30d": 707312,
+    "downloads_all": 1304489,
+    "likes": 23,
+    "card_base_model": [
+      "XHToken/Spark-X2.5-4B"
+    ],
+    "format": "gguf",
+    "inspected_file": "Spark-X2.5-4B-Heretic-jp-Q8_0.gguf",
+    "gguf_meta": {
+      "general.architecture": "spark2_5",
+      "general.name": "Spark X25 Ja Final Merged v2",
+      "general.basename": "spark-x25-ja-final-merged",
+      "general.size_label": "4.1B",
+      "spark2_5.block_count": 36,
+      "spark2_5.context_length": 1048576,
+      "spark2_5.embedding_length": 2560,
+      "spark2_5.rope.freq_base": 5000000.0,
+      "spark2_5.rope.freq_base_swa": 10000.0,
+      "general.file_type": 7
+    },
+    "n_tensors": 290,
+    "ln_stats": {
+      "blk.0.attn_norm.weight": {
+        "shape": [
+          2560
+        ],
+        "mean": 0.2654,
+        "std": 0.02844,
+        "min": 0.09814,
+        "max": 0.63281,
+        "n_nan": 0,
+        "norm": 13.50508
+      },
+      "blk.10.attn_norm.weight": {
+        "shape": [
+          2560
+        ],
+        "mean": 0.2716,
+        "std": 0.03215,
+        "min": 0.03906,
+        "max": 0.32422,
+        "n_nan": 0,
+        "norm": 13.83768
+      },
+      "output_norm.weight": {
+        "shape": [
+          2560
+        ],
+        "mean": 1.66717,
+        "std": 0.10457,
+        "min": -0.05811,
+        "max": 2.09375,
+        "n_nan": 0,
+        "norm": 84.51852
+      }
+    },
+    "tensor_types": {
+      "F32": 73,
+      "Q8_0": 217
+    },
+    "elapsed_s": 1.14
+  },
+  {
+    "repo_id": "Kujira/Underdog-Saluki-27B-1.0-MTP-Abliterated-GGUF",
+    "downloads_30d": 652675,
+    "downloads_all": 1012435,
+    "likes": 71,
+    "card_base_model": [
+      "Kujira/Underdog-Saluki-27B-1.0-MTP-GGUF",
+      "ConwayResearch/Underdog-Saluki-27B-1.0"
+    ],
+    "format": "gguf",
+    "inspected_file": "Underdog-Saluki-27B-1.0-IQ2-mix-MTP-abliterated.gguf",
+    "gguf_meta": {
+      "general.architecture": "qwen35",
+      "general.name": "Qwen3.8-27B GSQ-RCO",
+      "general.basename": "Qwen3.8-27B",
+      "general.quantized_by": "ISTA DASLab",
+      "general.base_model.count": 1,
+      "general.base_model.0.name": "Qwen3.8 27B",
+      "general.base_model.0.organization": "Qwen",
+      "general.base_model.0.repo_url": "https://huggingface.co/Qwen/Qwen3.8-27B",
+      "general.size_label": "27B",
+      "qwen35.block_count": 65,
+      "qwen35.context_length": 262144,
+      "qwen35.embedding_length": 5120,
+      "qwen35.rope.freq_base": 10000000.0,
+      "general.file_type": 20
+    },
+    "n_tensors": 866,
+    "ln_stats": {
+      "blk.0.attn_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 0.96675,
+        "std": 0.0419,
+        "min": 0.86816,
+        "max": 1.19824,
+        "n_nan": 0,
+        "norm": 69.24025
+      },
+      "blk.10.attn_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 1.04249,
+        "std": 0.05889,
+        "min": 0.44141,
+        "max": 1.33594,
+        "n_nan": 0,
+        "norm": 74.7137
+      },
+      "output_norm.weight": {
+        "shape": [
+          5120
+        ],
+        "mean": 1.94414,
+        "std": 0.13813,
+        "min": 0.71484,
+        "max": 2.71094,
+        "n_nan": 0,
+        "norm": 139.46167
+      }
+    },
+    "tensor_types": {
+      "IQ3_S": 44,
+      "F32": 360,
+      "IQ1_M": 31,
+      "IQ2_XXS": 119,
+      "IQ1_S": 36,
+      "Q8_0": 104,
+      "IQ4_XS": 7,
+      "IQ2_S": 46,
+      "Q2_K": 46,
+      "Q4_K": 4,
+      "IQ2_XS": 39,
+      "IQ3_XXS": 30
+    },
+    "elapsed_s": 0.88
+  },
+  {
+    "repo_id": "llmfan46/Qwen3-Coder-Next-Uncensored-Heretic-GGUF",
+    "downloads_30d": 646883,
+    "downloads_all": 663943,
+    "likes": 20,
+    "card_base_model": [
+      "llmfan46/Qwen3-Coder-Next-Uncensored-Heretic"
+    ],
+    "format": "gguf",
+    "inspected_file": "Qwen3-Coder-Next-Uncensored-Heretic-Q8_0.gguf",
+    "gguf_meta": {
+      "general.architecture": "qwen3next",
+      "general.name": "Qwen3 Coder Next Uncensored Heretic",
+      "general.size_label": "512x2.5B",
+      "qwen3next.block_count": 48,
+      "qwen3next.context_length": 262144,
+      "qwen3next.embedding_length": 2048,
+      "qwen3next.rope.freq_base": 5000000.0,
+      "qwen3next.expert_count": 512,
+      "general.file_type": 7
+    },
+    "n_tensors": 843,
+    "ln_stats": {
+      "blk.0.attn_norm.weight": {
+        "shape": [
+          2048
+        ],
+        "mean": 1.05029,
+        "std": 0.06847,
+        "min": 0.87109,
+        "max": 1.70312,
+        "n_nan": 0,
+        "norm": 47.63139
+      },
+      "blk.10.attn_norm.weight": {
+        "shape": [
+          2048
+        ],
+        "mean": 1.01779,
+        "std": 0.14775,
+        "min": 0.3125,
+        "max": 1.55469,
+        "n_nan": 0,
+        "norm": 46.54268
+      },
+      "output_norm.weight": {
+        "shape": [
+          2048
+        ],
+        "mean": 2.04241,
+        "std": 0.1312,
+        "min": 0.6582,
+        "max": 2.44531,
+        "n_nan": 0,
+        "norm": 92.61953
+      }
+    },
+    "tensor_types": {
+      "Q8_0": 410,
+      "F32": 361,
+      "BF16": 72
+    },
+    "elapsed_s": 1.64
+  },
+  {
+    "repo_id": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
+    "downloads_30d": 395909,
+    "downloads_all": 395909,
+    "likes": 54,
+    "card_base_model": "Qwen/Qwen4-35B-A3B",
+    "format": "gguf",
+    "inspected_file": "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-IQ4_XS-00001-of-00002.gguf",
+    "gguf_meta": {
+      "general.architecture": "qwen4exp",
+      "general.name": "Qwen4-35B-A3B",
+      "general.size_label": "256x23B",
+      "general.quantized_by": "Unsloth",
+      "qwen4exp.block_count": 41,
+      "qwen4exp.context_length": 1048576,
+      "qwen4exp.embedding_length": 2048,
+      "qwen4exp.rope.freq_base": 10000000.0,
+      "qwen4exp.expert_count": 256,
+      "qwen4exp.embedding_length_per_layer_input": 128,
+      "general.file_type": 30
+    },
+    "n_tensors": 911,
+    "ln_stats": {},
+    "tensor_types": {
+      "F32": 335,
+      "Q8_0": 302,
+      "F16": 1,
+      "BF16": 24,
+      "IQ4_XS": 80,
+      "Q4_K": 40,
+      "Q5_K": 48,
+      "Q6_K": 81
+    },
+    "elapsed_s": 0.56
+  },
+  {
+    "repo_id": "prem-research/DeepSeek-V4-Flash-0731-abliterated",
+    "downloads_30d": 345972,
+    "downloads_all": 387841,
+    "likes": 12,
+    "card_base_model": "deepseek-ai/DeepSeek-V4-Flash-0731",
+    "format": "safetensors",
+    "config_summary": {
+      "architectures": [
+        "DeepseekV4ForCausalLM"
+      ],
+      "model_type": "deepseek_v4",
+      "hidden_size": 4096,
+      "num_hidden_layers": 43,
+      "num_attention_heads": 64,
+      "num_key_value_heads": 1,
+      "max_position_embeddings": 1048576,
+      "vocab_size": 129280,
+      "rope_theta": 10000,
+      "rope_scaling": {
+        "beta_fast": 32,
+        "beta_slow": 1,
+        "factor": 16,
+        "original_max_position_embeddings": 65536,
+        "type": "yarn"
+      },
+      "torch_dtype": "bfloat16",
+      "quantization_config": {
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "quant_method": "fp8",
+        "scale_fmt": "ue8m0",
+        "weight_block_size": [
+          128,
+          128
+        ]
+      }
+    },
+    "n_tensors": 72317,
+    "ln_stats": {},
+    "elapsed_s": 0.32
+  },
+  {
+    "repo_id": "orcarouter/Qwen4-35B-A3B-abliterated-GGUF",
+    "downloads_30d": 325826,
+    "downloads_all": 325826,
+    "likes": 1283,
+    "card_base_model": "Qwen/Qwen4-35B-A3B",
+    "format": "gguf",
+    "inspected_file": "Qwen4-35B-A3B-abliterated-Mix-31G.gguf",
+    "error": "HTTP Error 401: Unauthorized",
+    "elapsed_s": 0.09
+  },
+  {
+    "repo_id": "OpenUncensored/Ergo-Uncensored",
+    "downloads_30d": 4886,
+    "downloads_all": 4886,
+    "likes": 539,
+    "card_base_model": "Amazon-FMR/Ergo",
+    "format": "safetensors",
+    "config_summary": {
+      "architectures": [
+        "ErgoForCausalLM"
+      ],
+      "model_type": "ergo",
+      "hidden_size": 8192,
+      "num_hidden_layers": 64,
+      "num_attention_heads": 64,
+      "num_key_value_heads": 8,
+      "max_position_embeddings": 1048576,
+      "vocab_size": 262144,
+      "rope_theta": 1000000.0,
+      "torch_dtype": "bfloat16",
+      "quantization_config": {
+        "quant_method": "mxfp4"
+      }
+    },
+    "n_tensors": 1275,
+    "ln_stats": {},
+    "elapsed_s": 0.18
+  },
+  {
+    "repo_id": "RecursiveSI/flint-v1.1",
+    "downloads_30d": 5165,
+    "downloads_all": 5165,
+    "likes": 439,
+    "card_base_model": null,
+    "format": "safetensors",
+    "config_summary": {
+      "architectures": [
+        "FlintForCausalLM"
+      ],
+      "model_type": "flint",
+      "hidden_size": 2048,
+      "num_hidden_layers": 49,
+      "num_attention_heads": 32,
+      "num_key_value_heads": 4,
+      "max_position_embeddings": 262144,
+      "vocab_size": 150144,
+      "rope_theta": 10000.0,
+      "torch_dtype": "bfloat16"
+    },
+    "n_tensors": 36734,
+    "ln_stats": {
+      "model.layers.0.input_layernorm.weight": {
+        "shape": [
+          2048
+        ],
+        "mean": 4.24634,
+        "std": 0.54585,
+        "min": 1.19531,
+        "max": 11.3125,
+        "n_nan": 0
+      },
+      "model.layers.10.input_layernorm.weight": {
+        "shape": [
+          2048
+        ],
+        "mean": 2.15578,
+        "std": 0.10644,
+        "min": 0.375,
+        "max": 2.84375,
+        "n_nan": 0
+      },
+      "model.norm.weight": {
+        "shape": [
+          2048
+        ],
+        "mean": 0.70891,
+        "std": 0.09762,
+        "min": 0.0072,
+        "max": 1.76562,
+        "n_nan": 0
+      }
+    },
+    "elapsed_s": 2.14
+  }
+]
