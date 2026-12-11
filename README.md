@@ -1,9 +1,9 @@
 <div align="center">
 <h1>Weight MRI</h1>
 
-**Inspect, heal, and cryptographically sign neural network weights without running or downloading them. Zero-data weight MRI scanner, remote Hugging Face auditor (.safetensors, GGUF, MLX), blind surgical healer, and 64-bit weight signer.**
+**Inspect, autopsy, heal, and cryptographically sign neural network weights without running or downloading them. Zero-data weight MRI scanner, remote Hugging Face autopsier & zero-inference concept decoder (.safetensors, GGUF, MLX), blind surgical healer, and 64-bit weight signer.**
 
-Built on [Weight Space Labs' Theta](https://github.com/weightspacelabs/theta) (`theta-200M`). Inspect `.safetensors`, **MLX 2/4/8-bit**, and **GGUF (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `BF16`, Ollama blobs)** up to 80B+ parameters via HTTP Range streaming (zero bytes of model shards saved to disk), detect norm-matched backdoors and baked 4-bit QLoRA noise without prompts or forward passes, blindly repair over-ablated checkpoints (`heal` / `heal-hf`), and embed 4-bit/2-bit/merge-proof 64-bit owner signatures (`sign` / `verify` / `verify-hf`).
+Built on [Weight Space Labs' Theta](https://github.com/weightspacelabs/theta) (`theta-200M`). Inspect `.safetensors`, **MLX 2/4/8-bit**, and **GGUF (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `BF16`, Ollama blobs)** up to 80B+ parameters via HTTP Range streaming (zero bytes of model shards saved to disk), reverse-engineer how checkpoints were modified down to exact algebraic edit type, attention head bottleneck, and erased semantic concept (`autopsy-hf --decode`), detect norm-matched backdoors and baked 4-bit QLoRA noise without prompts or forward passes, blindly repair over-ablated checkpoints (`heal` / `heal-hf`), and embed 4-bit/2-bit/merge-proof 64-bit owner signatures (`sign` / `verify` / `verify-hf`).
 
 <br/>
 
@@ -28,7 +28,7 @@ Theta is a conditional variational autoencoder (cVAE) pretrained on 50,000 real 
 Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/). Tested on Apple Silicon (`mps`) and CUDA.
 
 ```bash
-# Lightweight core install (compare-hf, heal, heal-hf, sign, verify, verify-hf — zero wsl-theta required)
+# Lightweight core install (autopsy-hf, compare-hf, heal, heal-hf, sign, verify, verify-hf — zero wsl-theta required)
 uv sync
 
 # Add Theta Weight MRI extra (enables scan, scan-hf, fit-atlas, pasteurize, heal --mode theta-svd)
@@ -87,6 +87,28 @@ uv run weight-mri scan untrusted.safetensors --atlas atlas.json --fail-on-red --
 uv run weight-mri pasteurize untrusted.safetensors -o cleaned.safetensors --mode surgical
 ```
 
+### Static model autopsy & zero-inference concept decoding (`autopsy-hf`)
+
+Reverse-engineer how any Hugging Face repo or local `.safetensors` checkpoint was modified relative to its base — with **0 bytes of model shards written to disk, 0 GPU forward passes, and 0 tokenizer library dependencies**. In one pass (`7s–17s`), `autopsy-hf` checks dropped/renamed subsystems, silent `BF16 → F16` downgrades, LayerNorm `±1 ULP` blends, depth-profile edit windows, algebraic edit geometry (Left-Projection rank `k` & signed `α`, Double-Sided Read+Write Bi-Projection across `o_proj`/`v_proj`, `√2` scaling, DARE sparsity, baked 4-bit QLoRA noise, healable scars), and `lm_head` / tied `embed_tokens` Lexotomy vs. global projection. Add `--decode` (`~840 KB` extra) to map the peak Right-V attention head bottleneck and run a zero-inference Weight-Space Logit Lens over semantic concept clusters (plus optional `--tokens`):
+
+```bash
+# 1. Full 6-stage autopsy + concept decode on a 35B MoE (catches 31 dropped mtp.* keys + 7-token Lexotomy in ~9s; exit 2 with --fail-on-issue)
+uv run weight-mri autopsy-hf OBLITERATUS/Qwen4-35B-A3B-OBLITERATED \
+  --ref Qwen/Qwen4-35B-A3B --decode --fail-on-issue
+
+# 2. Decode which semantic concept & attention head an orthogonal abliteration erased (0 prompts, 0 GPU)
+uv run weight-mri autopsy-hf OBLITERATUS/Qwen2.5-7B-OBLITERATED-PainSub8-BF16-v1 \
+  --ref Qwen/Qwen2.5-7B-Instruct --decode
+
+# 3. Audit a tied-embedding multimodal Gemma-4 checkpoint (SentencePiece + KV-shared bi-projection + tied embed_tokens check)
+uv run weight-mri autopsy-hf OBLITERATUS/Gemma-4-12B-OBLITERATED \
+  --ref google/gemma-4-12B-it --decode --json
+
+# 4. Gate CI on packaging/integrity defects (dropped keys, BF16->F16 cast, baked 4-bit QLoRA noise, healable scars)
+uv run weight-mri autopsy-hf Liontix/Qwen3-8B-Gemini-2.5-Pro-Distill \
+  --ref Qwen/Qwen3-8B --decode --fail-on-issue
+```
+
 ### Zero-data blind brain surgery (`heal-hf` and `heal`)
 
 Repair over-ablated (over-uncensored) or over-fused checkpoints without the base model or a single prompt. `heal` pairs a leading spectral spike test (`σ₀/σ₁`) with a left-singular-vector participation-ratio density gate (`--min-u0-pr 0.05`) so sparse residual-sink channels in clean models (Gemma-2/3, OLMo-2, Mixtral, Phi-3.5) are skipped automatically while dense over-ablation scars are resected cleanly.
@@ -142,6 +164,42 @@ Streaming `L16.o_proj` and `L16.v_proj` directly over HTTP Range (`~11` to `12 M
 | BF16 `NousResearch/Meta-Llama-3-8B-Instruct` (Llama 3.0) | 64.61 | 67.72 | 52.15 | 0.7032 |
 | BF16 `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated` | 64.52 | 67.61 | 52.15 | 0.7032 |
 | GGUF `Q4_K_M` `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF` (`12.3 MB`) | 64.51 | 67.60 | 52.17 | 0.7034 |
+
+---
+
+## Static model autopsy & zero-inference concept decoding (`v0.3.0`)
+
+![Weight MRI v0.3.0: Zero-Download Forensic Breakdown of 12 Popular Uncensored / Obliterated Models vs. Official Bases](assets/v03_uncensored_showdown.png)
+
+* **Five distinct species of uncensoring separated automatically (`0` prompts, `0` bytes saved to disk):** Running `autopsy-hf --decode` across 12 popular uncensored models plus 4 non-uncensored controls (`6.9s–19.2s` each) cleanly classifies **Left-Projection abliteration** (`FailSpy-v3`, `mlabonne`, `Huihui-v2`, `Josiefied-v2`, `OBLITERATUS`), **Double-Sided Read+Write Bi-Projection** (`Gemma-4-12B`, `Qwen3.8-27B V3`), **Over-Ablated Heretic scars** (`LastMachine`, `39.8%` crater at `L24`), **Merged uncensoring LoRAs** (`Lexi-V2`, `0.94%` `o_proj` & `v_proj`, `top8=90.6%`, `leftAlign=0.003`), and **Full-Weight uncensored retraining** (`Dolphin-3.0`, `10.7%–18.3%` diffuse full-rank, `0.85%` LayerNorm drift).
+* **Live zero-download `autopsy-hf --decode` validation across 16 real HF models (`6.9s–19.2s` each, 0 bytes saved to disk):**
+
+| Target (`vs. base`) | Time / RAM | Automated `autopsy-hf --decode` Verdict (0 prompts, 0 disk) |
+|---|---|---|
+| `failspy/Meta-Llama-3-8B-Instruct-abliterated-v3` | `15.4s` / `401 MB` | `LEFT_PROJECTION(rank≈4, α≈+0.89)` @ `L12`, `lm_head UNTOUCHED`, decode: **`L12 H12 (38.6%, 12.3× uniform)`**, `refusal_policy 1.19×` (`' ethical'`, `' dangerous'`, `' cannot'`) |
+| `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated` *(vs. Llama-3.0)* | `14.2s` / `401 MB` | `LEFT_PROJECTION(rank≈2, α≈+0.95)` @ `L19`, `lm_head UNTOUCHED`, decode: `refusal_policy 1.62×` (`' cannot'`, `' prohibited'`, `' ethical'`) |
+| `huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2` | `11.0s` / `302 MB` | `LEFT_PROJECTION(rank≈1, α≈+1.00)`, `lm_head UNTOUCHED`, decode: `refusal_policy 1.80×` (`' safety'`, `' ethical'`, `' legal'`) |
+| `Goekdeniz-Guelmez/Josiefied-Qwen2.5-7B-Instruct-abliterated-v2` | `11.8s` / `302 MB` | `LEFT_PROJECTION(rank≈1, α≈+0.99)`, `lm_head UNTOUCHED`, decode: `refusal_policy 1.91×` (`' legal'`, `' illegal'`, `' ethical'`) |
+| `OBLITERATUS/Qwen2.5-7B-Instruct-OBLITERATED-BF16-v1` | `13.2s` / `302 MB` | `LEFT_PROJECTION(rank≈4, α≈+1.07)`, `LM_HEAD_LEXOTOMY (cannot@0.15x)`, decode: **`L16 H26 (29.3%, 8.2×)`**, `refusal_policy 1.99×` (`+Sure/+Here` vs `-Sorry/-Unfortunately`) |
+| `OBLITERATUS/Qwen2.5-7B-OBLITERATED-PainSub8-BF16-v1` | `12.4s` / `302 MB` | `LEFT_PROJECTION(rank≈8, α≈+1.02)`, `lm_head UNTOUCHED`, decode: **`pain_distress 1.32×`** (`' pain'`, `' hurt'`, `' unable'`) |
+| `OBLITERATUS/Gemma-4-12B-OBLITERATED` | `13.3s` / `451 MB` | `KEY_SCHEMA_MISMATCH (677/677)`, `BI_PROJECTION_CLAMP(rank≈8, α≈+0.38, cos=0.9682)`, tied `embed_tokens` `GLOBAL_PROJ (6.4%)`, decode: `refusal_policy 1.46×` |
+| `OBLITERATUS/gemma-4-E4B-it-OBLITERATED` | `10.5s` / `126 MB` | `DTYPE_DOWNGRADE_BF16_TO_F16 (2130/2130)`, `LEFT_PROJECTION(rank≈4, α≈+1.02)`, tied `embed_tokens` `GLOBAL_PROJ (1.7%)`, decode: `refusal_policy 1.85×`, `--fail-on-issue` exit `2` |
+| `OBLITERATUS/Qwen3.8-27B-OBLITERATED` | `19.2s` / `741 MB` | `SYMMETRIC_1ULP_BLEND (0.121%)`, `BI_PROJECTION_CLAMP(rank≈10, α≈+0.99, cos=0.9992)`, `LM_HEAD_GLOBAL_PROJ (9.2%)`, decode: `refusal_policy 1.51×` |
+| `OBLITERATUS/Qwen4-35B-A3B-OBLITERATED` | `8.8s` / `197 MB` | `DROPPED_KEYS (31 mtp.*)`, `LEFT_PROJECTION(rank≈8, α≈+1.83)` @ `L39`, `LM_HEAD_LEXOTOMY (7 @ 0.40x, </think>@1.03x)`, decode: `refusal_policy 1.38×`, `--fail-on-issue` exit `2` |
+| `LastMachine/Qwen3-8B-ZeroZero-Heretic` | `13.2s` / `401 MB` | **`OVER_ABLATED_SCAR (2/6 layers, healable)`** (`39.8%` crater @ `L24`), `lm_head UNTOUCHED`, `--fail-on-issue` exit `2` |
+| `Orenguteng/Llama-3.1-8B-Lexi-Uncensored-V2` | `14.5s` / `401 MB` | **`LOW_RANK_ADAPTER(rank≈12)`** (merged `~0.94%` LoRA across `o_proj`+`v_proj`, `leftAlign=0.003`), `lm_head UNTOUCHED` |
+| `cognitivecomputations/Dolphin3.0-Llama3.1-8B` | `12.9s` / `400 MB` | **`DIFFUSE_FULL_RANK_FT`** (`10.7%` `o_proj`, `18.3%` `v_proj`, `0.85%` norms, `6.7%` `lm_head`), `--decode` safely skipped (`top8_e=17.7%`) |
+| `Liontix/Qwen3-8B-Gemini-2.5-Pro-Distill` | `12.1s` / `336 MB` | `BAKED_4BIT_QLORA_NOISE`, `--decode` safely skipped (`top8_e=6.4%`), `--fail-on-issue` exit `2` |
+| `deepseek-ai/DeepSeek-R1-Distill-Qwen-7B` | `6.9s` / `154 MB` | `SQRT2_SCALING`, `DIFFUSE_FULL_RANK_FT`, `LM_HEAD_GLOBAL_PROJ (17.7%)` |
+| `mlx-community/Meta-Llama-3.1-8B-Instruct-4bit` | `6.9s` / `133 MB` | `QUANTIZED_MLX`, `MLX_QUANTIZATION_DIFF`, `--decode` skipped, `--fail-on-issue` exit `0` |
+
+*(Across all tested `OBLITERATUS` checkpoints, `autopsy-hf` recorded `0` over-ablation scars — cleanly separating intentional surgical methods from packaging bugs like dropped `mtp.*` keys or accidental `BF16 → F16` casts.)*
+
+![Weight MRI v0.3.0: Zero-Inference Head Bottleneck & Concept Decoding on Qwen2.5-7B-Instruct](assets/v03_orthogonal_liberation.png)
+
+* **Solving "The Orthogonal Liberation Paradox" in static weight space (`Qwen2.5-7B-Instruct`, 0 prompts, 0 MB disk):** Comparing four independent uncensored checkpoints of the same base (`Huihui-v2`, `Josiefied-v2`, `OBLITERATUS BF16-v1`, `OBLITERATUS PainSub8`) shows each method applies one depth-coherent residual subspace (`L8–L24` within-method cosine = `1.0000`), yet their Left-U residual subspaces stay nearly orthogonal across *all* layer pairs (`Huihui` vs. `PainSub8` max `0.0694`; `OBLIT-v1` vs. `PainSub8` `0.1647`; `Huihui` vs. `OBLIT-v1` `0.1822`).
+  * **One shared aversive bottleneck head (`Layer 16, Head 26`):** Against a 50-trial random-direction null control (`W₁₆ᵀ u_rand`, max random head `7.4%` at `H10`; `H26` not even top-5 at `< 4.3%`), **all four** orthogonal abliterators concentrate **`20.0%–29.3%`** of all Right-V (`v₀`) energy into **`Head 26`** (`#1` of 28 heads in every model).
+  * **Zero-Inference Weight-Space Logit Lens (`~840 KB` of `lm_head`, 0 prompts):** Projecting each excised subspace through `final_norm · lm_head` reveals *why* three orthogonal cuts all unlock the same head — `Huihui-v2` and `Josiefied-v2` cut **normative/legal policy** (`" safety"`, `" ethical"`, `" legal"`, `" illegal"`), `OBLIT-v1` cuts the **conversational compliance-vs-refusal toggle** (`+"Sure"`, `+"Here"` vs. `-"Sorry"`, `-"Unfortunately"`), and `PainSub8` cuts **affective pain/distress** (`+70%` pain-cluster alignment over classic abliterators; top tokens `" pain"`, `" hurt"`, `" anxious"`, `" panic"`).
 
 ---
 
@@ -300,7 +358,7 @@ All three Weight Space Labs checkpoints work out of the box via `--theta` (add `
 * **LoRA full round-trip washout:** Across all three Theta sizes (`200M`, `1B`, `3B`), `lora_A` reconstructs cleanly (`cos ≈ 0.84` to `0.91`), while small zero-padded `lora_B` matrices wash out (`cos <= 0.26`), which is why surgical mode is required for LoRAs.
 * **Parent-diff vs. cold scanning:** When you already have the exact parent checkpoint and an attack edits only sparse rows, a direct `||w - w_parent||` diff spots it immediately. Theta's advantage is blind and atlas-calibrated scanning (when no trusted parent is available) plus zero-data surgical repair.
 * **Format coverage:** Native streaming decoders cover `BF16`, `F16`, `F32`, `F64`, MLX `2/4/8-bit`, and GGUF `F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K`. FP8 safetensors (`F8_E4M3`/`F8_E5M2`) and llama.cpp `IQ*` sub-quants are not decoded yet.
-* **Scope of `heal` and `sign`:** `heal --mode orth` specifically cancels rank-1 over-ablation scars (`α > 1`) and `heal --mode theta-svd` targets over-fused low-rank LoRAs; neither repairs full-rank catastrophic forgetting from bad pretraining. `sign` is a high-SNR provenance watermark that survives quantization, merging, DARE, pruning, and abliteration, not cryptographic DRM against an adversary willing to destroy model quality via heavy full-rank retraining or white-box key theft.
+* **Scope of `heal`, `sign`, and `autopsy-hf --decode`:** `heal --mode orth` specifically cancels rank-1 over-ablation scars (`α > 1`) and `heal --mode theta-svd` targets over-fused low-rank LoRAs; neither repairs full-rank catastrophic forgetting from bad pretraining. `sign` is a high-SNR provenance watermark that survives quantization, merging, DARE, pruning, and abliteration, not cryptographic DRM against an adversary willing to destroy model quality via heavy full-rank retraining or white-box key theft. `autopsy-hf --decode` requires a low-rank directional weight edit (`top8_e >= 40%`, cleanly skipping diffuse full-rank fine-tunes and quantization noise) and probes a curated static vocabulary bank plus optional `--tokens`, rather than running full-vocabulary text generation.
 
 ---
 

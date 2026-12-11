@@ -1,6 +1,6 @@
-"""Weight MRI: zero-data weight scanner, remote HF auditor, blind surgical healer, and 64-bit signer.
+"""Weight MRI: zero-data weight scanner, remote HF auditor, static model autopsier, blind surgical healer, and 64-bit signer.
 
-Core modules (``heal``, ``watermark``, ``remote``) load eagerly with zero optional dependencies.
+Core modules (``autopsy``, ``heal``, ``watermark``, ``remote``) load eagerly with zero optional dependencies.
 Optional Theta MRI and evaluation modules (``scanner``, ``detector``, ``pasteurize``, ``threats``)
 are lazily imported via PEP 562 ``__getattr__`` so lightweight installs (without ``wsl-theta`` or
 ``torchvision``) stay fast and dependency-free.
@@ -10,6 +10,21 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from .autopsy import (
+    LM_HEAD_AUDIT_PROBES,
+    SEMANTIC_TOKEN_CLUSTERS,
+    AutopsyReport,
+    DepthProbeRecord,
+    HeadBottleneckResult,
+    LmHeadAudit,
+    LogitLensResult,
+    SurgerySignature,
+    analyze_head_bottleneck,
+    autopsy_hf,
+    decode_subspace_semantics,
+    load_vocab_lookup,
+    resolve_probe_token,
+)
 from .heal import (
     HealReport,
     LayerHealRecord,
@@ -116,25 +131,35 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
+    "AutopsyReport",
+    "DepthProbeRecord",
     "GGML_TYPE_NAMES",
+    "HeadBottleneckResult",
     "HealReport",
     "HealthyAtlas",
     "HealthyLayerStats",
+    "LM_HEAD_AUDIT_PROBES",
     "LayerHealRecord",
     "LayerSummary",
+    "LmHeadAudit",
     "LocalSafetensorsStore",
+    "LogitLensResult",
     "MRIScanReport",
     "PasteurizeResult",
     "RemoteSafetensorsIndex",
+    "SEMANTIC_TOKEN_CLUSTERS",
     "SUPPORTED_GGUF_TYPES",
     "SignReport",
+    "SurgerySignature",
     "ThreatArtifact",
     "TokenScanRecord",
     "VerifyReport",
     "WeightMRIScanner",
     "WholeFileVerdict",
+    "analyze_head_bottleneck",
     "analyze_tensor_spike",
     "apply_trigger",
+    "autopsy_hf",
     "block_uniqueness_stats",
     "canonicalize_o_proj_key",
     "compare_tensors_forensics",
@@ -143,6 +168,7 @@ __all__ = [
     "decode_gguf_q5_k",
     "decode_gguf_q6_k",
     "decode_gguf_q8_0",
+    "decode_subspace_semantics",
     "dequantize_mlx_affine",
     "dequantize_mlx_state_dict",
     "derive_owner_bits",
@@ -166,6 +192,7 @@ __all__ = [
     "is_mlx_quantized_keys",
     "latent_inpaint_state_dict",
     "latent_purify_pasteurize",
+    "load_vocab_lookup",
     "make_cifar10_resnet18",
     "open_hf_safetensors",
     "open_local_safetensors",
@@ -177,6 +204,7 @@ __all__ = [
     "read_gguf_tensor_local",
     "recalibrate_bn",
     "require_theta",
+    "resolve_probe_token",
     "score_reference_free",
     "select_default_gguf_scan_keys",
     "select_default_scan_keys",

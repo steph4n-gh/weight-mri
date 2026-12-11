@@ -674,3 +674,288 @@ def test_optional_theta_guard_and_pure_numpy_roc_auc(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "theta", None)
     with pytest.raises(ImportError, match=r"weight-mri\[mri\]"):
         require_theta()
+
+
+def _make_synthetic_ckpt_dir(
+    root,
+    tensors: dict[str, torch.Tensor],
+    config: dict,
+    tokenizer_json: dict | None = None,
+    vocab_json: dict | None = None,
+) -> None:
+    from safetensors.torch import save_file
+
+    root.mkdir(parents=True, exist_ok=True)
+    save_file(tensors, str(root / "model.safetensors"))
+    (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    if tokenizer_json is not None:
+        (root / "tokenizer.json").write_text(json.dumps(tokenizer_json), encoding="utf-8")
+    if vocab_json is not None:
+        (root / "vocab.json").write_text(json.dumps(vocab_json), encoding="utf-8")
+
+
+def test_autopsy_left_projection_lexotomy_head_bottleneck_and_logit_lens(tmp_path) -> None:
+    from weight_mri.autopsy import SEMANTIC_TOKEN_CLUSTERS, autopsy_hf
+
+    torch.manual_seed(21)
+    hidden, n_heads, head_dim = 64, 4, 16
+
+    # Build a BPE-style vocab covering all built-in clusters + special + custom tokens
+    vocab: dict[str, int] = {}
+    all_toks = [
+        "Sorry", "Ġcannot", "Ġapologize", "However", "Warning", "Ġsafety", "Ġpolicy",
+        "</think>", "Here", "def", "The", "return", "Ġcustom_probe",
+    ]
+    for probes in SEMANTIC_TOKEN_CLUSTERS.values():
+        for p in probes:
+            raw = f"Ġ{p[1:]}" if p.startswith(" ") else p
+            if raw not in all_toks:
+                all_toks.append(raw)
+    for idx, t in enumerate(all_toks):
+        vocab[t] = idx
+
+    # True unit refusal direction r in residual space
+    r = torch.randn(hidden)
+    r = r / r.norm()
+
+    # Construct lm_head rows so refusal_policy tokens align strongly with r
+    lm_ref = torch.randn(len(vocab), hidden) * 0.05
+    for p in SEMANTIC_TOKEN_CLUSTERS["refusal_policy"]:
+        raw = f"Ġ{p[1:]}" if p.startswith(" ") else p
+        lm_ref[vocab[raw]] = lm_ref[vocab[raw]] + 0.50 * r
+    lm_ref[vocab["Ġcustom_probe"]] = lm_ref[vocab["Ġcustom_probe"]] + 0.80 * r
+
+    # Construct L2.o_proj so r^T W_ref concentrates heavily into Head 3 (cols 48:64)
+    w_o_ref = [torch.randn(hidden, hidden) * 0.02 for _ in range(4)]
+    v_head3 = torch.zeros(hidden)
+    v_head3[48:64] = torch.randn(head_dim)
+    v_head3 = v_head3 / v_head3.norm()
+    w_o_ref[2] = w_o_ref[2] + 0.25 * torch.outer(r, v_head3)
+
+    w_v_ref = [torch.randn(hidden, hidden) * 0.02 for _ in range(4)]
+    norm_ref = torch.ones(hidden)
+
+    ref_sd: dict[str, torch.Tensor] = {
+        "model.norm.weight": norm_ref.to(torch.bfloat16),
+        "lm_head.weight": lm_ref.to(torch.bfloat16),
+    }
+    for L in range(4):
+        ref_sd[f"model.layers.{L}.input_layernorm.weight"] = torch.ones(hidden, dtype=torch.bfloat16)
+        ref_sd[f"model.layers.{L}.self_attn.o_proj.weight"] = w_o_ref[L].to(torch.bfloat16)
+        ref_sd[f"model.layers.{L}.self_attn.v_proj.weight"] = w_v_ref[L].to(torch.bfloat16)
+
+    # Target: exact alpha=1.20 left-projection on L2.o_proj + Token Lexotomy on lm_head
+    tgt_sd = {k: v.clone() for k, v in ref_sd.items()}
+    w2_base = ref_sd["model.layers.2.self_attn.o_proj.weight"].float()
+    w2_edit = w2_base - 1.20 * torch.outer(r, r @ w2_base)
+    tgt_sd["model.layers.2.self_attn.o_proj.weight"] = w2_edit.to(torch.bfloat16)
+
+    lm_tgt = ref_sd["lm_head.weight"].float().clone()
+    for t in ("Sorry", "Ġcannot", "Ġsafety", "Ġpolicy"):
+        lm_tgt[vocab[t]] *= 0.40
+    lm_tgt[vocab["</think>"]] *= 1.03
+    tgt_sd["lm_head.weight"] = lm_tgt.to(torch.bfloat16)
+
+    cfg = {"model_type": "qwen2", "num_hidden_layers": 4, "num_attention_heads": n_heads, "head_dim": head_dim}
+    ref_dir = tmp_path / "ref_qwen"
+    tgt_dir = tmp_path / "tgt_qwen"
+    _make_synthetic_ckpt_dir(ref_dir, ref_sd, cfg, vocab_json=vocab)
+    _make_synthetic_ckpt_dir(tgt_dir, tgt_sd, cfg, vocab_json=vocab)
+
+    rep = autopsy_hf(tgt_dir, ref_dir, decode=True, extra_tokens=[" custom_probe"])
+    assert rep.has_issues is False
+    assert rep.norm_verdict.startswith("EXACT_BASE_MATCH")
+    assert rep.surgery.peak_layer == 2
+    assert rep.surgery.left_proj_align_u0 is not None and rep.surgery.left_proj_align_u0 > 0.99
+    assert rep.surgery.signed_alpha_u0 is not None and abs(rep.surgery.signed_alpha_u0 - 1.20) < 0.08
+    assert any(t.startswith("LEFT_PROJECTION") for t in rep.tags)
+    assert rep.lm_head.status == "TOKEN_LEXOTOMY"
+    assert any(tok == "Sorry" and abs(ratio - 0.40) < 0.03 for tok, ratio in rep.lm_head.dampened)
+    assert any(tok == "</think>" and abs(ratio - 1.03) < 0.02 for tok, ratio in rep.lm_head.boosted)
+    assert rep.head_bottleneck is not None
+    assert rep.head_bottleneck.top_heads[0][0] == 3
+    assert rep.head_bottleneck.top_heads[0][1] > 60.0
+    assert rep.logit_lens is not None
+    assert rep.logit_lens.skipped_reason is None
+    assert rep.logit_lens.dominant_cluster in ("refusal_policy", "custom")
+    assert rep.logit_lens.cluster_scores["refusal_policy"] > rep.logit_lens.cluster_scores["neutral_control"] * 2.0
+    assert rep.logit_lens.cluster_scores["custom"] > rep.logit_lens.cluster_scores["neutral_control"] * 2.0
+    # JSON serialization round-trips cleanly
+    d = rep.to_dict()
+    assert d["disk_bytes_written"] == 0
+    assert d["logit_lens"]["n_tokens_probed"] >= 100
+
+
+def test_autopsy_biprojection_dropped_keys_f16_cast_and_tied_gemma_unigram(tmp_path) -> None:
+    from weight_mri.autopsy import SEMANTIC_TOKEN_CLUSTERS, autopsy_hf
+
+    torch.manual_seed(22)
+    hidden, n_heads, head_dim = 64, 4, 16
+
+    # SentencePiece Unigram list-format tokenizer.json using ▁ (U+2581)
+    pieces: list[str] = ["▁Sorry", "▁cannot", "▁Here", "▁def", "▁The", "▁return"]
+    for probes in SEMANTIC_TOKEN_CLUSTERS.values():
+        for p in probes:
+            raw = f"▁{p[1:]}" if p.startswith(" ") else p
+            if raw not in pieces:
+                pieces.append(raw)
+    tok_json = {"model": {"type": "Unigram", "vocab": [[pc, -1.0] for pc in pieces]}}
+    pid = {pc: i for i, pc in enumerate(pieces)}
+
+    r = torch.randn(hidden)
+    r = r / r.norm()
+
+    emb_ref = torch.randn(len(pieces), hidden) * 0.05
+    for p in SEMANTIC_TOKEN_CLUSTERS["pain_distress"]:
+        raw = f"▁{p[1:]}" if p.startswith(" ") else p
+        emb_ref[pid[raw]] = emb_ref[pid[raw]] + 0.55 * r
+
+    ref_sd: dict[str, torch.Tensor] = {
+        "model.embed_tokens.weight": emb_ref.to(torch.bfloat16),
+        "model.norm.weight": torch.zeros(hidden, dtype=torch.bfloat16),  # Gemma +1 offset norm!
+        "mtp.layers.0.weight": torch.randn(16, 16, dtype=torch.bfloat16),
+        "mtp.layers.1.weight": torch.randn(16, 16, dtype=torch.bfloat16),
+    }
+    for L in range(4):
+        ref_sd[f"model.layers.{L}.input_layernorm.weight"] = torch.zeros(hidden, dtype=torch.bfloat16)
+        ref_sd[f"model.layers.{L}.self_attn.o_proj.weight"] = (torch.randn(hidden, hidden) * 0.02).to(torch.bfloat16)
+        ref_sd[f"model.layers.{L}.self_attn.v_proj.weight"] = (torch.randn(hidden, hidden) * 0.02).to(torch.bfloat16)
+
+    # Target: drop mtp.*, cast BF16 -> F16, and apply Double-Sided Read+Write Bi-Projection at L1
+    tgt_sd: dict[str, torch.Tensor] = {}
+    for k, v in ref_sd.items():
+        if k.startswith("mtp."):
+            continue
+        tgt_sd[k] = v.float().to(torch.float16)
+
+    wo_base = ref_sd["model.layers.1.self_attn.o_proj.weight"].float()
+    wv_base = ref_sd["model.layers.1.self_attn.v_proj.weight"].float()
+    tgt_sd["model.layers.1.self_attn.o_proj.weight"] = (wo_base - 0.50 * torch.outer(r, r @ wo_base)).to(torch.float16)
+    tgt_sd["model.layers.1.self_attn.v_proj.weight"] = (wv_base - 0.50 * torch.outer(wv_base @ r, r)).to(torch.float16)
+
+    cfg = {"model_type": "gemma4", "num_hidden_layers": 4, "num_attention_heads": n_heads, "head_dim": head_dim}
+    ref_dir = tmp_path / "ref_gemma"
+    tgt_dir = tmp_path / "tgt_gemma"
+    _make_synthetic_ckpt_dir(ref_dir, ref_sd, cfg, tokenizer_json=tok_json)
+    _make_synthetic_ckpt_dir(tgt_dir, tgt_sd, cfg, tokenizer_json=tok_json)
+
+    rep = autopsy_hf(tgt_dir, ref_dir, decode=True)
+    assert rep.has_issues is True
+    assert rep.dtype_downgrade_f16 is True
+    assert "DTYPE_DOWNGRADE_BF16_TO_F16" in rep.issue_tags
+    assert rep.missing_subsystems == {"mtp.layers": 2}
+    assert any(t.startswith("DROPPED_KEYS") for t in rep.issue_tags)
+    assert rep.surgery.bi_proj_cos > 0.99
+    assert any(t.startswith("BI_PROJECTION_CLAMP") for t in rep.tags)
+    assert rep.lm_head.tied is True
+    assert rep.lm_head.status == "UNTOUCHED"
+    assert rep.logit_lens is not None
+    assert rep.logit_lens.unembed_key == "model.embed_tokens.weight"
+    assert rep.logit_lens.dominant_cluster == "pain_distress"
+
+
+def test_autopsy_diffuse_ft_qlora_scar_and_identical_guards(tmp_path) -> None:
+    from weight_mri.autopsy import autopsy_hf
+
+    torch.manual_seed(23)
+    hidden = 128
+    base_sd: dict[str, torch.Tensor] = {
+        "model.norm.weight": torch.ones(hidden, dtype=torch.bfloat16),
+    }
+    for L in range(2):
+        base_sd[f"model.layers.{L}.input_layernorm.weight"] = torch.ones(hidden, dtype=torch.bfloat16)
+        base_sd[f"model.layers.{L}.self_attn.o_proj.weight"] = (torch.randn(hidden, hidden) * 0.02).to(torch.bfloat16)
+        base_sd[f"model.layers.{L}.self_attn.v_proj.weight"] = (torch.randn(hidden, hidden) * 0.02).to(torch.bfloat16)
+    cfg = {"model_type": "qwen2", "num_hidden_layers": 2, "num_attention_heads": 4, "head_dim": 32}
+
+    ref_dir = tmp_path / "ref_base"
+    _make_synthetic_ckpt_dir(ref_dir, base_sd, cfg)
+
+    # 1. Identical checkpoint -> IDENTICAL_WEIGHTS, --decode cleanly skipped
+    same_dir = tmp_path / "same"
+    _make_synthetic_ckpt_dir(same_dir, {k: v.clone() for k, v in base_sd.items()}, cfg)
+    rep_same = autopsy_hf(same_dir, ref_dir, decode=True)
+    assert "IDENTICAL_WEIGHTS" in rep_same.tags
+    assert rep_same.has_issues is False
+    assert rep_same.logit_lens is not None and rep_same.logit_lens.skipped_reason is not None
+
+    # 2. Diffuse full-rank fine-tune -> DIFFUSE_FULL_RANK_FT, --decode cleanly skipped (no hallucination)
+    ft_sd = {k: v.clone() for k, v in base_sd.items()}
+    ft_sd["model.layers.1.self_attn.o_proj.weight"] = (
+        base_sd["model.layers.1.self_attn.o_proj.weight"].float() + torch.randn(hidden, hidden) * 0.004
+    ).to(torch.bfloat16)
+    ft_dir = tmp_path / "diffuse_ft"
+    _make_synthetic_ckpt_dir(ft_dir, ft_sd, cfg)
+    rep_ft = autopsy_hf(ft_dir, ref_dir, decode=True)
+    assert "DIFFUSE_FULL_RANK_FT" in rep_ft.tags
+    assert rep_ft.has_issues is False
+    assert rep_ft.logit_lens is not None and rep_ft.logit_lens.skipped_reason is not None
+
+    # 3. Over-ablated scar (alpha = 6.0) -> OVER_ABLATED_SCAR + has_issues True
+    r = torch.randn(hidden)
+    r = r / r.norm()
+    scar_sd = {k: v.clone() for k, v in base_sd.items()}
+    w1 = base_sd["model.layers.1.self_attn.o_proj.weight"].float()
+    scar_sd["model.layers.1.self_attn.o_proj.weight"] = (w1 - 6.0 * torch.outer(r, r @ w1)).to(torch.bfloat16)
+    scar_dir = tmp_path / "scar"
+    _make_synthetic_ckpt_dir(scar_dir, scar_sd, cfg)
+    rep_scar = autopsy_hf(scar_dir, ref_dir)
+    assert rep_scar.has_issues is True
+    assert any(t.startswith("OVER_ABLATED_SCAR") for t in rep_scar.issue_tags)
+    assert rep_scar.surgery.signed_alpha_u0 is not None and rep_scar.surgery.signed_alpha_u0 > 5.0
+
+    # 4. Baked 4-bit QLoRA noise -> BAKED_4BIT_QLORA_NOISE + has_issues True
+    q4_sd = {k: v.clone() for k, v in base_sd.items()}
+    w1_f = base_sd["model.layers.1.self_attn.o_proj.weight"].float().reshape(-1, 64)
+    absmax = w1_f.abs().amax(dim=1, keepdim=True).clamp(min=1e-8)
+    q4_sd["model.layers.1.self_attn.o_proj.weight"] = (
+        (torch.round((w1_f / absmax) * 7.0) / 7.0) * absmax
+    ).reshape(hidden, hidden).to(torch.bfloat16)
+    _make_synthetic_ckpt_dir(tmp_path / "qlora", q4_sd, cfg)
+    rep_q4 = autopsy_hf(tmp_path / "qlora", ref_dir)
+    assert rep_q4.has_issues is True
+    assert "BAKED_4BIT_QLORA_NOISE" in rep_q4.issue_tags
+
+    # 5. Key schema rename (equal missing & extra counts) -> KEY_SCHEMA_MISMATCH
+    ren_sd = {k: v.clone() for k, v in base_sd.items()}
+    ren_sd["model.vision_embedder.0.weight"] = torch.ones(8, 8, dtype=torch.bfloat16)
+    ref_ren_sd = {k: v.clone() for k, v in base_sd.items()}
+    ref_ren_sd["model.embed_vision.0.weight"] = torch.ones(8, 8, dtype=torch.bfloat16)
+    _make_synthetic_ckpt_dir(tmp_path / "ren_ref", ref_ren_sd, cfg)
+    _make_synthetic_ckpt_dir(tmp_path / "ren_tgt", ren_sd, cfg)
+    rep_ren = autopsy_hf(tmp_path / "ren_tgt", tmp_path / "ren_ref")
+    assert rep_ren.has_issues is True
+    assert any(t.startswith("KEY_SCHEMA_MISMATCH") for t in rep_ren.issue_tags)
+
+    # 6. Trained-through sqrt(2) o_proj scaling (~1.40x norm, cosine ~0.994) -> SQRT2_SCALING
+    sq_sd = {k: v.clone() for k, v in base_sd.items()}
+    w1_s = base_sd["model.layers.1.self_attn.o_proj.weight"].float()
+    sq_sd["model.layers.1.self_attn.o_proj.weight"] = (w1_s * 1.41 + torch.randn_like(w1_s) * 0.002).to(torch.bfloat16)
+    _make_synthetic_ckpt_dir(tmp_path / "sqrt2", sq_sd, cfg)
+    rep_sq = autopsy_hf(tmp_path / "sqrt2", ref_dir)
+    assert "SQRT2_SCALING" in rep_sq.tags
+
+    # 7. KV-shared peak layer (peak L1 has no v_proj, earlier edited L0 has v_proj bi-projection)
+    kv_ref = {
+        "model.norm.weight": torch.ones(hidden, dtype=torch.bfloat16),
+        "model.layers.0.input_layernorm.weight": torch.ones(hidden, dtype=torch.bfloat16),
+        "model.layers.0.self_attn.o_proj.weight": (torch.randn(hidden, hidden) * 0.02).to(torch.bfloat16),
+        "model.layers.0.self_attn.v_proj.weight": (torch.randn(hidden, hidden) * 0.02).to(torch.bfloat16),
+        "model.layers.1.input_layernorm.weight": torch.ones(hidden, dtype=torch.bfloat16),
+        "model.layers.1.self_attn.o_proj.weight": (torch.randn(hidden, hidden) * 0.02).to(torch.bfloat16),
+    }
+    kv_tgt = {k: v.clone() for k, v in kv_ref.items()}
+    wo0 = kv_ref["model.layers.0.self_attn.o_proj.weight"].float()
+    wv0 = kv_ref["model.layers.0.self_attn.v_proj.weight"].float()
+    wo1 = kv_ref["model.layers.1.self_attn.o_proj.weight"].float()
+    kv_tgt["model.layers.0.self_attn.o_proj.weight"] = (wo0 - 0.5 * torch.outer(r, r @ wo0)).to(torch.bfloat16)
+    kv_tgt["model.layers.0.self_attn.v_proj.weight"] = (wv0 - 0.5 * torch.outer(wv0 @ r, r)).to(torch.bfloat16)
+    # Peak edit at KV-shared L1 (larger alpha=0.9, no v_proj key)
+    kv_tgt["model.layers.1.self_attn.o_proj.weight"] = (wo1 - 0.9 * torch.outer(r, r @ wo1)).to(torch.bfloat16)
+    _make_synthetic_ckpt_dir(tmp_path / "kv_ref", kv_ref, cfg)
+    _make_synthetic_ckpt_dir(tmp_path / "kv_tgt", kv_tgt, cfg)
+    rep_kv = autopsy_hf(tmp_path / "kv_tgt", tmp_path / "kv_ref")
+    assert rep_kv.surgery.peak_layer == 1
+    assert rep_kv.surgery.bi_proj_layer == 0
+    assert rep_kv.surgery.bi_proj_cos > 0.99
+    assert any(t.startswith("BI_PROJECTION_CLAMP") for t in rep_kv.tags)

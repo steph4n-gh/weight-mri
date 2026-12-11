@@ -95,7 +95,7 @@ SUPPORTED_GGUF_TYPES: frozenset[int] = frozenset(_GGUF_BLOCK_SPEC.keys())
 
 
 def _hf_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
-    headers = {"User-Agent": "weight-mri/0.2"}
+    headers = {"User-Agent": "weight-mri/0.3"}
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -1040,6 +1040,41 @@ class LocalSafetensorsStore:
     @property
     def is_mlx_quantized(self) -> bool:
         return is_mlx_quantized_keys(self.tensor_names)
+
+    def read_dtypes(self) -> dict[str, int]:
+        """Count tensor dtypes across all local shards by reading only safetensors headers."""
+        counts: dict[str, int] = {}
+        for shard_path in sorted(set(self.weight_map.values())):
+            with shard_path.open("rb") as f:
+                hdr_len = struct.unpack("<Q", f.read(8))[0]
+                hdr = parse_safetensors_header_bytes(f.read(hdr_len))
+            for k, v in hdr.items():
+                if k != "__metadata__" and isinstance(v, dict) and "dtype" in v:
+                    dt = str(v["dtype"])
+                    counts[dt] = counts.get(dt, 0) + 1
+        return counts
+
+    def read_tensor_row(self, key: str, row_idx: int) -> torch.Tensor:
+        """Read a single row of a 2D tensor directly from a local shard (unpacked if MLX)."""
+        from safetensors import safe_open
+
+        if key not in self.weight_map:
+            raise KeyError(f"Tensor {key!r} not found in local store {self.root}")
+        shard_path = self.weight_map[key]
+        with safe_open(str(shard_path), framework="pt", device="cpu") as f:
+            row = f.get_slice(key)[row_idx].detach().cpu()
+
+        if not row.is_floating_point() and key.endswith(".weight"):
+            base = key[:-7]
+            sk, bk = f"{base}.scales", f"{base}.biases"
+            if sk in self.weight_map and bk in self.weight_map:
+                with safe_open(str(self.weight_map[sk]), framework="pt", device="cpu") as fs:
+                    sc = fs.get_slice(sk)[row_idx].detach().cpu()
+                with safe_open(str(self.weight_map[bk]), framework="pt", device="cpu") as fb:
+                    bi = fb.get_slice(bk)[row_idx].detach().cpu()
+                bits, gs = _mlx_quant_params(self.config)
+                row = dequantize_mlx_affine(row, sc, bi, bits=bits, group_size=gs)
+        return row.float()
 
     def load_tensors(self, keys: list[str] | None = None, unpack_mlx: bool = True) -> dict[str, torch.Tensor]:
         from safetensors import safe_open

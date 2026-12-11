@@ -803,7 +803,7 @@ def _package_version() -> str:
     try:
         return importlib.metadata.version("weight-mri")
     except importlib.metadata.PackageNotFoundError:
-        return "0.2.0-dev"
+        return "0.3.0-dev"
 
 
 def _resolve_signing_key(args: argparse.Namespace) -> str:
@@ -1029,6 +1029,152 @@ def _cmd_verify(args: argparse.Namespace, console: Console) -> int:
     return _emit_verify_report(report, args, console)
 
 
+def _cmd_autopsy_hf(args: argparse.Namespace, console: Console) -> int:
+    from .autopsy import autopsy_hf
+
+    quiet = args.json_output
+    if not quiet:
+        decode_note = " + zero-inference concept decode" if args.decode else ""
+        console.print(
+            f"[bold cyan]Weight MRI Autopsy[/bold cyan] comparing [white]{args.target}[/white] "
+            f"vs [white]{args.ref}[/white]{decode_note} (HTTP Range, 0 bytes saved to disk)..."
+        )
+
+    report = autopsy_hf(
+        target=args.target,
+        ref=args.ref,
+        revision=args.revision,
+        ref_revision=args.ref_revision,
+        prefix=args.prefix,
+        ref_prefix=args.ref_prefix,
+        n_depth_probes=args.n_layers,
+        layers=args.layers,
+        o_proj_threshold=args.o_proj_threshold,
+        min_u0_pr=args.min_u0_pr,
+        decode=args.decode,
+        extra_tokens=args.tokens,
+    )
+
+    exit_code = 2 if (args.fail_on_issue and report.has_issues) else 0
+    if quiet:
+        print(json.dumps(report.to_dict(), indent=2))
+        return exit_code
+
+    # 1. Packaging, dtype, and LayerNorm header
+    t_cnt, r_cnt = report.keys_t_vs_r
+    miss_str = str(report.missing_subsystems) if report.missing_subsystems else "none"
+    extra_str = f" | Extra: {report.extra_subsystems}" if report.extra_subsystems else ""
+    dt_color = "bold red" if report.dtype_downgrade_f16 else "green"
+    console.print(
+        f"\n[bold]Structure & Packaging[/bold]: keys={t_cnt}/{r_cnt} | "
+        f"Missing: [yellow]{miss_str}[/yellow]{extra_str}\n"
+        f"  Dtypes    : [{dt_color}]{report.t_dtypes}[/{dt_color}] vs {report.r_dtypes}\n"
+        f"  LayerNorms: [cyan]{report.norm_verdict}[/cyan]"
+    )
+
+    # 2. Depth-profile table
+    dtbl = Table(title=f"Depth Profile across o_proj ({report.n_layers} layers total)")
+    dtbl.add_column("Layer", style="cyan", justify="right")
+    dtbl.add_column("Rel Diff", justify="right")
+    dtbl.add_column("Norm Ratio", justify="right")
+    dtbl.add_column("Cosine", justify="right")
+    dtbl.add_column("Spike (σ₀/σ₁)", justify="right")
+    dtbl.add_column("u₀ Density", justify="right")
+    dtbl.add_column("Status")
+    for d in report.depth_profile:
+        if d.heal_scar:
+            st = "[bold red]HEALABLE SCAR[/bold red]"
+        elif d.rel_pct < 0.05:
+            st = "[dim]untouched[/dim]"
+        elif d.layer == report.surgery.peak_layer:
+            st = "[bold yellow]PEAK EDIT[/bold yellow]"
+        else:
+            st = "[green]edited[/green]"
+        dtbl.add_row(
+            f"L{d.layer}",
+            f"{d.rel_pct:.2f}%",
+            f"{d.norm_ratio:.4f}x",
+            f"{d.cosine:.6f}",
+            f"{d.spike_ratio:.2f}x",
+            f"{d.u0_pr:.4f}",
+            st,
+        )
+    console.print(dtbl)
+
+    # 3. Peak algebraic surgery & lm_head audit
+    s = report.surgery
+    svd_bits = ""
+    if s.eff_rank_10pct is not None:
+        alpha_disp = f"{s.signed_alpha_u0:+.2f}" if s.signed_alpha_u0 is not None else f"{s.est_alpha_u0:.2f}"
+        svd_bits = (
+            f" | rank≈[bold]{s.eff_rank_10pct}[/bold] (top1={s.top1_e_pct:.1f}%, top8={s.top8_e_pct:.1f}%)"
+            f" | leftAlign={s.left_proj_align_u0:.4f} | α={alpha_disp}"
+        )
+    bi_bit = ""
+    if s.bi_proj_cos > 0:
+        bi_l_note = f"@L{s.bi_proj_layer}" if s.bi_proj_layer is not None else ""
+        bi_bit = f" | biProjCos{bi_l_note}={s.bi_proj_cos:.4f}"
+    v_l_note = f"@L{s.bi_proj_layer}" if s.bi_proj_layer is not None else ""
+    console.print(
+        f"[bold]Peak Surgery (L{s.peak_layer})[/bold]: o_proj={s.o_proj_rel_pct:.2f}% | "
+        f"v_proj{v_l_note}={s.v_proj_rel_pct:.2f}%{svd_bits}{bi_bit}\n"
+        f"[bold]Unembedding Audit[/bold]: [cyan]{report.lm_head.verdict}[/cyan]"
+    )
+
+    # 4. Optional --decode section (Attention Head Bottleneck + Weight-Space Logit Lens)
+    if report.head_bottleneck is not None:
+        hb = report.head_bottleneck
+        top_str = ", ".join(f"H{h} ({pct:.1f}%)" for h, pct in hb.top_heads[:5])
+        console.print(
+            f"\n[bold magenta]Attention Head Bottleneck (L{hb.layer}, {hb.n_heads} heads × {hb.head_dim}d, "
+            f"uniform={hb.uniform_pct:.1f}%)[/bold magenta]:\n"
+            f"  Top-5 Right-V heads: [bold]{top_str}[/bold] "
+            f"(peak=[yellow]{hb.concentration_x:.1f}× uniform[/yellow])"
+        )
+
+    if report.logit_lens is not None:
+        ll = report.logit_lens
+        if ll.skipped_reason is not None:
+            console.print(f"\n[dim]Concept Decode (--decode): skipped — {ll.skipped_reason}[/dim]")
+        else:
+            ctbl = Table(
+                title=(
+                    f"Zero-Inference Weight-Space Logit Lens "
+                    f"(L{ll.layer}, rank={ll.subspace_rank}, {ll.n_tokens_probed} tokens via {ll.unembed_key})"
+                )
+            )
+            ctbl.add_column("Semantic Cluster", style="cyan")
+            ctbl.add_column("Mean Alignment", justify="right")
+            ctbl.add_column("vs Neutral", justify="right")
+            neut = ll.cluster_scores.get("neutral_control", 0.0)
+            for cname, score in sorted(ll.cluster_scores.items(), key=lambda kv: -kv[1]):
+                lift = score / (neut + 1e-12) if neut > 0 else 1.0
+                label = f"[bold green]{cname}[/bold green]" if cname == ll.dominant_cluster else cname
+                ctbl.add_row(label, f"{score:.4f}", f"{lift:.2f}x")
+            console.print(ctbl)
+
+            sub_str = ", ".join(f"{t!r} ({c})" for t, _, c in ll.top_subspace_tokens[:6])
+            pos_str = ", ".join(f"{t!r} ({sc:+.3f})" for t, sc, _ in ll.u0_pos_tokens[:4])
+            neg_str = ", ".join(f"{t!r} ({sc:+.3f})" for t, sc, _ in ll.u0_neg_tokens[:4])
+            console.print(
+                f"  Dominant concept : [bold green]{ll.dominant_cluster}[/bold green] "
+                f"({ll.dominant_lift_vs_neutral:.2f}× neutral)\n"
+                f"  Top subspace toks: {sub_str}\n"
+                f"  Leading axis +u₀ : {pos_str}\n"
+                f"  Leading axis -u₀ : {neg_str}"
+            )
+
+    # 5. Final verdict tags
+    tag_str = ", ".join(report.tags) if report.tags else "CLEAN / NO_FLAGS"
+    v_color = "bold red" if report.has_issues else "bold green"
+    console.print(f"\n[bold]Verdict[/bold]: [{v_color}]{tag_str}[/{v_color}]")
+    disk_note = " | 0 bytes of model shards written to disk." if report.streamed_mb > 0 else ""
+    console.print(
+        f"[dim]Done in {report.elapsed_s:.1f}s | Streamed: {report.streamed_mb:.1f} MB{disk_note}[/dim]"
+    )
+    return exit_code
+
+
 def _cmd_verify_hf(args: argparse.Namespace, console: Console) -> int:
     from .watermark import verify_hf
 
@@ -1055,7 +1201,7 @@ def _cmd_verify_hf(args: argparse.Namespace, console: Console) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="weight-mri",
-        description="Zero-data Weight MRI Scanner, Remote HF Auditor (.safetensors, GGUF, MLX), Surgical Healer, and Cryptographic Signer.",
+        description="Zero-data Weight MRI Scanner, Remote HF Auditor & Static Autopsier, Surgical Healer, and 64-bit Signer.",
     )
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {_package_version()}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1220,6 +1366,43 @@ def main() -> None:
     p_ver_hf.add_argument("--fail-if-unverified", action="store_true", help="Exit with code 2 if signature is not found")
     p_ver_hf.add_argument("--json", dest="json_output", action="store_true")
 
+    p_auto = sub.add_parser(
+        "autopsy-hf",
+        help="Full 6-stage zero-download forensic autopsy (plus optional --decode zero-inference head & concept readout)",
+    )
+    p_auto.add_argument("target", help="Target HF repo ID or local .safetensors file/directory")
+    p_auto.add_argument("--ref", required=True, help="Reference base HF repo ID or local .safetensors file/directory")
+    p_auto.add_argument("--revision", default="main")
+    p_auto.add_argument("--ref-revision", default=None, help="Optional reference revision (defaults to --revision)")
+    p_auto.add_argument("--prefix", default="", help="Optional subfolder prefix for target safetensors")
+    p_auto.add_argument("--ref-prefix", default="", help="Optional subfolder prefix for reference safetensors")
+    p_auto.add_argument(
+        "--n-layers",
+        type=int,
+        default=None,
+        help="Evenly spaced o_proj layers to sample across depth (default 6; auto-capped at 5 for 60+ layers)",
+    )
+    p_auto.add_argument("--layers", nargs="+", type=int, default=None, help="Optional explicit layer indices to probe")
+    p_auto.add_argument("--o-proj-threshold", type=float, default=1.65, help="Over-ablation spike threshold (default 1.65)")
+    p_auto.add_argument("--min-u0-pr", type=float, default=0.05, help="Min u0 density for over-ablation scar gate (default 0.05)")
+    p_auto.add_argument(
+        "--decode",
+        action="store_true",
+        help="Run zero-inference Attention Head Bottleneck map + Weight-Space Logit Lens concept decoder (~840 KB, 0 prompts)",
+    )
+    p_auto.add_argument(
+        "--tokens",
+        nargs="+",
+        default=None,
+        help="Optional custom probe tokens for --decode (reported in a 'custom' cluster alongside built-in clusters)",
+    )
+    p_auto.add_argument(
+        "--fail-on-issue",
+        action="store_true",
+        help="Exit with code 2 on packaging/integrity defects (dropped keys, BF16->F16 cast, baked 4-bit noise, healable scar)",
+    )
+    p_auto.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
+
     args = parser.parse_args()
     console = Console()
     code = 0
@@ -1229,6 +1412,8 @@ def main() -> None:
         code = _cmd_scan_hf(args, console)
     elif args.command == "compare-hf":
         code = _cmd_compare_hf(args, console)
+    elif args.command == "autopsy-hf":
+        code = _cmd_autopsy_hf(args, console)
     elif args.command == "fit-atlas":
         code = _cmd_fit_atlas(args, console)
     elif args.command == "pasteurize":
