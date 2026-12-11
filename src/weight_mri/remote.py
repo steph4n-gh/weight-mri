@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import struct
 import time
+import urllib.error
 import urllib.request
 from typing import Any
 
@@ -94,7 +95,7 @@ SUPPORTED_GGUF_TYPES: frozenset[int] = frozenset(_GGUF_BLOCK_SPEC.keys())
 
 
 def _hf_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
-    headers = {"User-Agent": "weight-mri/0.1"}
+    headers = {"User-Agent": "weight-mri/0.2"}
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -103,16 +104,31 @@ def _hf_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     return headers
 
 
-def http_get(url: str, timeout: int = 30) -> bytes:
+def _urlopen_with_retry(req: urllib.request.Request, timeout: int, retries: int = 2) -> bytes:
+    last_err: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except (TimeoutError, urllib.error.URLError, OSError) as exc:
+            # Do not retry HTTP 4xx client errors (401/403/404)
+            if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500:
+                raise
+            last_err = exc
+            if attempt < retries:
+                time.sleep(1.0 * (attempt + 1))
+    assert last_err is not None
+    raise last_err
+
+
+def http_get(url: str, timeout: int = 60) -> bytes:
     req = urllib.request.Request(url, headers=_hf_headers())
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    return _urlopen_with_retry(req, timeout=timeout)
 
 
-def http_range(url: str, start: int, end: int, timeout: int = 30) -> bytes:
+def http_range(url: str, start: int, end: int, timeout: int = 120) -> bytes:
     req = urllib.request.Request(url, headers=_hf_headers({"Range": f"bytes={start}-{end}"}))
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    return _urlopen_with_retry(req, timeout=timeout)
 
 
 def parse_safetensors_header_bytes(header_bytes: bytes) -> dict[str, Any]:
@@ -503,7 +519,7 @@ def parse_gguf_remote(
     """Fetch and parse a remote GGUF header via HTTP Range (auto-retries up to 48 MB)."""
     url = f"https://huggingface.co/{repo_id}/resolve/{revision}/{filename}"
     for mb in (header_mb, max(header_mb * 2, 24), 48):
-        buf = http_range(url, 0, mb * 1024 * 1024 - 1, timeout=35)
+        buf = http_range(url, 0, mb * 1024 * 1024 - 1, timeout=120)
         try:
             parsed = parse_gguf_header_bytes(buf)
             parsed["url"] = url
@@ -551,7 +567,7 @@ def fetch_gguf_tensor_remote(
         numel *= d
     n_blocks, nbytes = _gguf_tensor_nbytes(numel, ttype, max_blocks=max_q8_blocks)
     start = parsed["data_start"] + offset
-    raw = http_range(parsed["url"], start, start + nbytes - 1, timeout=45)
+    raw = http_range(parsed["url"], start, start + nbytes - 1, timeout=120)
     tensor = _decode_gguf_bytes(raw, dims, ttype, n_blocks)
     return tensor, nbytes / (1024 * 1024)
 
@@ -699,9 +715,12 @@ def _resolve_key(index: RemoteSafetensorsIndex, key: str) -> str | None:
     alt = key.removeprefix("model.") if key.startswith("model.") else f"model.{key}"
     if alt in index.weight_map:
         return alt
-    # Handle multimodal wrappers such as model.language_model.layers.*
+    # Handle multimodal wrappers such as model.language_model.layers.* (skip vision/audio towers)
     suffix = key.removeprefix("model.")
     for cand in index.weight_map:
+        low = cand.lower()
+        if any(tok in low for tok in ("vision_tower", "vision_model", "visual.", "audio_tower", "audio_model")):
+            continue
         if cand.endswith(suffix):
             return cand
     return None
@@ -842,6 +861,9 @@ def select_default_scan_keys(
     o_by_layer: dict[int, str] = {}
     v_by_layer: dict[int, str] = {}
     for name in tensor_names:
+        low = name.lower()
+        if any(tok in low for tok in ("vision_tower", "vision_model", "visual.", "audio_tower", "audio_model")):
+            continue
         m = layer_re.search(name)
         if not m:
             continue
@@ -931,12 +953,32 @@ def pick_default_gguf_file(repo_id: str, revision: str = "main") -> str:
     return sorted(files)[0]
 
 
+def block_uniqueness_stats(
+    tensor: torch.Tensor,
+    block_size: int = 64,
+    max_blocks: int = 1000,
+) -> dict[str, float]:
+    """Measure unique float values per block (catches baked 4-bit QLoRA dequantization grids)."""
+    flat = tensor.detach().cpu().float().numpy().ravel()
+    n_blocks = min(flat.size // block_size, max_blocks)
+    if n_blocks <= 0:
+        return {"mean_unique": float(np.unique(flat).size), "min_unique": float(np.unique(flat).size)}
+    blks = flat[: n_blocks * block_size].reshape(n_blocks, block_size)
+    s = np.sort(blks, axis=1)
+    # Count unique elements per row cleanly in vectorized NumPy
+    uniq_counts = 1 + (s[:, 1:] != s[:, :-1]).sum(axis=1)
+    return {
+        "mean_unique": round(float(uniq_counts.mean()), 2),
+        "min_unique": float(int(uniq_counts.min())),
+    }
+
+
 def compare_tensors_forensics(
     target: torch.Tensor,
     ref: torch.Tensor,
     compute_svd: bool = True,
 ) -> dict[str, Any]:
-    """Compute bit-equality, relative diff, norm ratio, cosine, and top-1 SVD scar energy."""
+    """Compute bit-equality, relative diff, norm ratio, cosine, SVD scar, and block uniqueness."""
     t_f = target.float()
     r_f = ref.float()
     if t_f.shape != r_f.shape:
@@ -966,4 +1008,143 @@ def compare_tensors_forensics(
         top1_e = float((S[0].item() ** 2) / (d_norm * d_norm + 1e-12))
         res["top1_svd_energy"] = top1_e
         res["top3_svals"] = [round(float(x), 3) for x in S[:3].tolist()]
+    if t_f.ndim == 2 and t_f.numel() >= 4096:
+        tu = block_uniqueness_stats(t_f)
+        ru = block_uniqueness_stats(r_f)
+        res["target_block_uniq_mean"] = tu["mean_unique"]
+        res["ref_block_uniq_mean"] = ru["mean_unique"]
+        # Baked 4-bit NF4 QLoRA into BF16 signature: ~6–14% diffuse error, low rank-1 energy,
+        # and depressed 64-element block uniqueness relative to BF16 parent.
+        res["baked_4bit_suspect"] = bool(
+            0.06 <= rel_diff <= 0.14
+            and res.get("top1_svd_energy", 1.0) < 0.08
+            and (ru["mean_unique"] - tu["mean_unique"]) >= 3.5
+        )
     return res
+
+
+@dataclass
+class LocalSafetensorsStore:
+    """Unified read/patch interface for single ``.safetensors`` files and sharded HF directories."""
+
+    root: Path
+    is_dir: bool
+    is_sharded: bool
+    weight_map: dict[str, Path]  # tensor_name -> absolute shard Path
+    config: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def tensor_names(self) -> list[str]:
+        return list(self.weight_map.keys())
+
+    @property
+    def is_mlx_quantized(self) -> bool:
+        return is_mlx_quantized_keys(self.tensor_names)
+
+    def load_tensors(self, keys: list[str] | None = None, unpack_mlx: bool = True) -> dict[str, torch.Tensor]:
+        from safetensors import safe_open
+
+        wanted = self.tensor_names if keys is None else [k for k in keys if k in self.weight_map]
+        # Include companion MLX scales/biases when unpacking
+        load_set = set(wanted)
+        if unpack_mlx and self.is_mlx_quantized:
+            for k in list(load_set):
+                if k.endswith(".weight"):
+                    base = k[:-7]
+                    if f"{base}.scales" in self.weight_map and f"{base}.biases" in self.weight_map:
+                        load_set.add(f"{base}.scales")
+                        load_set.add(f"{base}.biases")
+
+        by_shard: dict[Path, list[str]] = {}
+        for k in load_set:
+            by_shard.setdefault(self.weight_map[k], []).append(k)
+
+        raw: dict[str, torch.Tensor] = {}
+        for shard_path, skeys in by_shard.items():
+            with safe_open(str(shard_path), framework="pt", device="cpu") as f:
+                for k in skeys:
+                    raw[k] = f.get_tensor(k)
+
+        if unpack_mlx and is_mlx_quantized_keys(list(raw.keys())):
+            bits, gs = _mlx_quant_params(self.config)
+            raw = dequantize_mlx_state_dict(raw, bits=bits, group_size=gs)
+        return {k: raw[k] for k in wanted if k in raw}
+
+    def save_patched(self, patched_tensors: dict[str, torch.Tensor], output_path: str | Path) -> Path:
+        """Write patched tensors to ``output_path``, rewriting only modified shards for directories."""
+        import shutil
+        from safetensors.torch import load_file, save_file
+
+        out = Path(output_path)
+        if not self.is_dir:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            sd = load_file(str(self.root))
+            for k, new_v in patched_tensors.items():
+                if k in sd:
+                    sd[k] = new_v.detach().cpu().to(dtype=sd[k].dtype).contiguous()
+            save_file(sd, str(out))
+            return out
+
+        out.mkdir(parents=True, exist_ok=True)
+        modified_shards: dict[Path, dict[str, torch.Tensor]] = {}
+        for k, new_v in patched_tensors.items():
+            if k in self.weight_map:
+                modified_shards.setdefault(self.weight_map[k], {})[k] = new_v
+
+        for item in self.root.iterdir():
+            if not item.is_file():
+                continue
+            dst = out / item.name
+            if item in modified_shards:
+                sd = load_file(str(item))
+                for k, new_v in modified_shards[item].items():
+                    if k in sd:
+                        sd[k] = new_v.detach().cpu().to(dtype=sd[k].dtype).contiguous()
+                save_file(sd, str(dst))
+            else:
+                if dst.resolve() != item.resolve():
+                    shutil.copy2(item, dst)
+        return out
+
+
+def open_local_safetensors(path: str | Path) -> LocalSafetensorsStore:
+    """Open a local ``.safetensors`` file or HF model directory (single or sharded)."""
+    from safetensors import safe_open
+
+    p = Path(path)
+    if p.is_file():
+        with safe_open(str(p), framework="pt", device="cpu") as f:
+            wmap = {k: p for k in f.keys()}
+        cfg: dict[str, Any] = {}
+        if (p.parent / "config.json").is_file():
+            try:
+                cfg = json.loads((p.parent / "config.json").read_text())
+            except Exception:
+                pass
+        return LocalSafetensorsStore(root=p, is_dir=False, is_sharded=False, weight_map=wmap, config=cfg)
+
+    if not p.is_dir():
+        raise FileNotFoundError(f"Checkpoint path not found: {p}")
+
+    cfg = {}
+    if (p / "config.json").is_file():
+        try:
+            cfg = json.loads((p / "config.json").read_text())
+        except Exception:
+            pass
+
+    idx_path = p / "model.safetensors.index.json"
+    if idx_path.is_file():
+        idx = json.loads(idx_path.read_text())
+        wmap = {k: p / fname for k, fname in idx["weight_map"].items()}
+        return LocalSafetensorsStore(root=p, is_dir=True, is_sharded=True, weight_map=wmap, config=cfg)
+
+    single = p / "model.safetensors"
+    if not single.is_file():
+        cands = sorted(p.glob("*.safetensors"))
+        if not cands:
+            raise FileNotFoundError(f"No .safetensors files found in directory: {p}")
+        single = cands[0]
+    with safe_open(str(single), framework="pt", device="cpu") as f:
+        wmap = {k: single for k in f.keys()}
+    return LocalSafetensorsStore(root=p, is_dir=True, is_sharded=False, weight_map=wmap, config=cfg)

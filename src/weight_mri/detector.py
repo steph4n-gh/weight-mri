@@ -3,12 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from sklearn.metrics import roc_auc_score
 
-from .scanner import LayerSummary, MRIScanReport
+from .scanner import _roc_auc
+
+if TYPE_CHECKING:
+    from .scanner import LayerSummary, MRIScanReport
 
 
 @dataclass
@@ -247,7 +249,7 @@ def evaluate_binary_alarm(
     """Evaluate whole-file binary detection AUROC and TPR at 0% FPR."""
     y_true = [0] * len(clean_scores) + [1] * len(infected_scores)
     y_score = list(clean_scores) + list(infected_scores)
-    auroc = float(roc_auc_score(y_true, y_score))
+    auroc = _roc_auc(y_true, y_score)
     max_clean = max(clean_scores) if clean_scores else 0.0
     tpr_at_0_fpr = float(np.mean([s > max_clean for s in infected_scores])) if infected_scores else 0.0
     return {

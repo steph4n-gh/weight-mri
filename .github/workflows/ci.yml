@@ -15,7 +15,12 @@ jobs:
           enable-cache: true
       - name: Set up Python
         run: uv python install 3.12
-      - name: Install dependencies (CPU)
-        run: uv sync --dev
-      - name: Run unit tests
-        run: uv run pytest -q
+      - name: Verify lean core install (without wsl-theta)
+        run: |
+          uv sync --dev
+          uv run weight-mri --version
+          uv run pytest -q
+      - name: Verify full install with optional extras ([mri, eval])
+        run: |
+          uv sync --all-extras --dev
+          uv run pytest -q

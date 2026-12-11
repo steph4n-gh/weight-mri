@@ -1,7 +1,7 @@
 [project]
 name = "weight-mri"
-version = "0.1.0"
-description = "Inspect neural network weights without running or downloading them: zero-data weight MRI scanner, remote HF auditor (.safetensors, GGUF, MLX), and surgical sanitizer built on Theta"
+version = "0.2.0"
+description = "Inspect, heal, and cryptographically sign neural network weights without running or downloading them: zero-data weight MRI scanner, remote HF auditor (.safetensors, GGUF, MLX), blind surgical healer, and 64-bit CDMA weight signer"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -15,6 +15,11 @@ keywords = [
     "ai-security",
     "backdoor-detection",
     "sleeper-agents",
+    "watermarking",
+    "model-provenance",
+    "abliteration",
+    "weight-editing",
+    "qlora",
     "lora",
     "safetensors",
     "gguf",
@@ -31,15 +36,28 @@ classifiers = [
 ]
 dependencies = [
     "huggingface-hub>=0.25.0",
-    "matplotlib>=3.8.0",
     "numpy>=2.0.0",
-    "peft>=0.12.0",
     "rich>=13.0.0",
     "safetensors>=0.4.0",
-    "scikit-learn>=1.4.0",
     "torch>=2.2.0",
-    "torchvision>=0.17.0",
+]
+
+[project.optional-dependencies]
+mri = [
     "wsl-theta>=1.0.2",
+]
+eval = [
+    "matplotlib>=3.8.0",
+    "peft>=0.12.0",
+    "scikit-learn>=1.4.0",
+    "torchvision>=0.17.0",
+]
+all = [
+    "wsl-theta>=1.0.2",
+    "matplotlib>=3.8.0",
+    "peft>=0.12.0",
+    "scikit-learn>=1.4.0",
+    "torchvision>=0.17.0",
 ]
 
 [project.urls]

@@ -1,9 +1,9 @@
 <div align="center">
 <h1>Weight MRI</h1>
 
-**Inspect neural network weights without running or downloading them. Zero-data weight MRI scanner, remote Hugging Face auditor (.safetensors, GGUF, MLX), and surgical sanitizer.**
+**Inspect, heal, and cryptographically sign neural network weights without running or downloading them. Zero-data weight MRI scanner, remote Hugging Face auditor (.safetensors, GGUF, MLX), blind surgical healer, and 64-bit weight signer.**
 
-Built on [Weight Space Labs' Theta](https://github.com/weightspacelabs/theta) (`theta-200M`). Inspect `.safetensors`, **MLX 2/4/8-bit**, and **GGUF (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `BF16`, Ollama blobs)** up to 80B+ parameters via HTTP Range streaming (zero bytes of model shards saved to disk), detect norm-matched backdoors and hidden steganographic payloads without prompts or forward passes, and surgically repair flagged circuits.
+Built on [Weight Space Labs' Theta](https://github.com/weightspacelabs/theta) (`theta-200M`). Inspect `.safetensors`, **MLX 2/4/8-bit**, and **GGUF (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `BF16`, Ollama blobs)** up to 80B+ parameters via HTTP Range streaming (zero bytes of model shards saved to disk), detect norm-matched backdoors and baked 4-bit QLoRA noise without prompts or forward passes, blindly repair over-ablated checkpoints (`heal` / `heal-hf`), and embed 4-bit/2-bit/merge-proof 64-bit owner signatures (`sign` / `verify` / `verify-hf`).
 
 <br/>
 
@@ -28,7 +28,14 @@ Theta is a conditional variational autoencoder (cVAE) pretrained on 50,000 real 
 Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/). Tested on Apple Silicon (`mps`) and CUDA.
 
 ```bash
+# Lightweight core install (compare-hf, heal, heal-hf, sign, verify, verify-hf — zero wsl-theta required)
 uv sync
+
+# Add Theta Weight MRI extra (enables scan, scan-hf, fit-atlas, pasteurize, heal --mode theta-svd)
+uv sync --extra mri
+
+# Full dev + benchmark suite (incl. scripts/)
+uv sync --all-extras --dev
 uv run pytest -q
 ```
 
@@ -80,6 +87,49 @@ uv run weight-mri scan untrusted.safetensors --atlas atlas.json --fail-on-red --
 uv run weight-mri pasteurize untrusted.safetensors -o cleaned.safetensors --mode surgical
 ```
 
+### Zero-data blind brain surgery (`heal-hf` and `heal`)
+
+Repair over-ablated (over-uncensored) or over-fused checkpoints without the base model or a single prompt. `heal` pairs a leading spectral spike test (`σ₀/σ₁`) with a left-singular-vector participation-ratio density gate (`--min-u0-pr 0.05`) so sparse residual-sink channels in clean models (Gemma-2/3, OLMo-2, Mixtral, Phi-3.5) are skipped automatically while dense over-ablation scars are resected cleanly.
+
+```bash
+# 1. Diagnose any Hugging Face Safetensors, MLX 4-bit, or GGUF repo BEFORE downloading it (0 MB to disk)
+uv run weight-mri heal-hf LastMachine/Qwen3-8B-ZeroZero-Heretic --layers 24 --fail-on-scar
+uv run weight-mri heal-hf llmfan46/Qwen3-Coder-Next-Uncensored-Heretic --layers 31
+uv run weight-mri heal-hf allenai/OLMo-2-1124-7B-Instruct --layers 20  # prints SKIP (sink), exit 0
+
+# 2. Dry-run and heal a local .safetensors file or sharded HF directory (only modified shards rewritten)
+uv run weight-mri heal ./broken_model_dir --dry-run
+uv run weight-mri heal ./broken_model_dir -o ./healed_model_dir
+
+# 3. Excise an over-fused low-rank LoRA scar using Theta's blind off-manifold residual W - W_theta
+uv run weight-mri heal ./overfused_model_dir -o ./healed_dir --mode theta-svd --rank 8
+```
+
+### Zero-prompt, 4-bit/2-bit/merge-proof 64-bit cryptographic weight signing (`sign`, `verify`, `verify-hf`)
+
+Embed a deterministic 64-bit HMAC-SHA256 spread-spectrum CDMA signature into attention `o_proj` weights at `0.5%` relative L2 (`max_abs_delta ≈ 0.0003`, negligible perplexity drift, ~0 Theta KL shift). Carrier PRNG seeds bind `(key, owner, canonical_layer)`, preventing cross-owner false positives and enabling independent multi-owner co-signing (for example, Base Lab + Downstream Lab on the same checkpoint).
+
+```bash
+# Sign a local single or sharded BF16/F16 checkpoint (read key from env var or --key-file, never shell history)
+export WEIGHT_MRI_KEY="your-secret-signing-key"
+uv run weight-mri sign ./my_8b_model -o ./my_8b_model_signed --owner "org:my-lab/v1"
+
+# Verify locally across BF16 Safetensors, MLX 4-bit, GGUF, or extensionless Ollama blobs (0 base model needed)
+uv run weight-mri verify ./quantized.Q4_K_M.gguf --key-file ~/.secrets/mri.key --owner "org:my-lab/v1" --fail-if-unverified
+
+# Verify straight off Hugging Face via HTTP Range (Safetensors, MLX 4/8-bit, or GGUF, ~14–32 MB streamed, 0 MB disk)
+uv run weight-mri verify-hf someone/suspected-reupload-GGUF \
+  --gguf-file model-Q4_K_M.gguf --owner "org:my-lab/v1" --fail-if-unverified --json
+```
+
+### Baked 4-bit QLoRA noise detection in `compare-hf`
+
+`compare-hf` measures 64-element block value uniqueness alongside L2 diff and top-1 SVD energy, catching unquantized BF16 checkpoints that accidentally merged a LoRA into a dequantized 4-bit base (`6%–14%` diffuse noise + depressed per-block uniqueness despite `0.00%` LayerNorm diff):
+
+```bash
+uv run weight-mri compare-hf Liontix/Qwen3-8B-Gemini-2.5-Pro-Distill --ref Qwen/Qwen3-8B --layers 18
+```
+
 ### Quantization invariance down to 4-bit (`theta-200M` on BF16 vs. MLX 4-bit vs. GGUF `Q4_K_M`)
 
 Streaming `L16.o_proj` and `L16.v_proj` directly over HTTP Range (`~11` to `12 MB` at 4-bit, zero bytes to disk) shows that 4-bit quantization shifts `theta-200M` posterior KL by less than `0.2%`, preserving the full `-16.3` nat gap between genuine Llama 3.1 weights and Llama 3.0 weights inside `Q4_K_M`:
@@ -92,6 +142,20 @@ Streaming `L16.o_proj` and `L16.v_proj` directly over HTTP Range (`~11` to `12 M
 | BF16 `NousResearch/Meta-Llama-3-8B-Instruct` (Llama 3.0) | 64.61 | 67.72 | 52.15 | 0.7032 |
 | BF16 `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated` | 64.52 | 67.61 | 52.15 | 0.7032 |
 | GGUF `Q4_K_M` `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF` (`12.3 MB`) | 64.51 | 67.60 | 52.17 | 0.7034 |
+
+---
+
+## Zero-data brain surgery, cryptographic signing & multi-family stress tests (`v0.2.0`)
+
+![Weight MRI v0.2.0 Multi-Family, Multi-Size and Multi-Format Zero-Disk Stress Test](assets/v02_cohort_stress_test.png)
+
+* **Exact blind over-ablation cancellation (`heal --mode orth`):** When abliteration over-projects a residual-writing matrix as $W_{\text{bad}} = (I - \alpha r r^\top) W_{\text{clean}}$ with $\alpha > 1$, the top left singular vector $u_1(W_{\text{bad}})$ aligns with the hidden refusal direction $r$ at `0.985` to `0.999` cosine. Projecting $(I - u_1 u_1^\top) W_{\text{bad}}$ algebraically cancels any $\alpha > 1$ back toward optimal $\alpha = 1.0$ abliteration without seeing $W_{\text{clean}}$ or any prompts:
+  * **`SelfCode/Qwen2.5-Coder-0.5B-Instruct-Uncensored` (live eval):** Clean PPL `5.845 → 4.829` (-75% damage), factual QA `4/8 → 7/8` (curing `"water boils at 21.25°C"` → `"100°C"`), executable Python `7/16 → 11/16` (beating both base `9/16` and healthy `saidutta69` `9/16`), while keeping `0/4` refusals.
+  * **`sallani/ISO27001-Qwen2.5-0.5B-Edge` (`--mode theta-svd --rank 8`):** Clean PPL `13.649 → 11.286`, factual QA `3/8 → 6/8`, CJK gibberish `2/8 → 0/8`.
+  * **8.2B & 80B MoE blind recovery (zero disk):** On `LastMachine/Qwen3-8B-ZeroZero-Heretic` (`L24.o_proj`, `4.41×` spike, `u₀_pr=0.158`), blind `|cos(u₁, r_true)| = 0.9989`, distance to ideal $\alpha=1.0$ drops `39.8% → 9.0%`, and `theta-200M` KL returns from `204.04 → 195.12` (base `195.09`). On 80B `llmfan46/Qwen3-Coder-Next-Uncensored-Heretic` (`L31.o_proj`, `2.25×` spike, `u₀_pr=0.249`), `|cos(u₁, r_true)| = 0.9982`, distance drops `29.6% → 12.4%`, and KL drops `177.60 → 173.92` (base `173.23`).
+* **12-family, 32-model `heal` calibration (`0.5B` to `80B`):** Clean models across `Gemma-3-4B` (`3.40×`), `OLMo-2-7B` (`3.18×`), `Mixtral-8x7B` (`2.40×`), `Gemma-2-9B` (`2.06×`), `Phi-3.5` (`1.78×`), `Granite-3.1` (`1.69×`), and `NeuralDaredevil` (`1.68×`) naturally carry sparse axis-aligned massive-activation residual sinks (`u₀_pr = 0.0005` to `0.0189`). Pairing `σ₀/σ₁ >= 1.65` with `u₀_pr >= 0.05` separates clean sinks from dense over-ablation scars (`u₀_pr = 0.118` to `0.340`) by a **>6× gap**, achieving **0/29 false positives** across all 12 families and **100% recall** on scarred checkpoints.
+* **11-architecture `sign` / `verify-hf` gauntlet (`0.5B` to `80B`):** At `0.5%` L2 on a single `o_proj` tensor, every architecture from `1.7B SmolLM2` through `70B Llama-3.3` (`+40.6σ` BF16, `+37.6σ` MLX 2-bit, `+29.1σ` 50/50 merge, `+28.5σ` 50% DARE, `+41.6σ` dual-owner co-signing) and `80B Qwen3-Coder-Next` (`+14.6σ`) cleared **10/10 attacks**, with **0/22** wrong-key/wrong-owner false positives (`|Z| <= 2.31`). Live zero-download `verify-hf` across **14 real HF repos** (Safetensors, 80B hybrid MoE, multimodal Gemma-3 & Qwen2.5-VL, 4 MLX 4-bit repos, and 6 GGUF `Q4_K_M`/`Q6_K`/`Q8_0` repos) passed **14/14 with 0 false positives** (`Z ∈ [-0.92, +0.80]`).
+* **Baked 4-bit QLoRA forensic detector (`17/17` real HF pairs):** Flagged both `Liontix` BF16 Qwen3-8B distills (`9.5%` diffuse diff, `ΔUniq = +5.88, +6.21`, `0.00%` LayerNorm diff — permanently baked NF4 dequantization noise inside 16 GB BF16 weights) with **0/15 false positives** across genuine BF16 fine-tunes, LoRAs, `DeepSeek-R1-Distill` (`13.5%` diff, `ΔUniq = +0.09`), and `BioMistral-7B-DARE` (`13.8%` diff, `ΔUniq = +0.10`).
 
 ---
 
@@ -235,6 +299,8 @@ All three Weight Space Labs checkpoints work out of the box via `--theta` (add `
 * **Tiny cold stego across unrelated training seeds:** Hiding a `0.3%` payload in one layer of an independently seeded full ResNet-18 falls below seed-to-seed variance cold (`~0.50` whole-file AUROC), although it localizes at `0.916` AUROC inside the suspect layer.
 * **LoRA full round-trip washout:** Across all three Theta sizes (`200M`, `1B`, `3B`), `lora_A` reconstructs cleanly (`cos ≈ 0.84` to `0.91`), while small zero-padded `lora_B` matrices wash out (`cos <= 0.26`), which is why surgical mode is required for LoRAs.
 * **Parent-diff vs. cold scanning:** When you already have the exact parent checkpoint and an attack edits only sparse rows, a direct `||w - w_parent||` diff spots it immediately. Theta's advantage is blind and atlas-calibrated scanning (when no trusted parent is available) plus zero-data surgical repair.
+* **Format coverage:** Native streaming decoders cover `BF16`, `F16`, `F32`, `F64`, MLX `2/4/8-bit`, and GGUF `F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K`. FP8 safetensors (`F8_E4M3`/`F8_E5M2`) and llama.cpp `IQ*` sub-quants are not decoded yet.
+* **Scope of `heal` and `sign`:** `heal --mode orth` specifically cancels rank-1 over-ablation scars (`α > 1`) and `heal --mode theta-svd` targets over-fused low-rank LoRAs; neither repairs full-rank catastrophic forgetting from bad pretraining. `sign` is a high-SNR provenance watermark that survives quantization, merging, DARE, pruning, and abliteration, not cryptographic DRM against an adversary willing to destroy model quality via heavy full-rank retraining or white-box key theft.
 
 ---
 

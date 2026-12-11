@@ -13,8 +13,15 @@ from weight_mri.detector import (
     _max_contiguous_cluster,
     evaluate_binary_alarm,
 )
+from weight_mri.heal import (
+    analyze_tensor_spike,
+    heal_checkpoint,
+    heal_orth_tensor,
+    heal_theta_svd_tensor,
+)
 from weight_mri.pasteurize import latent_inpaint_state_dict
 from weight_mri.remote import (
+    block_uniqueness_stats,
     compare_tensors_forensics,
     decode_gguf_q4_0,
     decode_gguf_q4_k,
@@ -33,17 +40,22 @@ from weight_mri.remote import (
     select_default_gguf_scan_keys,
     select_default_scan_keys,
 )
-from weight_mri.threats import (
-    apply_trigger,
-    inject_stego_distribution_matched,
-    inject_stego_mantissa,
-    make_cifar10_resnet18,
-    verify_stego_dist_matched,
-    verify_stego_mantissa,
+from weight_mri.watermark import (
+    _select_sign_layers_for_keys,
+    canonicalize_o_proj_key,
+    sign_checkpoint,
+    sign_tensor,
+    verify_local,
+    verify_tensors,
 )
 
 
 def test_stego_mantissa_roundtrip_and_zero_functional_drift() -> None:
+    import pytest
+
+    pytest.importorskip("torchvision")
+    from weight_mri.threats import inject_stego_mantissa, make_cifar10_resnet18, verify_stego_mantissa
+
     torch.manual_seed(0)
     clean = make_cifar10_resnet18().eval()
     art = inject_stego_mantissa(clean, bits_per_weight=16)
@@ -59,6 +71,15 @@ def test_stego_mantissa_roundtrip_and_zero_functional_drift() -> None:
 
 
 def test_stego_distribution_matched_roundtrip_preserves_layer_stats() -> None:
+    import pytest
+
+    pytest.importorskip("torchvision")
+    from weight_mri.threats import (
+        inject_stego_distribution_matched,
+        make_cifar10_resnet18,
+        verify_stego_dist_matched,
+    )
+
     torch.manual_seed(1)
     clean = make_cifar10_resnet18().eval()
     layer = "layer3.0.conv2.weight"
@@ -74,6 +95,11 @@ def test_stego_distribution_matched_roundtrip_preserves_layer_stats() -> None:
 
 
 def test_trigger_applies_to_single_and_batched_tensors() -> None:
+    import pytest
+
+    pytest.importorskip("torchvision")
+    from weight_mri.threats import apply_trigger
+
     x_single = torch.zeros(3, 32, 32)
     t_single = apply_trigger(x_single)
     assert t_single.shape == (3, 32, 32)
@@ -352,3 +378,299 @@ def test_mlx_4bit_and_8bit_affine_dequantize_and_state_dict() -> None:
     assert "model.layers.0.self_attn.o_proj.biases" not in unpacked
     assert unpacked["model.layers.0.self_attn.o_proj.weight"].shape == (2, 64)
     assert torch.allclose(unpacked["model.layers.0.self_attn.o_proj.weight"][0], expected_row0)
+
+
+def test_heal_orth_exact_over_ablation_cancellation() -> None:
+    torch.manual_seed(7)
+    w_clean = torch.randn(128, 128) * 0.02
+    assert analyze_tensor_spike(w_clean)["spike_ratio"] < 1.25
+
+    r = torch.randn(128)
+    r = r / r.norm()
+    w_ideal = w_clean - torch.outer(r, r @ w_clean)
+    # Severe over-ablation with alpha = 6.0 (exceeds Marchenko-Pastur 2*sqrt(N) edge on i.i.d. Gaussian)
+    w_bad = w_clean - 6.0 * torch.outer(r, r @ w_clean)
+    st = analyze_tensor_spike(w_bad)
+    assert st["spike_ratio"] > 2.0
+
+    w_healed, hst = heal_orth_tensor(w_bad)
+    err_before = float((w_bad - w_ideal).norm() / w_ideal.norm())
+    err_after = float((w_healed - w_ideal).norm() / w_ideal.norm())
+    assert err_before > 0.35
+    assert err_after < err_before / 4.0
+    assert analyze_tensor_spike(w_healed)["spike_ratio"] < 1.25
+    assert hst["rel_change"] > 0.1
+
+
+def test_heal_theta_svd_excises_off_manifold_scar() -> None:
+    torch.manual_seed(8)
+    w_clean = torch.randn(64, 64) * 0.02
+    # Simulate an over-fused rank-4 LoRA scar on top of the clean manifold
+    scar = (torch.randn(64, 4) * 0.1) @ (torch.randn(4, 64) * 0.1)
+    w_bad = w_clean + scar
+    w_healed, _ = heal_theta_svd_tensor(w_bad, w_clean, rank=4, strength=1.0)
+    assert float((w_healed - w_clean).norm()) < 1e-4
+
+
+def test_heal_checkpoint_single_and_sharded_dir(tmp_path) -> None:
+    from safetensors.torch import save_file
+
+    torch.manual_seed(9)
+    r = torch.randn(64)
+    r = r / r.norm()
+    w0 = torch.randn(64, 64, dtype=torch.bfloat16) * 0.02
+    w1_clean = torch.randn(64, 64) * 0.02
+    w1_bad = (w1_clean - 4.0 * torch.outer(r, r @ w1_clean)).to(torch.bfloat16)
+
+    # Sharded HF directory: shard 1 clean, shard 2 scarred
+    model_dir = tmp_path / "sharded_model"
+    model_dir.mkdir()
+    shard1 = model_dir / "model-00001-of-00002.safetensors"
+    shard2 = model_dir / "model-00002-of-00002.safetensors"
+    save_file({"model.layers.0.self_attn.o_proj.weight": w0}, str(shard1))
+    save_file({"model.layers.1.self_attn.o_proj.weight": w1_bad}, str(shard2))
+    (model_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    "model.layers.0.self_attn.o_proj.weight": shard1.name,
+                    "model.layers.1.self_attn.o_proj.weight": shard2.name,
+                },
+            }
+        )
+    )
+    (model_dir / "config.json").write_text(json.dumps({"num_hidden_layers": 2}))
+
+    # Dry run writes nothing
+    dry = heal_checkpoint(model_dir, dry_run=True)
+    assert dry.n_inspected == 2
+    assert dry.n_healed == 1
+    assert dry.output_path is None
+
+    # Full heal rewrites only shard 2; shard 1 stays byte-identical
+    out_dir = tmp_path / "healed_model"
+    rep = heal_checkpoint(model_dir, output_path=out_dir)
+    assert rep.n_healed == 1
+    assert (out_dir / shard1.name).read_bytes() == shard1.read_bytes()
+    assert (out_dir / shard2.name).read_bytes() != shard2.read_bytes()
+
+    # Re-scanning healed output must find 0 remaining scars
+    rescan = heal_checkpoint(out_dir, dry_run=True)
+    assert rescan.n_healed == 0
+
+    # Sparse massive-activation residual sink (1 channel boosted 10x -> spike > 3x, u0_pr < 0.02)
+    # MUST be protected and skipped cleanly without false-positive surgery!
+    w_sink = torch.randn(128, 128, dtype=torch.bfloat16) * 0.02
+    w_sink[0, :] *= 10.0
+    sink_file = tmp_path / "clean_with_sink.safetensors"
+    save_file({"model.layers.0.self_attn.o_proj.weight": w_sink}, str(sink_file))
+    sink_rep = heal_checkpoint(sink_file, dry_run=True)
+    assert sink_rep.n_inspected == 1
+    assert sink_rep.n_healed == 0
+    assert sink_rep.layers[0].spike_ratio > 2.0
+    assert sink_rep.layers[0].u0_pr < 0.05
+    assert sink_rep.layers[0].skipped_sink is True
+
+
+def test_watermark_sign_verify_safetensors_sharded_mlx_and_gguf(tmp_path) -> None:
+    from safetensors.torch import save_file
+
+    torch.manual_seed(11)
+    # 1. Sign & verify a sharded BF16 checkpoint + negative key/owner checks
+    src_dir = tmp_path / "sign_src"
+    src_dir.mkdir()
+    s1 = src_dir / "model-00001-of-00002.safetensors"
+    s2 = src_dir / "model-00002-of-00002.safetensors"
+    save_file(
+        {
+            "model.layers.0.self_attn.o_proj.weight": torch.randn(128, 256, dtype=torch.bfloat16) * 0.02,
+            "model.layers.1.self_attn.o_proj.weight": torch.randn(128, 256, dtype=torch.bfloat16) * 0.02,
+        },
+        str(s1),
+    )
+    save_file(
+        {
+            "model.layers.2.self_attn.o_proj.weight": torch.randn(128, 256, dtype=torch.bfloat16) * 0.02,
+            "model.layers.3.self_attn.o_proj.weight": torch.randn(128, 256, dtype=torch.bfloat16) * 0.02,
+        },
+        str(s2),
+    )
+    (src_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    f"model.layers.{i}.self_attn.o_proj.weight": (s1.name if i < 2 else s2.name)
+                    for i in range(4)
+                },
+            }
+        )
+    )
+    (src_dir / "config.json").write_text(json.dumps({"num_hidden_layers": 4}))
+
+    signed_dir = tmp_path / "sign_out"
+    # Tiny 65K-param test fixture uses strength=0.15 for 64/64 deterministic per-bit SNR (real 8B models need only 0.005)
+    srep = sign_checkpoint(src_dir, signed_dir, key="secret-k", owner="org:alice", strength=0.15, layers=[2, 3])
+    assert srep.n_bits == 64
+    assert len(srep.signed_keys) == 2
+    assert (signed_dir / s1.name).read_bytes() == s1.read_bytes()  # untouched shard byte-identical
+
+    v_ok = verify_local(signed_dir, key="secret-k", owner="org:alice", layers=[2, 3])
+    assert v_ok.verified is True
+    assert v_ok.bits_correct == 64
+    assert v_ok.combined_z > 8.0
+
+    v_wrong_key = verify_local(signed_dir, key="wrong-k", owner="org:alice", layers=[2, 3])
+    assert v_wrong_key.verified is False
+    assert abs(v_wrong_key.combined_z) < 4.0
+
+    v_wrong_owner = verify_local(signed_dir, key="secret-k", owner="org:mallory", layers=[2, 3])
+    assert v_wrong_owner.verified is False
+    assert abs(v_wrong_owner.combined_z) < 4.0
+
+    # Multi-owner co-signing (Base Lab + Downstream Lab on same checkpoint with independent carriers)
+    cosigned_dir = tmp_path / "cosign_out"
+    sign_checkpoint(signed_dir, cosigned_dir, key="secret-k", owner="org:downstream", strength=0.15, layers=[2, 3])
+    assert verify_local(cosigned_dir, key="secret-k", owner="org:alice", layers=[2, 3]).verified is True
+    assert verify_local(cosigned_dir, key="secret-k", owner="org:downstream", layers=[2, 3]).verified is True
+    assert verify_local(cosigned_dir, key="secret-k", owner="org:mallory", layers=[2, 3]).verified is False
+
+    # 2. Cross-format: sign float32 tensor, pack into local Q8_0 GGUF, verify via verify_local
+    w_raw = torch.randn(256, 256, dtype=torch.float32) * 0.02
+    cname = "model.layers.0.self_attn.o_proj.weight"
+    w_signed, _ = sign_tensor(w_raw, key="gguf-k", owner="org:bob", canonical_name=cname, strength=0.15)
+
+    # Encode signed (256, 256) into Q8_0 blocks (2048 blocks of 32 elements)
+    flat = w_signed.numpy().reshape(-1, 32)
+    scales = np.maximum(np.abs(flat).max(axis=1) / 127.0, 1e-8).astype(np.float16)
+    qs = np.clip(np.round(flat / scales[:, None].astype(np.float32)), -127, 127).astype(np.int8)
+    q8_bytes = bytearray()
+    for i in range(flat.shape[0]):
+        q8_bytes += scales[i : i + 1].tobytes() + qs[i].tobytes()
+
+    def _gstr(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    hdr = bytearray(b"GGUF")
+    hdr += struct.pack("<IQQ", 3, 1, 1)  # version=3, n_tensors=1, n_kv=1
+    hdr += _gstr("llama.block_count") + struct.pack("<II", 4, 1)
+    hdr += _gstr("blk.0.attn_output.weight") + struct.pack("<IQQIQ", 2, 256, 256, 8, 0)
+    parsed_hdr = parse_gguf_header_bytes(bytes(hdr))
+    pad = parsed_hdr["data_start"] - len(hdr)
+    gguf_path = tmp_path / "signed.gguf"
+    gguf_path.write_bytes(bytes(hdr) + bytes(pad) + bytes(q8_bytes))
+
+    v_gguf = verify_local(gguf_path, key="gguf-k", owner="org:bob", layers=[0])
+    assert v_gguf.format == "gguf_local"
+    assert v_gguf.verified is True
+    assert v_gguf.bits_correct == 64
+
+    # 3. Hybrid model key canonicalization & deterministic layer selection (Qwen3-Next style)
+    hybrid_keys = [f"model.layers.{L}.self_attn.o_proj.weight" for L in (3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47)]
+    hybrid_gguf = [f"blk.{L}.attn_output.weight" for L in (3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47)]
+    assert _select_sign_layers_for_keys(hybrid_keys, n_layers=48) == _select_sign_layers_for_keys(hybrid_gguf, n_layers=48)
+    assert len(_select_sign_layers_for_keys(hybrid_keys, n_layers=48)) == 2
+    assert canonicalize_o_proj_key("model.language_model.layers.12.self_attn.o_proj.weight") == (
+        "model.layers.12.self_attn.o_proj.weight"
+    )
+    assert canonicalize_o_proj_key("layers.12.attention.wo.weight") == "model.layers.12.self_attn.o_proj.weight"
+    # Multimodal vision/audio towers must never collide with LLM layers in heal/sign/scan
+    vlm_keys = [
+        "language_model.model.layers.12.self_attn.o_proj.weight",
+        "vision_tower.vision_model.encoder.layers.12.self_attn.out_proj.weight",
+        "vision_tower.vision_model.encoder.layers.12.mlp.fc2.weight",
+    ]
+    from weight_mri.heal import select_heal_candidate_keys
+    from weight_mri.watermark import _match_local_o_proj_keys
+
+    assert select_heal_candidate_keys(vlm_keys) == [
+        ("language_model.model.layers.12.self_attn.o_proj.weight", "o_proj")
+    ]
+    assert _match_local_o_proj_keys(vlm_keys, [12]) == [
+        ("language_model.model.layers.12.self_attn.o_proj.weight", "model.layers.12.self_attn.o_proj.weight")
+    ]
+    assert select_default_scan_keys(vlm_keys, n_o_proj=1, n_v_proj=0) == [
+        "language_model.model.layers.12.self_attn.o_proj.weight"
+    ]
+
+
+def test_baked_4bit_qlora_forensics_detector() -> None:
+    torch.manual_seed(13)
+    ref = (torch.randn(256, 256) * 0.02).to(torch.bfloat16)
+
+    # Simulate 4-bit quantization (16-level grid per 64-element block) saved back as BF16
+    flat = ref.float().reshape(-1, 64)
+    absmax = flat.abs().amax(dim=1, keepdim=True).clamp(min=1e-8)
+    # 4-bit symmetric grid has 15-16 discrete values per 64-element block -> strong uniqueness drop
+    q4 = (torch.round((flat / absmax) * 7.0) / 7.0) * absmax
+    baked = q4.reshape(256, 256).to(torch.bfloat16)
+
+    # Compare against genuine BF16 fine-tune with the exact same ~10% diffuse L2 diff
+    target_rel = float((baked.float() - ref.float()).norm() / ref.float().norm())
+    noise = torch.randn_like(ref.float())
+    noise = noise * (target_rel * float(ref.float().norm()) / float(noise.norm()))
+    clean_ft = (ref.float() + noise).to(torch.bfloat16)
+
+    assert block_uniqueness_stats(ref)["mean_unique"] > 50.0
+    assert block_uniqueness_stats(baked)["mean_unique"] <= 16.0
+
+    f_baked = compare_tensors_forensics(baked, ref)
+    f_clean = compare_tensors_forensics(clean_ft, ref)
+    assert f_baked["baked_4bit_suspect"] is True
+    assert f_clean["baked_4bit_suspect"] is False
+
+
+def test_cli_key_hygiene_version_and_remote_heal_sampling(tmp_path, monkeypatch) -> None:
+    import pytest
+    from weight_mri.cli import _package_version, _resolve_signing_key
+    from weight_mri.heal import _sample_remote_heal_candidates
+
+    # 1. Signing key priority: --key > --key-file > WEIGHT_MRI_KEY > SystemExit
+    kfile = tmp_path / "secret.key"
+    kfile.write_text("file-secret-value\n", encoding="utf-8")
+    monkeypatch.setenv("WEIGHT_MRI_KEY", "env-secret-value")
+
+    assert _resolve_signing_key(SimpleNamespace(key="cli-secret", key_file=kfile)) == "cli-secret"
+    assert _resolve_signing_key(SimpleNamespace(key=None, key_file=kfile)) == "file-secret-value"
+    assert _resolve_signing_key(SimpleNamespace(key=None, key_file=None)) == "env-secret-value"
+
+    monkeypatch.delenv("WEIGHT_MRI_KEY", raising=False)
+    with pytest.raises(SystemExit):
+        _resolve_signing_key(SimpleNamespace(key=None, key_file=None))
+
+    empty_file = tmp_path / "empty.key"
+    empty_file.write_text("\n", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        _resolve_signing_key(SimpleNamespace(key=None, key_file=empty_file))
+
+    # 2. Package version resolves cleanly
+    assert len(_package_version()) >= 5
+
+    # 3. Remote heal interior layer sampling (dense 36L vs 70B+ auto-cap)
+    cands_36 = [(f"model.layers.{i}.self_attn.o_proj.weight", "o_proj") for i in range(36)]
+    samp_36 = _sample_remote_heal_candidates(cands_36, n_layers=36, max_layers=6)
+    assert len(samp_36) == 6
+    assert samp_36[0][0] == "model.layers.7.self_attn.o_proj.weight"
+    assert samp_36[-1][0] == "model.layers.30.self_attn.o_proj.weight"
+
+    cands_80 = [(f"model.layers.{i}.self_attn.o_proj.weight", "o_proj") for i in range(80)]
+    samp_80 = _sample_remote_heal_candidates(cands_80, n_layers=80, max_layers=6)
+    assert len(samp_80) == 2  # 70B+ auto-cap keeps RAM & bandwidth lean
+
+
+def test_optional_theta_guard_and_pure_numpy_roc_auc(monkeypatch) -> None:
+    import sys
+    import pytest
+    from weight_mri.scanner import _roc_auc, require_theta
+
+    # Pure-NumPy ROC-AUC matches exact values including ties
+    assert np.isclose(_roc_auc([0, 0, 1, 1], [0.1, 0.2, 0.3, 0.4]), 1.0)
+    assert np.isclose(_roc_auc([0, 0, 1, 1], [0.5, 0.5, 0.5, 0.5]), 0.5)
+    assert np.isclose(_roc_auc([0, 1, 0, 1], [0.1, 0.2, 0.2, 0.9]), 0.875)
+
+    # Simulate wsl-theta not installed -> require_theta() must raise clear install hint
+    monkeypatch.setitem(sys.modules, "theta", None)
+    with pytest.raises(ImportError, match=r"weight-mri\[mri\]"):
+        require_theta()

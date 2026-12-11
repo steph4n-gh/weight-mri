@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from theta.windowing import Window, to_state_dict
+from .scanner import require_theta
 
-from .scanner import MRIScanReport, WeightMRIScanner
-from .threats import recalibrate_bn
+if TYPE_CHECKING:
+    from .scanner import MRIScanReport, WeightMRIScanner
 
 
 @dataclass
@@ -44,6 +45,8 @@ def full_pasteurize(
     sanitized = copy.deepcopy(model).cpu()
     sanitized.load_state_dict(report.decoded_state_dict, strict=True)
     if calib_loader is not None:
+        from .threats import recalibrate_bn
+
         recalibrate_bn(sanitized, calib_loader, device=device)
     sanitized.cpu().eval()
 
@@ -71,7 +74,8 @@ def surgical_pasteurize(
     Leaves healthy weights untouched to preserve clean accuracy while scrubbing detected anomalies.
     """
     # Clone original tokenized windows
-    patched_windows: list[Window] = [
+    _, _, _, Window, to_state_dict = require_theta()
+    patched_windows = [
         Window(tokens=w.tokens.clone().float(), mask=w.mask.clone(), pos=w.pos.clone())
         for w in report.windows
     ]
@@ -93,6 +97,8 @@ def surgical_pasteurize(
     sanitized = copy.deepcopy(model).cpu()
     sanitized.load_state_dict(patched_sd, strict=True)
     if calib_loader is not None and len(flagged) > 0:
+        from .threats import recalibrate_bn
+
         recalibrate_bn(sanitized, calib_loader, device=device)
     sanitized.cpu().eval()
 
@@ -145,6 +151,7 @@ def latent_purify_pasteurize(
         batch_size=scanner.batch_size,
     ).float()
 
+    _, _, _, Window, to_state_dict = require_theta()
     sanitized_sd = to_state_dict(
         [
             Window(tokens=val, mask=w.mask, pos=w.pos)
@@ -157,6 +164,8 @@ def latent_purify_pasteurize(
     sanitized = copy.deepcopy(model).cpu()
     sanitized.load_state_dict(sanitized_sd, strict=True)
     if calib_loader is not None:
+        from .threats import recalibrate_bn
+
         recalibrate_bn(sanitized, calib_loader, device=device)
     sanitized.cpu().eval()
 
@@ -205,6 +214,8 @@ def raw_gaussian_noise_baseline(
 
     noisy.load_state_dict(sd, strict=True)
     if calib_loader is not None:
+        from .threats import recalibrate_bn
+
         recalibrate_bn(noisy, calib_loader, device=device)
     noisy.cpu().eval()
 

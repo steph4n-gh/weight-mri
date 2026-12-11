@@ -3,17 +3,60 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from safetensors.torch import load_file
-from sklearn.metrics import roc_auc_score
 import torch
 import torch.nn as nn
 
-from theta import EncodedModel, WeightSpacePipeline
-from theta.model.autoencoder import _stack_signals
-from theta.windowing import Window, to_state_dict
+if TYPE_CHECKING:
+    from theta import EncodedModel, WeightSpacePipeline
+    from theta.windowing import Window
+
+
+THETA_INSTALL_HINT = (
+    "This command requires Weight Space Labs' Theta (`wsl-theta`), which is an optional extra.\n"
+    "Install it with:\n"
+    "  pip install 'weight-mri[mri]'   # or: uv sync --extra mri"
+)
+
+
+def require_theta() -> tuple[Any, Any, Any, Any, Any]:
+    """Lazily import optional ``wsl-theta`` internals or raise a clear install error."""
+    try:
+        from theta import EncodedModel, WeightSpacePipeline
+        from theta.model.autoencoder import _stack_signals
+        from theta.windowing import Window, to_state_dict
+    except ImportError as exc:
+        raise ImportError(THETA_INSTALL_HINT) from exc
+    return EncodedModel, WeightSpacePipeline, _stack_signals, Window, to_state_dict
+
+
+def _roc_auc(y_true: list[int] | np.ndarray, y_score: list[float] | np.ndarray) -> float:
+    """Exact tie-aware Mann-Whitney U ROC-AUC in pure NumPy (zero scikit-learn dependency)."""
+    yt = np.asarray(y_true, dtype=np.int64)
+    ys = np.asarray(y_score, dtype=np.float64)
+    n_pos = int(np.sum(yt == 1))
+    n_neg = int(np.sum(yt == 0))
+    if n_pos == 0 or n_neg == 0:
+        return float("nan")
+    order = np.argsort(ys, kind="mergesort")
+    ys_s = ys[order]
+    yt_s = yt[order]
+    # Average ranks (1-based) across exact ties
+    n = ys_s.size
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and ys_s[j] == ys_s[i]:
+            j += 1
+        avg_rank = 0.5 * (i + 1 + j)
+        ranks[i:j] = avg_rank
+        i = j
+    pos_rank_sum = float(np.sum(ranks[yt_s == 1]))
+    return float((pos_rank_sum - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
 
 @dataclass
@@ -123,7 +166,7 @@ class MRIScanReport:
         if sum(y_true_tok) == 0 or sum(y_true_tok) == len(y_true_tok):
             return {}
 
-        token_auroc = float(roc_auc_score(y_true_tok, y_score_tok))
+        token_auroc = _roc_auc(y_true_tok, y_score_tok)
 
         # Within-tampered-layer token AUROC
         in_layer_true = []
@@ -133,7 +176,7 @@ class MRIScanReport:
                 in_layer_true.append(1 if t.row in ground_truth_rows[t.layer_name] else 0)
                 in_layer_score.append(float(getattr(t, metric)))
         in_layer_auroc = (
-            float(roc_auc_score(in_layer_true, in_layer_score))
+            _roc_auc(in_layer_true, in_layer_score)
             if (0 < sum(in_layer_true) < len(in_layer_true))
             else float("nan")
         )
@@ -150,7 +193,7 @@ class MRIScanReport:
         ]
         y_score_row = list(row_means.values())
         row_auroc = (
-            float(roc_auc_score(y_true_row, y_score_row))
+            _roc_auc(y_true_row, y_score_row)
             if (0 < sum(y_true_row) < len(y_true_row))
             else float("nan")
         )
@@ -164,7 +207,7 @@ class MRIScanReport:
             score for (layer, _), score in row_means.items() if layer in ground_truth_rows
         ]
         in_layer_row_auroc = (
-            float(roc_auc_score(in_row_true, in_row_score))
+            _roc_auc(in_row_true, in_row_score)
             if (0 < sum(in_row_true) < len(in_row_true))
             else float("nan")
         )
@@ -268,6 +311,7 @@ class WeightMRIScanner:
         kl_mode: str = "logstd",
         dtype: torch.dtype | None = None,
     ) -> "WeightMRIScanner":
+        _, WeightSpacePipeline, _, _, _ = require_theta()
         if device is None:
             if torch.cuda.is_available():
                 device = "cuda"
@@ -325,6 +369,7 @@ class WeightMRIScanner:
         lape: dict[str, torch.Tensor] | None = None,
         anomaly_z_threshold: float = 3.0,
     ) -> MRIScanReport:
+        EncodedModel, _, _stack_signals, Window, to_state_dict = require_theta()
         state_dict = self._extract_state_dict(model_or_path)
         float_keys = [
             key

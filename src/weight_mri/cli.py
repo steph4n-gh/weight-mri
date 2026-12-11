@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -209,7 +211,17 @@ def _emit_scan_results(
     return exit_code
 
 
+def _ensure_theta_cli() -> None:
+    from .scanner import require_theta
+
+    try:
+        require_theta()
+    except ImportError as exc:
+        raise SystemExit(f"Error: {exc}") from None
+
+
 def _cmd_scan(args: argparse.Namespace, console: Console) -> int:
+    _ensure_theta_cli()
     from .scanner import WeightMRIScanner
 
     quiet = args.json_output
@@ -259,6 +271,7 @@ def _cmd_scan(args: argparse.Namespace, console: Console) -> int:
 
 
 def _cmd_scan_hf(args: argparse.Namespace, console: Console) -> int:
+    _ensure_theta_cli()
     from .scanner import WeightMRIScanner
 
     quiet = args.json_output
@@ -357,7 +370,12 @@ def _cmd_scan_hf(args: argparse.Namespace, console: Console) -> int:
     return _emit_scan_results(report, args, console, scalar_stats=scalar_stats, extra_meta=extra_meta)
 
 
-def _format_forensic_note(res: dict[str, Any], is_norm: bool, norm_offset: bool = False) -> str:
+def _format_forensic_note(
+    res: dict[str, Any],
+    is_norm: bool,
+    norm_offset: bool = False,
+    is_quantized_target: bool = False,
+) -> str:
     notes: list[str] = []
     if norm_offset:
         notes.append("+1 norm offset")
@@ -374,6 +392,8 @@ def _format_forensic_note(res: dict[str, Any], is_norm: bool, norm_offset: bool 
             notes.append("[bold yellow]~√2 SCALE[/bold yellow]")
         if top1 >= 0.50 and rd >= 0.10:
             notes.append("[bold red]RANK-1 SCAR[/bold red]")
+        elif not is_quantized_target and res.get("baked_4bit_suspect"):
+            notes.append("[bold magenta]BAKED 4-BIT NOISE?[/bold magenta]")
         elif rd < 1e-4:
             notes.append("[green]IDENTICAL[/green]")
     return ", ".join(notes) if notes else "—"
@@ -629,6 +649,7 @@ def _cmd_compare_hf(args: argparse.Namespace, console: Console) -> int:
             ref_rows_json.append(row_json)
 
             svd_str = f"{res['top1_svd_energy'] * 100:.1f}%" if "top1_svd_energy" in res else "—"
+            is_q_tgt = is_gguf or str(target_meta.get("format", "")).startswith("mlx")
             tbl.add_row(
                 disp_label,
                 "x".join(str(d) for d in res["shape"]),
@@ -637,7 +658,7 @@ def _cmd_compare_hf(args: argparse.Namespace, console: Console) -> int:
                 f"{res['norm_ratio']:.4f}x",
                 f"{res['cosine']:.6f}",
                 svd_str,
-                _format_forensic_note(res, is_norm=is_norm, norm_offset=norm_offset),
+                _format_forensic_note(res, is_norm=is_norm, norm_offset=norm_offset, is_quantized_target=is_q_tgt),
             )
         comparisons_json[ref_repo] = ref_rows_json
         if not quiet:
@@ -724,6 +745,7 @@ def _cmd_compare_hf(args: argparse.Namespace, console: Console) -> int:
 
 
 def _cmd_fit_atlas(args: argparse.Namespace, console: Console) -> int:
+    _ensure_theta_cli()
     from .detector import HealthyAtlas
     from .scanner import WeightMRIScanner
 
@@ -740,6 +762,7 @@ def _cmd_fit_atlas(args: argparse.Namespace, console: Console) -> int:
 
 
 def _cmd_pasteurize(args: argparse.Namespace, console: Console) -> int:
+    _ensure_theta_cli()
     from safetensors.torch import save_file
     from theta.windowing import Window, to_state_dict
 
@@ -776,11 +799,265 @@ def _cmd_pasteurize(args: argparse.Namespace, console: Console) -> int:
     return 0
 
 
+def _package_version() -> str:
+    try:
+        return importlib.metadata.version("weight-mri")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.2.0-dev"
+
+
+def _resolve_signing_key(args: argparse.Namespace) -> str:
+    """Resolve signing secret from --key, --key-file, or WEIGHT_MRI_KEY (avoids shell history leaks)."""
+    if getattr(args, "key", None):
+        return str(args.key)
+    key_file = getattr(args, "key_file", None)
+    if key_file is not None:
+        p = Path(key_file)
+        if not p.is_file():
+            raise SystemExit(f"Error: signing key file not found: {p}")
+        secret = p.read_text(encoding="utf-8").rstrip("\r\n")
+        if not secret:
+            raise SystemExit(f"Error: signing key file is empty: {p}")
+        return secret
+    env_key = os.environ.get("WEIGHT_MRI_KEY")
+    if env_key:
+        return env_key
+    raise SystemExit("Error: provide a signing key via --key, --key-file, or the WEIGHT_MRI_KEY env var.")
+
+
+def _emit_heal_report(report: Any, args: argparse.Namespace, console: Console) -> int:
+    exit_code = 2 if (getattr(args, "fail_on_scar", False) and report.n_healed > 0) else 0
+    if args.json_output:
+        print(json.dumps(report.to_dict(), indent=2))
+        return exit_code
+
+    n_sinks = sum(1 for r in report.layers if r.skipped_sink)
+    title_extra = f", {n_sinks} clean sink(s) skipped" if n_sinks else ""
+    tbl = Table(
+        title=f"Zero-Data Brain Surgery Report ({report.n_healed}/{report.n_inspected} layers flagged{title_extra})"
+    )
+    tbl.add_column("Tensor", style="cyan")
+    tbl.add_column("Kind")
+    tbl.add_column("Spike (σ₀/σ₁)", justify="right")
+    tbl.add_column("u₀ Density", justify="right")
+    tbl.add_column("Thr", justify="right")
+    tbl.add_column("Status")
+    tbl.add_column("Rel Change", justify="right")
+
+    for r in report.layers:
+        if r.healed or r.skipped_sink or args.verbose:
+            if r.healed and not report.dry_run:
+                st = "[bold green]HEALED[/bold green]"
+            elif r.healed:
+                st = "[bold yellow]SCAR FLAGGED[/bold yellow]"
+            elif r.skipped_sink:
+                st = "[dim cyan]SKIP (sink)[/dim cyan]"
+            else:
+                st = "[dim]clean[/dim]"
+            tbl.add_row(
+                r.key,
+                r.kind,
+                f"{r.spike_ratio:.2f}x",
+                f"{r.u0_pr:.3f}",
+                f"{r.threshold:.2f}x" if r.threshold > 0 else "—",
+                st,
+                f"{r.rel_change * 100:.2f}%" if r.healed else "—",
+            )
+    console.print(tbl)
+    if report.output_path:
+        console.print(f"[bold green]Saved healed checkpoint[/bold green] -> {report.output_path}")
+    elif report.n_healed == 0:
+        console.print("[green]No dense rank-1 scars exceeded threshold; checkpoint appears clean.[/green]")
+    elif report.streamed_mb > 0:
+        console.print(
+            "[yellow]Dense rank-1 scar(s) detected remotely.[/yellow] "
+            "Download the checkpoint and run [white]weight-mri heal <local_dir> -o <healed_dir>[/white] to repair it."
+        )
+    if report.streamed_mb > 0 or report.elapsed_s > 0:
+        disk_note = " | 0 bytes of model shards written to disk." if report.streamed_mb > 0 else ""
+        console.print(
+            f"[dim]Done in {report.elapsed_s:.1f}s | Format: {report.format} | "
+            f"Streamed: {report.streamed_mb:.1f} MB{disk_note}[/dim]"
+        )
+    return exit_code
+
+
+def _cmd_heal(args: argparse.Namespace, console: Console) -> int:
+    from .heal import heal_checkpoint
+
+    if not args.checkpoint.exists() and "/" in str(args.checkpoint) and not str(args.checkpoint).startswith(("/", ".")):
+        raise SystemExit(
+            f"Error: local path not found: {args.checkpoint}\n"
+            f"Hint: for zero-download Hugging Face diagnosis, run:\n"
+            f"  weight-mri heal-hf {args.checkpoint}"
+        )
+
+    o_thr = args.spike_threshold if args.spike_threshold is not None else args.o_proj_threshold
+    d_thr = args.spike_threshold if args.spike_threshold is not None else args.down_proj_threshold
+    if not args.dry_run and args.output is None:
+        raise SystemExit("Error: -o/--output is required unless --dry-run is set.")
+
+    if args.mode == "theta-svd":
+        _ensure_theta_cli()
+
+    if not args.json_output:
+        console.print(
+            f"[bold cyan]Weight MRI Heal[/bold cyan] ({args.mode}, dry_run={args.dry_run}) "
+            f"inspecting [white]{args.checkpoint}[/white]..."
+        )
+    report = heal_checkpoint(
+        input_path=args.checkpoint,
+        output_path=args.output,
+        mode=args.mode,
+        o_proj_threshold=o_thr,
+        down_proj_threshold=d_thr,
+        min_u0_pr=args.min_u0_pr,
+        include_down_proj=not args.o_proj_only,
+        excess_only=args.excess_only,
+        strength=args.strength,
+        rank=args.rank,
+        layers=args.layers,
+        theta_repo=args.theta,
+        bf16=args.bf16,
+        batch_size=args.batch_size,
+        dry_run=args.dry_run,
+    )
+    return _emit_heal_report(report, args, console)
+
+
+def _cmd_heal_hf(args: argparse.Namespace, console: Console) -> int:
+    from .heal import heal_hf
+
+    o_thr = args.spike_threshold if args.spike_threshold is not None else args.o_proj_threshold
+    d_thr = args.spike_threshold if args.spike_threshold is not None else args.down_proj_threshold
+
+    if not args.json_output:
+        console.print(
+            f"[bold cyan]Weight MRI Heal HF[/bold cyan] diagnosing [white]{args.repo_id}[/white] "
+            f"(HTTP Range, 0 bytes saved to disk)..."
+        )
+    report = heal_hf(
+        repo_id=args.repo_id,
+        gguf_file=args.gguf_file,
+        prefix=args.prefix,
+        revision=args.revision,
+        o_proj_threshold=o_thr,
+        down_proj_threshold=d_thr,
+        min_u0_pr=args.min_u0_pr,
+        include_down_proj=args.include_down_proj,
+        n_sample_layers=args.n_layers,
+        layers=args.layers,
+        excess_only=args.excess_only,
+        strength=args.strength,
+    )
+    return _emit_heal_report(report, args, console)
+
+
+def _cmd_sign(args: argparse.Namespace, console: Console) -> int:
+    from .watermark import sign_checkpoint
+
+    secret_key = _resolve_signing_key(args)
+    if not args.json_output:
+        console.print(
+            f"[bold cyan]Weight MRI Sign[/bold cyan] embedding {args.bits}-bit CDMA signature "
+            f"(owner=[white]{args.owner}[/white], strength={args.strength*100:.2f}% L2)..."
+        )
+    report = sign_checkpoint(
+        input_path=args.checkpoint,
+        output_path=args.output,
+        key=secret_key,
+        owner=args.owner,
+        strength=args.strength,
+        n_bits=args.bits,
+        layers=args.layers,
+    )
+    if args.json_output:
+        print(json.dumps(report.to_dict(), indent=2))
+        return 0
+
+    console.print(
+        f"[bold green]Signed[/bold green] {len(report.signed_keys)} tensor(s) "
+        f"({report.total_params_signed:,} params, max_abs_delta={report.max_abs_delta:.6f}) "
+        f"in {report.elapsed_s:.1f}s -> [white]{report.output_path}[/white]"
+    )
+    for k in report.signed_keys:
+        console.print(f"  • {k}")
+    return 0
+
+
+def _emit_verify_report(report: Any, args: argparse.Namespace, console: Console) -> int:
+    exit_code = 2 if (getattr(args, "fail_if_unverified", False) and not report.verified) else 0
+    if args.json_output:
+        print(json.dumps(report.to_dict(), indent=2))
+        return exit_code
+
+    verdict_str = "[bold green]VERIFIED[/bold green]" if report.verified else "[bold red]NOT FOUND[/bold red]"
+    console.print(
+        f"\n[bold]Ownership Verdict[/bold]: {verdict_str} | owner=[cyan]{report.owner}[/cyan] | "
+        f"bits=[bold]{report.bits_correct}/{report.n_bits}[/bold] ({report.bit_acc_pct:.1f}%) | "
+        f"Z=[bold yellow]{report.combined_z:+.2f}σ[/bold yellow] (p={report.p_value:.2e}, thr={report.z_threshold}σ)"
+    )
+    tbl = Table(title=f"Signature Verification ({report.format})")
+    tbl.add_column("Canonical Tensor", style="cyan")
+    tbl.add_column("Shape", justify="right")
+    tbl.add_column("Bits", justify="right")
+    tbl.add_column("Z-Score", justify="right")
+    for row in report.per_key:
+        tbl.add_row(row["key"], "x".join(str(d) for d in row["shape"]), row["bits_correct"], f"{row['z']:+.2f}σ")
+    console.print(tbl)
+    console.print(
+        f"[dim]Done in {report.elapsed_s:.1f}s | Checked {report.total_params_checked:,} params | "
+        f"Streamed: {report.streamed_mb:.1f} MB | 0 bytes of model shards written to disk.[/dim]"
+    )
+    return exit_code
+
+
+def _cmd_verify(args: argparse.Namespace, console: Console) -> int:
+    from .watermark import verify_local
+
+    secret_key = _resolve_signing_key(args)
+    if not args.json_output:
+        console.print(f"[bold cyan]Weight MRI Verify[/bold cyan] checking local target [white]{args.checkpoint}[/white]...")
+    report = verify_local(
+        path=args.checkpoint,
+        key=secret_key,
+        owner=args.owner,
+        n_bits=args.bits,
+        z_threshold=args.z_threshold,
+        layers=args.layers,
+    )
+    return _emit_verify_report(report, args, console)
+
+
+def _cmd_verify_hf(args: argparse.Namespace, console: Console) -> int:
+    from .watermark import verify_hf
+
+    secret_key = _resolve_signing_key(args)
+    if not args.json_output:
+        console.print(
+            f"[bold cyan]Weight MRI Verify HF[/bold cyan] streaming [white]{args.repo_id}[/white] "
+            f"(HTTP Range, 0 bytes saved to disk)..."
+        )
+    report = verify_hf(
+        repo_id=args.repo_id,
+        key=secret_key,
+        owner=args.owner,
+        gguf_file=args.gguf_file,
+        prefix=args.prefix,
+        revision=args.revision,
+        n_bits=args.bits,
+        z_threshold=args.z_threshold,
+        layers=args.layers,
+    )
+    return _emit_verify_report(report, args, console)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="weight-mri",
-        description="Zero-data Weight MRI Scanner, Remote HF Auditor (.safetensors, GGUF, MLX), and Surgical Sanitizer built on Theta.",
+        description="Zero-data Weight MRI Scanner, Remote HF Auditor (.safetensors, GGUF, MLX), Surgical Healer, and Cryptographic Signer.",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {_package_version()}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_scan = sub.add_parser(
@@ -853,6 +1130,96 @@ def main() -> None:
     p_past.add_argument("--batch-size", type=int, default=4)
     p_past.add_argument("--bf16", action="store_true", help="Run Theta backbone in bfloat16")
 
+    p_heal = sub.add_parser(
+        "heal",
+        help="Zero-data blind brain surgery for over-ablated or over-fused local safetensors checkpoints",
+    )
+    p_heal.add_argument("checkpoint", type=Path, help="Local .safetensors file or sharded HF model directory")
+    p_heal.add_argument("-o", "--output", type=Path, default=None, help="Output file or directory (omitted with --dry-run)")
+    p_heal.add_argument("--mode", choices=["orth", "theta-svd"], default="orth")
+    p_heal.add_argument("--spike-threshold", type=float, default=None, help="Override spike ratio threshold for both o_proj and down_proj")
+    p_heal.add_argument("--o-proj-threshold", type=float, default=1.65, help="Default sigma_0/sigma_1 threshold for o_proj (default 1.65)")
+    p_heal.add_argument("--down-proj-threshold", type=float, default=2.00, help="Default sigma_0/sigma_1 threshold for down_proj (default 2.00)")
+    p_heal.add_argument("--min-u0-pr", type=float, default=0.05, help="Min u0 participation ratio to distinguish dense scars from sparse residual sinks (default 0.05)")
+    p_heal.add_argument("--o-proj-only", action="store_true", help="Only inspect/heal attention o_proj layers")
+    p_heal.add_argument("--excess-only", action="store_true", help="Clip top singular value to sigma_1 instead of full orthogonal projection")
+    p_heal.add_argument("--strength", type=float, default=1.0)
+    p_heal.add_argument("--rank", type=int, default=8, help="Rank k for --mode theta-svd")
+    p_heal.add_argument("--layers", nargs="+", type=int, default=None, help="Optional specific layer indices to target")
+    p_heal.add_argument("--theta", default="weightspacelabs/theta-200M")
+    p_heal.add_argument("--batch-size", type=int, default=4)
+    p_heal.add_argument("--bf16", action="store_true")
+    p_heal.add_argument("--dry-run", action="store_true", help="Inspect and report scarred layers without writing files")
+    p_heal.add_argument("--fail-on-scar", action="store_true", help="Exit with code 2 if any dense rank-1 scar is flagged")
+    p_heal.add_argument("--verbose", action="store_true", help="Show clean layers in table as well")
+    p_heal.add_argument("--json", dest="json_output", action="store_true")
+
+    p_heal_hf = sub.add_parser(
+        "heal-hf",
+        help="Zero-download remote scar diagnosis off Hugging Face (Safetensors, MLX, or GGUF) before downloading",
+    )
+    p_heal_hf.add_argument("repo_id", help="Hugging Face repo ID (Safetensors, MLX 4/8-bit, or GGUF)")
+    p_heal_hf.add_argument("--gguf-file", default=None, help="Specific .gguf filename (auto-detected if GGUF-only)")
+    p_heal_hf.add_argument("--prefix", default="")
+    p_heal_hf.add_argument("--revision", default="main")
+    p_heal_hf.add_argument("--n-layers", type=int, default=6, help="Number of evenly spaced interior layers to sample (default 6; capped at 2 for 70B+)")
+    p_heal_hf.add_argument("--layers", nargs="+", type=int, default=None, help="Optional explicit layer indices to inspect")
+    p_heal_hf.add_argument("--include-down-proj", action="store_true", help="Also stream MLP down_proj layers (3x more bandwidth)")
+    p_heal_hf.add_argument("--spike-threshold", type=float, default=None)
+    p_heal_hf.add_argument("--o-proj-threshold", type=float, default=1.65)
+    p_heal_hf.add_argument("--down-proj-threshold", type=float, default=2.00)
+    p_heal_hf.add_argument("--min-u0-pr", type=float, default=0.05)
+    p_heal_hf.add_argument("--excess-only", action="store_true")
+    p_heal_hf.add_argument("--strength", type=float, default=1.0)
+    p_heal_hf.add_argument("--fail-on-scar", action="store_true", help="Exit with code 2 if any dense rank-1 scar is detected")
+    p_heal_hf.add_argument("--verbose", action="store_true", help="Show clean layers in table as well")
+    p_heal_hf.add_argument("--json", dest="json_output", action="store_true")
+
+    p_sign = sub.add_parser(
+        "sign",
+        help="Embed a zero-prompt, 4-bit/2-bit/merge-proof 64-bit cryptographic owner signature into weights",
+    )
+    p_sign.add_argument("checkpoint", type=Path, help="Local .safetensors file or sharded HF model directory")
+    p_sign.add_argument("-o", "--output", type=Path, required=True, help="Output file or directory")
+    p_sign.add_argument("--key", default=None, help="Secret signing key (or set WEIGHT_MRI_KEY / --key-file)")
+    p_sign.add_argument("--key-file", type=Path, default=None, help="Path to file containing secret signing key")
+    p_sign.add_argument("--owner", required=True, help="Owner/model identifier to encode into 64 bits")
+    p_sign.add_argument("--strength", type=float, default=0.005, help="Relative L2 perturbation budget (default 0.005 = 0.5%%)")
+    p_sign.add_argument("--bits", type=int, default=64, help="Signature length in bits (multiple of 8, default 64)")
+    p_sign.add_argument("--layers", nargs="+", type=int, default=None, help="Optional explicit layer indices to sign")
+    p_sign.add_argument("--json", dest="json_output", action="store_true")
+
+    p_ver = sub.add_parser(
+        "verify",
+        help="Verify a 64-bit weight signature on a local Safetensors, MLX 4/8-bit, or GGUF/Ollama file (zero base model)",
+    )
+    p_ver.add_argument("checkpoint", type=Path, help="Local .safetensors, directory, .gguf, or Ollama blob")
+    p_ver.add_argument("--key", default=None, help="Secret signing key (or set WEIGHT_MRI_KEY / --key-file)")
+    p_ver.add_argument("--key-file", type=Path, default=None, help="Path to file containing secret signing key")
+    p_ver.add_argument("--owner", required=True)
+    p_ver.add_argument("--bits", type=int, default=64)
+    p_ver.add_argument("--z-threshold", type=float, default=6.0)
+    p_ver.add_argument("--layers", nargs="+", type=int, default=None)
+    p_ver.add_argument("--fail-if-unverified", action="store_true", help="Exit with code 2 if signature is not found")
+    p_ver.add_argument("--json", dest="json_output", action="store_true")
+
+    p_ver_hf = sub.add_parser(
+        "verify-hf",
+        help="Zero-download verification of a 64-bit signature straight off Hugging Face (Safetensors, MLX, or GGUF)",
+    )
+    p_ver_hf.add_argument("repo_id", help="Hugging Face repo ID (Safetensors, MLX 4/8-bit, or GGUF)")
+    p_ver_hf.add_argument("--key", default=None, help="Secret signing key (or set WEIGHT_MRI_KEY / --key-file)")
+    p_ver_hf.add_argument("--key-file", type=Path, default=None, help="Path to file containing secret signing key")
+    p_ver_hf.add_argument("--owner", required=True)
+    p_ver_hf.add_argument("--gguf-file", default=None, help="Specific .gguf filename (auto-detected if GGUF-only)")
+    p_ver_hf.add_argument("--prefix", default="")
+    p_ver_hf.add_argument("--revision", default="main")
+    p_ver_hf.add_argument("--bits", type=int, default=64)
+    p_ver_hf.add_argument("--z-threshold", type=float, default=6.0)
+    p_ver_hf.add_argument("--layers", nargs="+", type=int, default=None)
+    p_ver_hf.add_argument("--fail-if-unverified", action="store_true", help="Exit with code 2 if signature is not found")
+    p_ver_hf.add_argument("--json", dest="json_output", action="store_true")
+
     args = parser.parse_args()
     console = Console()
     code = 0
@@ -866,6 +1233,16 @@ def main() -> None:
         code = _cmd_fit_atlas(args, console)
     elif args.command == "pasteurize":
         code = _cmd_pasteurize(args, console)
+    elif args.command == "heal":
+        code = _cmd_heal(args, console)
+    elif args.command == "heal-hf":
+        code = _cmd_heal_hf(args, console)
+    elif args.command == "sign":
+        code = _cmd_sign(args, console)
+    elif args.command == "verify":
+        code = _cmd_verify(args, console)
+    elif args.command == "verify-hf":
+        code = _cmd_verify_hf(args, console)
     if code:
         sys.exit(code)
 
