@@ -871,11 +871,16 @@ def test_autopsy_diffuse_ft_qlora_scar_and_identical_guards(tmp_path) -> None:
     ref_dir = tmp_path / "ref_base"
     _make_synthetic_ckpt_dir(ref_dir, base_sd, cfg)
 
-    # 1. Identical checkpoint -> IDENTICAL_WEIGHTS, --decode cleanly skipped
+    # 1. Unchanged sampled tensors (including unsampled MLP down_proj edit!) -> NO_CHANGE_IN_SAMPLED_TENSORS
+    base_sd["model.layers.0.mlp.down_proj.weight"] = (torch.randn(hidden, hidden) * 0.02).to(torch.bfloat16)
+    _make_synthetic_ckpt_dir(ref_dir, base_sd, cfg)
+    same_sd = {k: v.clone() for k, v in base_sd.items()}
+    same_sd["model.layers.0.mlp.down_proj.weight"] = (same_sd["model.layers.0.mlp.down_proj.weight"].float() * 2.0).to(torch.bfloat16)
     same_dir = tmp_path / "same"
-    _make_synthetic_ckpt_dir(same_dir, {k: v.clone() for k, v in base_sd.items()}, cfg)
+    _make_synthetic_ckpt_dir(same_dir, same_sd, cfg)
     rep_same = autopsy_hf(same_dir, ref_dir, decode=True)
-    assert "IDENTICAL_WEIGHTS" in rep_same.tags
+    assert any(t.startswith("NO_CHANGE_IN_SAMPLED_TENSORS") for t in rep_same.tags)
+    assert "IDENTICAL_WEIGHTS" not in rep_same.tags
     assert rep_same.has_issues is False
     assert rep_same.logit_lens is not None and rep_same.logit_lens.skipped_reason is not None
 
@@ -959,3 +964,474 @@ def test_autopsy_diffuse_ft_qlora_scar_and_identical_guards(tmp_path) -> None:
     assert rep_kv.surgery.bi_proj_layer == 0
     assert rep_kv.surgery.bi_proj_cos > 0.99
     assert any(t.startswith("BI_PROJECTION_CLAMP") for t in rep_kv.tags)
+
+
+def test_dna_atlas_integrity_and_residual_projection() -> None:
+    from weight_mri.dna import load_dna_atlas, project_out_basis, safe_pearson_r, score_against_atlas
+
+    atlas = load_dna_atlas()
+    assert atlas.version >= 1
+    assert len(atlas.words) == 3243
+    assert len(atlas.references) == 27
+    assert atlas.base_instruct_basis.shape == (3, 3243)
+    assert atlas.base_instruct_1d.shape == (3243,)
+    assert atlas.signatures.shape == (27, 3243)
+    assert np.isfinite(atlas.base_instruct_basis).all()
+    assert np.isfinite(atlas.signatures).all()
+
+    # Projecting out the 3-lab basis removes mean and all 3 basis components cleanly
+    rng = np.random.default_rng(7)
+    v = (
+        rng.normal(size=3243)
+        + 5.0 * atlas.base_instruct_basis[0]
+        - 3.0 * atlas.base_instruct_basis[1]
+        + 4.0 * atlas.base_instruct_basis[2]
+        + 2.0
+    )
+    vr = project_out_basis(v, atlas.base_instruct_basis)
+    assert abs(float(vr.mean())) < 1e-10
+    for k in range(3):
+        assert abs(safe_pearson_r(vr, atlas.base_instruct_basis[k])) < 1e-10
+
+    # Cross-architecture retrieval on bundled R1-Llama-8B (excluding self) must rank R1-Qwen-14B #1
+    r1_llama_idx = next(i for i, r in enumerate(atlas.references) if r.name == "R1-Llama-8B")
+    r1_llama_repo = atlas.references[r1_llama_idx].repo
+    all_idx = np.arange(len(atlas.words), dtype=np.int64)
+    matches, families = score_against_atlas(
+        atlas.signatures[r1_llama_idx],
+        all_idx,
+        atlas,
+        target_repo=r1_llama_repo,
+        exclude_self=True,
+        top_k=5,
+    )
+    assert matches[0].name == "R1-Qwen-14B"
+    assert matches[0].residual_r > 0.65
+    assert families[0].group == "R1-Official"
+
+
+def test_dna_cross_architecture_twins_and_expanded_vocab(tmp_path) -> None:
+    from weight_mri.dna import dna_compare_hf, dna_hf, load_dna_atlas
+
+    atlas = load_dna_atlas()
+    words = atlas.words[:240]
+    r1_idx = next(i for i, r in enumerate(atlas.references) if r.name == "R1-Llama-8B")
+    r1_sig = atlas.signatures[r1_idx, :240].astype(np.float64)
+    bi_dir = atlas.base_instruct_1d[:240].astype(np.float64)
+    bi_dir = bi_dir / (np.linalg.norm(bi_dir) + 1e-8)
+
+    torch.manual_seed(42)
+    # Architecture A: BPE (Ġ) untied lm_head, d=96
+    vocab_a = {f"\u0120{w}": i for i, w in enumerate(words)}
+    Ea_base = torch.randn(260, 96, dtype=torch.float32) * 0.05
+    scales_a = np.ones(260, dtype=np.float64)
+    # Inject R1 signature + strong POSITIVE Base->Instruct drift
+    scales_a[:240] = np.exp(0.8 * r1_sig + 1.5 * bi_dir)
+    Ea_child = (Ea_base * torch.from_numpy(scales_a).float().unsqueeze(1)).to(torch.bfloat16)
+
+    # Architecture B: SentencePiece (▁) TIED embed_tokens, d=144, shuffled IDs + 12 appended special tokens!
+    perm = np.random.default_rng(99).permutation(240)
+    vocab_b = {f"\u2581{words[int(p)]}": idx for idx, p in enumerate(perm)}
+    Eb_base = torch.randn(250, 144, dtype=torch.float32) * 0.04
+    scales_b = np.ones(250, dtype=np.float64)
+    # Inject SAME R1 signature + strong NEGATIVE Base->Instruct drift (opposite sign!)
+    for tid, w_pos in enumerate(perm):
+        scales_b[tid] = np.exp(0.6 * r1_sig[int(w_pos)] - 1.2 * bi_dir[int(w_pos)])
+    Eb_child_core = Eb_base * torch.from_numpy(scales_b).float().unsqueeze(1)
+    # Append 12 extra special-token rows on child B (tests vocab-expansion resilience!)
+    Eb_child = torch.cat([Eb_child_core, torch.randn(12, 144) * 0.04], dim=0).to(torch.bfloat16)
+
+    dir_a_base = tmp_path / "a_base"
+    dir_a_child = tmp_path / "a_child"
+    dir_b_base = tmp_path / "b_base"
+    dir_b_child = tmp_path / "b_child"
+    _make_synthetic_ckpt_dir(
+        dir_a_base,
+        {"lm_head.weight": Ea_base.to(torch.bfloat16), "model.norm.weight": torch.ones(96, dtype=torch.bfloat16)},
+        {"model_type": "llama"},
+        vocab_json=vocab_a,
+    )
+    _make_synthetic_ckpt_dir(
+        dir_a_child,
+        {"lm_head.weight": Ea_child, "model.norm.weight": torch.ones(96, dtype=torch.bfloat16)},
+        {"model_type": "llama"},
+        vocab_json=vocab_a,
+    )
+    _make_synthetic_ckpt_dir(
+        dir_b_base,
+        {"model.embed_tokens.weight": Eb_base.to(torch.bfloat16), "model.norm.weight": torch.ones(144, dtype=torch.bfloat16)},
+        {"model_type": "qwen2"},
+        tokenizer_json={"model": {"vocab": vocab_b}},
+    )
+    _make_synthetic_ckpt_dir(
+        dir_b_child,
+        {"model.embed_tokens.weight": Eb_child, "model.norm.weight": torch.ones(144, dtype=torch.bfloat16)},
+        {"model_type": "qwen2"},
+        tokenizer_json={"model": {"vocab": vocab_b}},
+    )
+
+    cmp = dna_compare_hf(dir_a_child, dir_a_base, dir_b_child, dir_b_base)
+    assert cmp.status == "OK"
+    assert cmp.n_shared_words == 240
+    # Residual projection eliminates the opposite-sign Base->Instruct offsets and recovers exact twin match!
+    assert cmp.residual_r is not None and cmp.residual_r > 0.95
+    assert cmp.raw_r is not None and cmp.residual_r > cmp.raw_r + 0.30
+    assert cmp.report_b is not None and cmp.report_b.tied is True
+
+    rep_a = dna_hf(dir_a_child, dir_a_base)
+    assert rep_a.status == "OK"
+    assert rep_a.top_matches[0].group == "R1-Official"
+    assert rep_a.top_matches[0].residual_r > 0.95
+
+
+def test_dna_frozen_guard_parent_mismatch_and_gemma_bottleneck(tmp_path) -> None:
+    from weight_mri.dna import dna_hf, load_dna_atlas, spectral_audit_hf
+
+    atlas = load_dna_atlas()
+    words = atlas.words[:220]
+    vocab = {f"\u0120{w}": i for i, w in enumerate(words)}
+    torch.manual_seed(77)
+    E_base = torch.randn(230, 64, dtype=torch.float32) * 0.05
+    fn_ok = torch.ones(64, dtype=torch.bfloat16)
+
+    base_dir = tmp_path / "base"
+    _make_synthetic_ckpt_dir(
+        base_dir,
+        {"lm_head.weight": E_base.to(torch.bfloat16), "model.norm.weight": fn_ok},
+        {"model_type": "qwen2"},
+        vocab_json=vocab,
+    )
+
+    # 1. Frozen lm_head (merged LoRA with untouched embeddings) -> LM_HEAD_FROZEN
+    frozen_dir = tmp_path / "frozen"
+    _make_synthetic_ckpt_dir(
+        frozen_dir,
+        {"lm_head.weight": E_base.to(torch.bfloat16), "model.norm.weight": fn_ok},
+        {"model_type": "qwen2"},
+        vocab_json=vocab,
+    )
+    rep_f = dna_hf(frozen_dir, base_dir)
+    assert rep_f.status == "LM_HEAD_FROZEN"
+    assert rep_f.top_matches == []
+    assert "LM_HEAD_FROZEN" in rep_f.tags
+
+    # 2. Negative Base->Instruct drift at small rel_lm -> POSSIBLE_BASE_INST_PARENT_MISMATCH
+    bi = atlas.base_instruct_1d[:220].astype(np.float64)
+    bi = bi / (float(bi.std()) + 1e-8)
+    sc_mm = np.ones(230, dtype=np.float64)
+    sc_mm[:220] = np.exp(-0.025 * bi)
+    E_mm = (E_base * torch.from_numpy(sc_mm).float().unsqueeze(1)).to(torch.bfloat16)
+    mm_dir = tmp_path / "mismatch"
+    _make_synthetic_ckpt_dir(
+        mm_dir,
+        {"lm_head.weight": E_mm, "model.norm.weight": fn_ok},
+        {"model_type": "llama"},
+        vocab_json=vocab,
+    )
+    rep_mm = dna_hf(mm_dir, base_dir)
+    assert rep_mm.status == "OK"
+    assert rep_mm.possible_parent_mismatch is True
+    assert "POSSIBLE_BASE_INST_PARENT_MISMATCH" in rep_mm.tags
+
+    # 3. Gemma-4-style final_norm super-outlier bottleneck (600x on 2 channels) -> FINAL_NORM_BOTTLENECK
+    # Also include layers.0.input_layernorm.weight to prove _find_key never grabs a layer norm instead of final_norm!
+    fn_gemma = torch.ones(64, dtype=torch.float32) * 10.0
+    fn_gemma[0] = 600.0
+    fn_gemma[1] = 580.0
+    gemma_dir = tmp_path / "gemma4"
+    _make_synthetic_ckpt_dir(
+        gemma_dir,
+        {
+            "model.language_model.embed_tokens.weight": E_base.to(torch.bfloat16),
+            "model.language_model.layers.0.input_layernorm.weight": torch.ones(64, dtype=torch.bfloat16),
+            "model.language_model.norm.weight": fn_gemma.to(torch.bfloat16),
+        },
+        {"model_type": "gemma4"},
+        vocab_json=vocab,
+    )
+    rep_g = spectral_audit_hf(gemma_dir)
+    assert rep_g.status == "SPECTRAL_ONLY"
+    assert rep_g.tied is True
+    assert rep_g.spectral is not None
+    assert rep_g.spectral.final_norm_key == "model.language_model.norm.weight"
+    assert rep_g.spectral.bottleneck_flagged is True
+    assert (rep_g.spectral.collapse_factor or 0.0) >= 3.0
+    assert "FINAL_NORM_BOTTLENECK" in rep_g.tags
+
+    # Verify remote _find_key exact-priority prevents suffix fallback to layers.0.input_layernorm.weight
+    from weight_mri.dna import FINAL_NORM_CANDIDATES, _find_key
+    from weight_mri.remote import RemoteSafetensorsIndex
+
+    fake_remote = RemoteSafetensorsIndex(
+        repo_id="google/gemma-4-31B-it",
+        revision="main",
+        prefix="",
+        is_sharded=True,
+        weight_map={
+            "model.language_model.layers.0.input_layernorm.weight": "shard0.safetensors",
+            "model.language_model.norm.weight": "shard1.safetensors",
+        },
+    )
+    assert _find_key(fake_remote, FINAL_NORM_CANDIDATES, disallow_substrs=(".layers.", "vision", "audio")) == (
+        "model.language_model.norm.weight"
+    )
+
+    # 4. Qwen4 Hyper-Connections mismatched final_norm length (256 != 64) -> graceful skip, no crash
+    q4_dir = tmp_path / "qwen4_hc"
+    _make_synthetic_ckpt_dir(
+        q4_dir,
+        {"lm_head.weight": E_base.to(torch.bfloat16), "model.norm.weight": torch.ones(256, dtype=torch.bfloat16)},
+        {"model_type": "qwen4"},
+        vocab_json=vocab,
+    )
+    rep_q4 = spectral_audit_hf(q4_dir)
+    assert rep_q4.spectral is not None
+    assert rep_q4.spectral.eff_eff_dim is None
+    assert rep_q4.spectral.bottleneck_flagged is False
+
+
+def test_dna_hf_cli_json_and_bottleneck_exit_code(tmp_path, monkeypatch, capsys) -> None:
+    import sys
+    import pytest
+    from weight_mri.cli import main as cli_main
+    from weight_mri.dna import load_dna_atlas
+
+    atlas = load_dna_atlas()
+    words = atlas.words[:200]
+    vocab = {f"\u0120{w}": i for i, w in enumerate(words)}
+    torch.manual_seed(11)
+    E_base = torch.randn(210, 64, dtype=torch.float32) * 0.05
+    fn_spike = torch.ones(64, dtype=torch.float32) * 8.0
+    fn_spike[0] = 550.0
+
+    ckpt = tmp_path / "gemma_spike"
+    _make_synthetic_ckpt_dir(
+        ckpt,
+        {"model.embed_tokens.weight": E_base.to(torch.bfloat16), "model.norm.weight": fn_spike.to(torch.bfloat16)},
+        {"model_type": "gemma4"},
+        vocab_json=vocab,
+    )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["weight-mri", "dna-hf", str(ckpt), "--spectral-only", "--fail-on-bottleneck", "--json"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli_main()
+    assert exc.value.code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "SPECTRAL_ONLY"
+    assert payload["spectral"]["bottleneck_flagged"] is True
+
+
+def test_dna_p0_p1_regressions(tmp_path, monkeypatch, capsys) -> None:
+    import sys
+    import pytest
+    from weight_mri.cli import main as cli_main
+    from weight_mri.dna import (
+        DnaSignature,
+        _signature_to_report,
+        dna_hf,
+        load_dna_atlas,
+        spectral_audit_hf,
+    )
+
+    atlas = load_dna_atlas()
+
+    # 1. Verdict invariance across --top 1 vs --top 10 when target is a single-ref self in atlas (Sonnet-Q3-8B)
+    sonnet_idx = next(i for i, r in enumerate(atlas.references) if r.name == "Sonnet-Q3-8B")
+    sonnet_ref = atlas.references[sonnet_idx]
+    sig_sonnet = DnaSignature(
+        target=sonnet_ref.repo,
+        base=sonnet_ref.base_repo,
+        status="OK",
+        rel_lm_pct=sonnet_ref.rel_lm_pct,
+        unembed_key="lm_head.weight",
+        tied=False,
+        used_raw_fallback=False,
+        base_instruct_r=0.2,
+        possible_parent_mismatch=False,
+        words=atlas.words,
+        atlas_indices=np.arange(len(atlas.words), dtype=np.int64),
+        norm_shift_raw=atlas.signatures[sonnet_idx].astype(np.float64),
+        norm_shift_resid=atlas.signatures[sonnet_idx].astype(np.float64),
+        angular_drift=np.ones(len(atlas.words), dtype=np.float64),
+    )
+    rep_top1 = _signature_to_report(sig_sonnet, atlas, top_k=1, exclude_self=False)
+    rep_top10 = _signature_to_report(sig_sonnet, atlas, top_k=10, exclude_self=False)
+    assert rep_top1.tags == rep_top10.tags
+    assert "DISTINCT_OR_UNCATALOGUED_DNA" in rep_top1.tags
+    assert all(f.group != "Claude-Sonnet" for f in rep_top1.family_scores)
+
+    # 2. Post-filter MIN_OVERLAP_WORDS recheck on truncated tensor (vocab has 200 words, tensor has only 50 rows)
+    words = atlas.words[:200]
+    vocab_200 = {f"\u0120{w}": i for i, w in enumerate(words)}
+    torch.manual_seed(3)
+    E_short = torch.randn(50, 64, dtype=torch.float32) * 0.05
+    short_base = tmp_path / "short_base"
+    short_tgt = tmp_path / "short_tgt"
+    _make_synthetic_ckpt_dir(short_base, {"lm_head.weight": E_short.to(torch.bfloat16)}, {"model_type": "qwen2"}, vocab_json=vocab_200)
+    _make_synthetic_ckpt_dir(short_tgt, {"lm_head.weight": (E_short * 1.1).to(torch.bfloat16)}, {"model_type": "qwen2"}, vocab_json=vocab_200)
+    rep_short = dna_hf(short_tgt, short_base)
+    assert rep_short.status == "LOW_OVERLAP"
+    assert rep_short.n_overlap_words == 50
+
+    # 3. Explicit max_vocab_id is honored strictly (no silent 35,000 override)
+    vocab_high = {f"\u0120{w}": 16000 + i for i, w in enumerate(words)}
+    hi_base = tmp_path / "hi_base"
+    hi_tgt = tmp_path / "hi_tgt"
+    _make_synthetic_ckpt_dir(hi_base, {"lm_head.weight": E_short.to(torch.bfloat16)}, {"model_type": "qwen2"}, vocab_json=vocab_high)
+    _make_synthetic_ckpt_dir(hi_tgt, {"lm_head.weight": E_short.to(torch.bfloat16)}, {"model_type": "qwen2"}, vocab_json=vocab_high)
+    rep_cap = dna_hf(hi_tgt, hi_base, max_vocab_id=15000)
+    assert rep_cap.status == "LOW_OVERLAP"
+    assert rep_cap.n_overlap_words == 0
+
+    # 4. Symmetric raw fallback when ONLY target has final_norm (base lacks final_norm)
+    E_full = torch.randn(210, 64, dtype=torch.float32) * 0.05
+    r1_idx = next(i for i, r in enumerate(atlas.references) if r.name == "R1-Llama-8B")
+    r1_200 = atlas.signatures[r1_idx, :200].astype(np.float64)
+    sc_r1 = np.ones(210, dtype=np.float64)
+    sc_r1[:200] = np.exp(0.8 * r1_200)
+    E_r1 = (E_full * torch.from_numpy(sc_r1).float().unsqueeze(1)).to(torch.bfloat16)
+    asym_base = tmp_path / "asym_base"
+    asym_tgt = tmp_path / "asym_tgt"
+    _make_synthetic_ckpt_dir(asym_base, {"lm_head.weight": E_full.to(torch.bfloat16)}, {"model_type": "llama"}, vocab_json=vocab_200)
+    _make_synthetic_ckpt_dir(
+        asym_tgt,
+        {"lm_head.weight": E_r1, "model.norm.weight": torch.linspace(0.5, 5.0, 64, dtype=torch.bfloat16)},
+        {"model_type": "llama"},
+        vocab_json=vocab_200,
+    )
+    rep_asym = dna_hf(asym_tgt, asym_base)
+    assert rep_asym.status == "OK"
+    assert rep_asym.used_raw_fallback is True
+    assert rep_asym.top_matches[0].group == "R1-Official"
+    assert rep_asym.top_matches[0].residual_r > 0.95
+
+    # 5. Pure scalar scaling of lm_head -> INSUFFICIENT_SIGNAL (no bogus words or matches)
+    sc_base = tmp_path / "sc_base"
+    sc_tgt = tmp_path / "sc_tgt"
+    _make_synthetic_ckpt_dir(
+        sc_base,
+        {"lm_head.weight": E_full.to(torch.float32), "model.norm.weight": torch.ones(64)},
+        {"model_type": "qwen2"},
+        vocab_json=vocab_200,
+    )
+    _make_synthetic_ckpt_dir(
+        sc_tgt,
+        {"lm_head.weight": (E_full * 1.5).to(torch.float32), "model.norm.weight": torch.ones(64)},
+        {"model_type": "qwen2"},
+        vocab_json=vocab_200,
+    )
+    rep_const = dna_hf(sc_tgt, sc_base)
+    assert rep_const.status == "INSUFFICIENT_SIGNAL"
+    assert rep_const.top_matches == []
+    assert rep_const.top_boosted_words == []
+
+    # 6. Tokenizer-free spectral audit & missing final_norm explicitly distinguished
+    notok_dir = tmp_path / "notok"
+    _make_synthetic_ckpt_dir(notok_dir, {"lm_head.weight": E_full.to(torch.bfloat16)}, {"model_type": "qwen2"})
+    rep_nt = spectral_audit_hf(notok_dir)
+    assert rep_nt.spectral is not None
+    assert rep_nt.spectral.sampling_mode == "raw_prefix_rows"
+    assert rep_nt.spectral.final_norm_status == "missing"
+    assert rep_nt.n_overlap_words == 0
+    assert "FINAL_NORM_MISSING" in rep_nt.tags
+
+    # 7. CLI --vs honors --fail-on-bottleneck and rejects contradictory --spectral-only
+    fn_spike = torch.ones(64, dtype=torch.float32) * 8.0
+    fn_spike[0] = 550.0
+    spike_tgt = tmp_path / "spike_tgt"
+    _make_synthetic_ckpt_dir(
+        spike_tgt,
+        {"lm_head.weight": E_r1, "model.norm.weight": fn_spike.to(torch.bfloat16)},
+        {"model_type": "gemma4"},
+        vocab_json=vocab_200,
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "weight-mri", "dna-hf", str(asym_tgt), "--base", str(asym_base),
+            "--vs", str(spike_tgt), "--vs-base", str(sc_base),
+            "--fail-on-bottleneck", "--json",
+        ],
+    )
+    with pytest.raises(SystemExit) as exc_vs:
+        cli_main()
+    assert exc_vs.value.code == 2
+    vs_payload = json.loads(capsys.readouterr().out)
+    assert vs_payload["report_b"]["spectral"]["bottleneck_flagged"] is True
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["weight-mri", "dna-hf", str(asym_tgt), "--vs", str(spike_tgt), "--spectral-only"],
+    )
+    with pytest.raises(SystemExit):
+        cli_main()
+
+
+def test_http_range_validation_and_truncation(monkeypatch) -> None:
+    import urllib.request
+    import pytest
+    from weight_mri.remote import http_range
+
+    # 1. Server ignores Range (returns 200 OK) -> MUST fail before reading body
+    read_called = False
+
+    class _FakeResp200:
+        status = 200
+        headers = {"Content-Length": "999999999"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n=-1):
+            nonlocal read_called
+            read_called = True
+            return b"x" * 16
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=120: _FakeResp200())
+    with pytest.raises(RuntimeError, match="206 Partial Content"):
+        http_range("https://example.invalid/model.safetensors", 0, 15, retries=0)
+    assert read_called is False
+
+    # 2. Truncated 206 response -> raises OSError explicitly
+    class _FakeRespTrunc:
+        status = 206
+        headers = {"Content-Range": "bytes 0-9/100"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n=-1):
+            return b"12345"
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=120: _FakeRespTrunc())
+    with pytest.raises(OSError, match="Truncated"):
+        http_range("https://example.invalid/model.safetensors", 0, 9, retries=0)
+
+    # 3. Valid 206 response with shorter-than-requested EOF Content-Range succeeds cleanly
+    class _FakeRespEOF:
+        status = 206
+        headers = {"Content-Range": "bytes 0-4/5"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n=-1):
+            return b"hello"
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=120: _FakeRespEOF())
+    assert http_range("https://example.invalid/tiny.gguf", 0, 99, retries=0) == b"hello"

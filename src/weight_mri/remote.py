@@ -95,7 +95,7 @@ SUPPORTED_GGUF_TYPES: frozenset[int] = frozenset(_GGUF_BLOCK_SPEC.keys())
 
 
 def _hf_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
-    headers = {"User-Agent": "weight-mri/0.3"}
+    headers = {"User-Agent": "weight-mri/0.4"}
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -126,9 +126,65 @@ def http_get(url: str, timeout: int = 60) -> bytes:
     return _urlopen_with_retry(req, timeout=timeout)
 
 
-def http_range(url: str, start: int, end: int, timeout: int = 120) -> bytes:
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+
+
+def http_range(url: str, start: int, end: int, timeout: int = 120, retries: int = 2) -> bytes:
+    if start < 0 or end < start:
+        raise ValueError(f"Invalid HTTP byte range: start={start}, end={end}")
+    max_expected = end - start + 1
     req = urllib.request.Request(url, headers=_hf_headers({"Range": f"bytes={start}-{end}"}))
-    return _urlopen_with_retry(req, timeout=timeout)
+    last_err: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                if status != 206:
+                    raise RuntimeError(
+                        f"Server ignored HTTP Range request (status={status}, expected 206 Partial Content) for {url}"
+                    )
+
+                headers = getattr(resp, "headers", None)
+                cr = headers.get("Content-Range") if headers is not None else None
+                expected_len = max_expected
+                if cr:
+                    m = _CONTENT_RANGE_RE.match(cr.strip())
+                    if not m:
+                        raise RuntimeError(f"Malformed Content-Range header {cr!r} for {url}")
+                    r_start, r_end = int(m.group(1)), int(m.group(2))
+                    if r_start != start or r_end < r_start or r_end > end:
+                        raise RuntimeError(
+                            f"Unexpected Content-Range {cr!r} for requested bytes={start}-{end} on {url}"
+                        )
+                    expected_len = r_end - r_start + 1
+                elif headers is not None and headers.get("Content-Length") is not None:
+                    cl = int(headers["Content-Length"])
+                    if cl <= 0 or cl > max_expected:
+                        raise RuntimeError(
+                            f"Unexpected Content-Length={cl} (requested <= {max_expected}) on {url}"
+                        )
+                    expected_len = cl
+
+                data = resp.read(expected_len + 1)
+                if len(data) > expected_len:
+                    raise RuntimeError(
+                        f"HTTP Range response exceeded declared length ({len(data)} > {expected_len}) for {url}"
+                    )
+                if len(data) < expected_len:
+                    raise OSError(
+                        f"Truncated HTTP Range response: received {len(data)} of {expected_len} bytes for {url}"
+                    )
+                return data
+        except (TimeoutError, urllib.error.URLError, OSError) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500:
+                raise
+            last_err = exc
+            if attempt < retries:
+                time.sleep(1.0 * (attempt + 1))
+    assert last_err is not None
+    raise last_err
 
 
 def parse_safetensors_header_bytes(header_bytes: bytes) -> dict[str, Any]:
@@ -851,6 +907,58 @@ def stream_hf_embed_row(
     return row
 
 
+def _fetch_safetensors_rows(
+    idx: RemoteSafetensorsIndex,
+    base_url: str,
+    actual_key: str,
+    n_rows: int,
+    timeout: int = 120,
+) -> tuple[torch.Tensor, str, int]:
+    shard = idx.weight_map[actual_key]
+    hdr, data_start = _get_shard_header(idx, base_url, shard)
+    info = hdr[actual_key]
+    dtype_name = info["dtype"]
+    elem_bytes = 4 if dtype_name == "U32" else _ST_DTYPES[dtype_name][1]
+    total_rows, n_cols = info["shape"]
+    take = min(max(int(n_rows), 1), int(total_rows))
+    start = data_start + info["data_offsets"][0]
+    nbytes = take * n_cols * elem_bytes
+    raw = http_range(f"{base_url}/{shard}", start, start + nbytes - 1, timeout=timeout)
+    return decode_safetensors_tensor(raw, dtype_name, [take, n_cols]), dtype_name, len(raw)
+
+
+def stream_hf_embed_rows(
+    repo_id: str,
+    n_rows: int,
+    key: str = "lm_head.weight",
+    revision: str = "main",
+    prefix: str = "",
+    index: RemoteSafetensorsIndex | None = None,
+    timeout: int = 120,
+) -> tuple[torch.Tensor, float]:
+    """Stream the first ``n_rows`` contiguous rows of a 2D HF safetensors/MLX tensor into RAM.
+
+    Returns ``(tensor_float32, mb_streamed)``.
+    """
+    idx = index or open_hf_safetensors(repo_id, revision=revision, prefix=prefix)
+    base_url = f"https://huggingface.co/{repo_id}/resolve/{revision}"
+    actual = _resolve_key(idx, key)
+    if actual is None:
+        raise KeyError(f"Embedding tensor {key!r} not found in {repo_id}")
+
+    rows, dtype_name, total_bytes = _fetch_safetensors_rows(idx, base_url, actual, n_rows, timeout=timeout)
+    if dtype_name == "U32" and actual.endswith(".weight"):
+        base = actual[:-7]
+        sk, bk = f"{base}.scales", f"{base}.biases"
+        if sk in idx.weight_map and bk in idx.weight_map:
+            mlx_bits, mlx_gs = _mlx_quant_params(idx.config)
+            sc, _, nb_s = _fetch_safetensors_rows(idx, base_url, sk, n_rows, timeout=timeout)
+            bi, _, nb_b = _fetch_safetensors_rows(idx, base_url, bk, n_rows, timeout=timeout)
+            total_bytes += nb_s + nb_b
+            rows = dequantize_mlx_affine(rows, sc, bi, bits=mlx_bits, group_size=mlx_gs)
+    return rows.float(), total_bytes / (1024 * 1024)
+
+
 def select_default_scan_keys(
     tensor_names: list[str],
     n_o_proj: int = 2,
@@ -1075,6 +1183,31 @@ class LocalSafetensorsStore:
                 bits, gs = _mlx_quant_params(self.config)
                 row = dequantize_mlx_affine(row, sc, bi, bits=bits, group_size=gs)
         return row.float()
+
+    def read_tensor_rows(self, key: str, n_rows: int) -> torch.Tensor:
+        """Read the first ``n_rows`` rows of a 2D tensor directly from a local shard (unpacked if MLX)."""
+        from safetensors import safe_open
+
+        if key not in self.weight_map:
+            raise KeyError(f"Tensor {key!r} not found in local store {self.root}")
+        shard_path = self.weight_map[key]
+        with safe_open(str(shard_path), framework="pt", device="cpu") as f:
+            sl = f.get_slice(key)
+            total_rows = int(sl.get_shape()[0])
+            take = min(max(int(n_rows), 1), total_rows)
+            rows = sl[:take].detach().cpu()
+
+        if not rows.is_floating_point() and key.endswith(".weight"):
+            base = key[:-7]
+            sk, bk = f"{base}.scales", f"{base}.biases"
+            if sk in self.weight_map and bk in self.weight_map:
+                with safe_open(str(self.weight_map[sk]), framework="pt", device="cpu") as fs:
+                    sc = fs.get_slice(sk)[:take].detach().cpu()
+                with safe_open(str(self.weight_map[bk]), framework="pt", device="cpu") as fb:
+                    bi = fb.get_slice(bk)[:take].detach().cpu()
+                bits, gs = _mlx_quant_params(self.config)
+                rows = dequantize_mlx_affine(rows, sc, bi, bits=bits, group_size=gs)
+        return rows.float()
 
     def load_tensors(self, keys: list[str] | None = None, unpack_mlx: bool = True) -> dict[str, torch.Tensor]:
         from safetensors import safe_open

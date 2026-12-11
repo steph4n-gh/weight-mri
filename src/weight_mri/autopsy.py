@@ -1407,7 +1407,10 @@ def autopsy_hf(
                 )
 
     if not tags and surgery_sig.o_proj_rel_pct < 0.01 and norm_verdict.startswith("EXACT_BASE_MATCH"):
-        tags.append("IDENTICAL_WEIGHTS")
+        lm_note = " + lm_head" if lm_audit.status != "SKIPPED" else ""
+        tags.append(
+            f"NO_CHANGE_IN_SAMPLED_TENSORS({len(depth_profile)} o_proj + norms{lm_note}; MLP unsampled)"
+        )
 
     # --- Stage 7 (Optional): Zero-Inference Attention Head Map & Weight-Space Logit Lens ---
     head_bottleneck: HeadBottleneckResult | None = None
@@ -1415,7 +1418,7 @@ def autopsy_hf(
     if decode:
         if U_peak is None or Vt_peak is None or surgery_sig.o_proj_rel_pct < 0.2 or e8_peak < 0.40:
             reason = (
-                "weights are effectively identical"
+                "no significant change in sampled o_proj tensors (rel < 0.2%; MLP projections not sampled)"
                 if surgery_sig.o_proj_rel_pct < 0.2
                 else f"edit is diffuse/high-rank (top8_e={e8_peak * 100:.1f}% < 40%); no directional cut to decode"
             )

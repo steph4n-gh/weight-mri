@@ -1,6 +1,6 @@
-"""Weight MRI: zero-data weight scanner, remote HF auditor, static model autopsier, blind surgical healer, and 64-bit signer.
+"""Weight MRI: zero-data weight scanner, remote HF auditor, static model autopsier, Training-DNA fingerprinter, blind surgical healer, and 64-bit signer.
 
-Core modules (``autopsy``, ``heal``, ``watermark``, ``remote``) load eagerly with zero optional dependencies.
+Core modules (``autopsy``, ``dna``, ``heal``, ``watermark``, ``remote``) load eagerly with zero optional dependencies.
 Optional Theta MRI and evaluation modules (``scanner``, ``detector``, ``pasteurize``, ``threats``)
 are lazily imported via PEP 562 ``__getattr__`` so lightweight installs (without ``wsl-theta`` or
 ``torchvision``) stay fast and dependency-free.
@@ -24,6 +24,27 @@ from .autopsy import (
     decode_subspace_semantics,
     load_vocab_lookup,
     resolve_probe_token,
+)
+from .dna import (
+    DnaAtlas,
+    DnaAtlasMatch,
+    DnaAtlasReference,
+    DnaCompareReport,
+    DnaFamilyScore,
+    DnaReport,
+    DnaSignature,
+    SpectralGeometry,
+    build_word_id_map,
+    canonical_word,
+    compute_spectral_geometry,
+    dna_compare_hf,
+    dna_hf,
+    extract_dna_signature,
+    load_dna_atlas,
+    project_out_basis,
+    safe_pearson_r,
+    score_against_atlas,
+    spectral_audit_hf,
 )
 from .heal import (
     HealReport,
@@ -63,6 +84,7 @@ from .remote import (
     select_default_gguf_scan_keys,
     select_default_scan_keys,
     stream_hf_embed_row,
+    stream_hf_embed_rows,
     stream_hf_tensors,
 )
 from .watermark import (
@@ -133,6 +155,13 @@ def __dir__() -> list[str]:
 __all__ = [
     "AutopsyReport",
     "DepthProbeRecord",
+    "DnaAtlas",
+    "DnaAtlasMatch",
+    "DnaAtlasReference",
+    "DnaCompareReport",
+    "DnaFamilyScore",
+    "DnaReport",
+    "DnaSignature",
     "GGML_TYPE_NAMES",
     "HeadBottleneckResult",
     "HealReport",
@@ -150,6 +179,7 @@ __all__ = [
     "SEMANTIC_TOKEN_CLUSTERS",
     "SUPPORTED_GGUF_TYPES",
     "SignReport",
+    "SpectralGeometry",
     "SurgerySignature",
     "ThreatArtifact",
     "TokenScanRecord",
@@ -161,8 +191,11 @@ __all__ = [
     "apply_trigger",
     "autopsy_hf",
     "block_uniqueness_stats",
+    "build_word_id_map",
+    "canonical_word",
     "canonicalize_o_proj_key",
     "compare_tensors_forensics",
+    "compute_spectral_geometry",
     "decode_gguf_q4_0",
     "decode_gguf_q4_k",
     "decode_gguf_q5_k",
@@ -173,8 +206,11 @@ __all__ = [
     "dequantize_mlx_state_dict",
     "derive_owner_bits",
     "derive_tensor_seed",
+    "dna_compare_hf",
+    "dna_hf",
     "evaluate_binary_alarm",
     "evaluate_model",
+    "extract_dna_signature",
     "extract_layer_features",
     "fetch_gguf_tensor_remote",
     "full_pasteurize",
@@ -192,6 +228,7 @@ __all__ = [
     "is_mlx_quantized_keys",
     "latent_inpaint_state_dict",
     "latent_purify_pasteurize",
+    "load_dna_atlas",
     "load_vocab_lookup",
     "make_cifar10_resnet18",
     "open_hf_safetensors",
@@ -200,11 +237,14 @@ __all__ = [
     "parse_gguf_local",
     "parse_gguf_remote",
     "pick_default_gguf_file",
+    "project_out_basis",
     "raw_gaussian_noise_baseline",
     "read_gguf_tensor_local",
     "recalibrate_bn",
     "require_theta",
     "resolve_probe_token",
+    "safe_pearson_r",
+    "score_against_atlas",
     "score_reference_free",
     "select_default_gguf_scan_keys",
     "select_default_scan_keys",
@@ -212,7 +252,9 @@ __all__ = [
     "select_heal_candidate_keys",
     "sign_checkpoint",
     "sign_tensor",
+    "spectral_audit_hf",
     "stream_hf_embed_row",
+    "stream_hf_embed_rows",
     "stream_hf_tensors",
     "surgical_pasteurize",
     "verify_hf",

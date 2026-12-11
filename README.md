@@ -1,9 +1,18 @@
 <div align="center">
 <h1>Weight MRI</h1>
 
-**Inspect, autopsy, heal, and cryptographically sign neural network weights without running or downloading them. Zero-data weight MRI scanner, remote Hugging Face autopsier & zero-inference concept decoder (.safetensors, GGUF, MLX), blind surgical healer, and 64-bit weight signer.**
+**Inspect, autopsy, fingerprint, repair, and watermark neural network weights without running inference or downloading full checkpoints.**
 
-Built on [Weight Space Labs' Theta](https://github.com/weightspacelabs/theta) (`theta-200M`). Inspect `.safetensors`, **MLX 2/4/8-bit**, and **GGUF (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `BF16`, Ollama blobs)** up to 80B+ parameters via HTTP Range streaming (zero bytes of model shards saved to disk), reverse-engineer how checkpoints were modified down to exact algebraic edit type, attention head bottleneck, and erased semantic concept (`autopsy-hf --decode`), detect norm-matched backdoors and baked 4-bit QLoRA noise without prompts or forward passes, blindly repair over-ablated checkpoints (`heal` / `heal-hf`), and embed 4-bit/2-bit/merge-proof 64-bit owner signatures (`sign` / `verify` / `verify-hf`).
+Remote, inference-free inspection of selected weight tensors over HTTP Range (no full checkpoint download; streamed payloads are typically `10–500 MB`, with higher peak RAM during float32 conversion and SVD) across `.safetensors`, **MLX 2/4/8-bit**, and **GGUF (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `BF16`, Ollama blobs)** up to 80B+ parameters. Built with [Weight Space Labs' Theta](https://github.com/weightspacelabs/theta) (`theta-200M`, optional extra `[mri]`).
+
+| Command | Primary question |
+|---|---|
+| `scan` / `scan-hf` | Does this checkpoint look statistically unusual without a parent? *(requires `[mri]`)* |
+| `compare-hf` | Which candidate parent best explains these sampled weights? |
+| `autopsy-hf` | Where and how did sampled attention/norm/head weights change relative to a parent? |
+| `dna-hf` | Which reference training signatures resemble this lexical norm shift? *(experimental)* |
+| `heal` / `heal-hf` | Are there dense rank-1 over-ablation scars worth investigating for repair? |
+| `sign` / `verify` / `verify-hf` | Is the expected embedded 64-bit owner watermark present? |
 
 <br/>
 
@@ -28,7 +37,7 @@ Theta is a conditional variational autoencoder (cVAE) pretrained on 50,000 real 
 Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/). Tested on Apple Silicon (`mps`) and CUDA.
 
 ```bash
-# Lightweight core install (autopsy-hf, compare-hf, heal, heal-hf, sign, verify, verify-hf — zero wsl-theta required)
+# Lightweight core install (autopsy-hf, dna-hf, compare-hf, heal, heal-hf, sign, verify, verify-hf — zero wsl-theta required)
 uv sync
 
 # Add Theta Weight MRI extra (enables scan, scan-hf, fit-atlas, pasteurize, heal --mode theta-svd)
@@ -109,6 +118,26 @@ uv run weight-mri autopsy-hf Liontix/Qwen3-8B-Gemini-2.5-Pro-Distill \
   --ref Qwen/Qwen3-8B --decode --fail-on-issue
 ```
 
+### Cross-architecture lexical-shift DNA & spectral audit (`dna-hf`, experimental)
+
+Measure lexical-shift similarity consistent with shared training corpus/teacher influences across different model families, hidden dimensions, parameter counts, and tokenizers (`Llama`, `Qwen`, `Mistral Tekken`, `Gemma`, `Phi`, `OLMo`) — streaming only the needed prefix of `lm_head` / tied `embed_tokens` via HTTP Range (**no full checkpoint download, 0 prompts, 0 optional dependencies**). `dna-hf` projects out a bundled 3-lab (`Meta Llama-3.1`, averaged `Qwen2.5-7B/14B/32B`, `Mistral-Small-24B`) `Base → Instruct` subspace, auto-skips frozen-`lm_head` merged LoRAs (`rel_lm < 0.01%`) and negligible-variance shifts (`INSUFFICIENT_SIGNAL`), and audits `raw embed_tokens` vs. `embed_tokens × final_norm` static spectral concentration:
+
+```bash
+# 1. Rank unseen 32B or 70B distills against the bundled 27-model DNA Atlas (no full download)
+uv run weight-mri dna-hf deepseek-ai/DeepSeek-R1-Distill-Qwen-32B --base Qwen/Qwen2.5-32B
+uv run weight-mri dna-hf deepseek-ai/DeepSeek-R1-Distill-Llama-70B --base unsloth/Llama-3.3-70B-Instruct
+
+# 2. Head-to-head cross-architecture lexical comparison (Meta Llama-3.1 8B vs. Mistral-Small 24B Tekken)
+uv run weight-mri dna-hf NousResearch/DeepHermes-3-Llama-3-8B-Preview --base NousResearch/Meta-Llama-3.1-8B \
+  --vs NousResearch/DeepHermes-3-Mistral-24B-Preview --vs-base mistralai/Mistral-Small-24B-Base-2501
+
+# 3. Auto-detect frozen-lm_head merged LoRAs (safely reports LM_HEAD_FROZEN instead of fake correlations)
+uv run weight-mri dna-hf Jackrong/Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled --base Qwen/Qwen3.5-27B
+
+# 4. Zero-parent static spectral audit (no --base needed; flags high-outlier final_norm bottlenecks such as Gemma-3/4)
+uv run weight-mri dna-hf google/gemma-4-31B-it --spectral-only --fail-on-bottleneck
+```
+
 ### Zero-data blind brain surgery (`heal-hf` and `heal`)
 
 Repair over-ablated (over-uncensored) or over-fused checkpoints without the base model or a single prompt. `heal` pairs a leading spectral spike test (`σ₀/σ₁`) with a left-singular-vector participation-ratio density gate (`--min-u0-pr 0.05`) so sparse residual-sink channels in clean models (Gemma-2/3, OLMo-2, Mixtral, Phi-3.5) are skipped automatically while dense over-ablation scars are resected cleanly.
@@ -164,6 +193,37 @@ Streaming `L16.o_proj` and `L16.v_proj` directly over HTTP Range (`~11` to `12 M
 | BF16 `NousResearch/Meta-Llama-3-8B-Instruct` (Llama 3.0) | 64.61 | 67.72 | 52.15 | 0.7032 |
 | BF16 `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated` | 64.52 | 67.61 | 52.15 | 0.7032 |
 | GGUF `Q4_K_M` `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF` (`12.3 MB`) | 64.51 | 67.60 | 52.17 | 0.7034 |
+
+---
+
+## Cross-architecture lexical-shift DNA & Gemma-4 static spectral audit (`v0.4.0`)
+
+![Weight MRI v0.4.0: Cross-Architecture Training-DNA Matrix (27 Full-Weight Models, 4 Architectures) & Gemma-4 Bottleneck](assets/v04_dna_forensics.png)
+
+* **Cross-architecture lexical-shift similarity (`dna-hf`, experimental, no full checkpoint download):** Streaming the needed prefix (default `<= 15k` rows) of `lm_head` or tied `embed_tokens` via HTTP Range measures signed log-norm shifts $\log(\|E_{\text{child}}[w]\| / \|E_{\text{base}}[w]\|)$ across `3,243` space-prefixed ASCII alphabetic tokens (`len >= 3`, including common words plus short stems/contractions such as `isn` or `Acc`) shared across Llama-3, Qwen2.5/3, and Mistral Tekken, dynamically intersecting any target tokenizer.
+  * **3-lab `Base → Instruct` subspace projection & honest sensitivity analysis:** Official `Base → Instruct` unembedding shifts correlate across **Meta (`Llama-3.1-8B`), Alibaba (`Qwen2.5-7B/14B/32B`), and Mistral (`Mistral-Small-24B`)** at `r = +0.54 to +0.90`. Projecting out that 3-lab subspace cancels Base-vs-Instruct drift near-exactly for `Llama-3.1` and `Mistral-24B` (individual `Qwen2.5-7B/14B/32B` shifts retain `28%–33%` residual outside the averaged Qwen vector). Reproducible evaluation across our 27-reference atlas (`14` R1 positives vs. `9` Non-R1 negatives; `4` ambiguous QwQ/micro/May-2025 checkpoints excluded; run `uv run python scripts/build_dna_atlas.py --benchmark`):
+
+| Evaluation slice (14 R1 pos vs. 9 Non-R1 neg, 27 total refs) | Raw AUROC | Shipped 3-Lab 3D AUROC |
+|---|---:|---:|
+| Cross-size/arch anchor labels (treats Qwen2.5 1.5B/7B/14B separately) | `0.889` | **`0.968`** *(exp. 2D: `0.984`)* |
+| **Strict cross-family exclusion** (excludes *all* same-family `Qwen2.5` anchors) | **`0.881`** | `0.849` |
+| **Strict cross-family, non-official queries only** (`10` community R1 pos vs. `9` neg) | **`0.833`** | `0.789` |
+
+  * **RLVR / DPO persistence:** Running RLVR/GRPO or DPO after SFT barely perturbs `lm_head`, preserving the prior SFT lexical signature (`DeepScaleR-1.5B-RL ↔ R1-Qwen-1.5B = +0.9999`, `AceReason-7B-RL ↔ R1-Qwen-7B = +0.9993`, `Tulu-3-Full ↔ Tulu-3-SFT = +0.9997`), while a fresh SFT stage (`AceReason-1.1-7B`) shifts cleanly (`+0.64`).
+  * **Live remote `dna-hf` verification on unseen 32B/70B models & guards (no full download; MB = streamed tensor payload, peak RAM is higher during float32/SVD):**
+
+| Target (`vs. base`) | Mode / Streamed | Automated `dna-hf` Result (0 prompts, no full download) |
+|---|---|---|
+| `deepseek-ai/DeepSeek-R1-Distill-Qwen-32B` *(unseen 65 GB)* | Atlas (`286 MB`) | **`STRONG_DNA_MATCH:R1-Official`** (`#1 R1-Qwen-14B +0.919`, `#2 R1-Llama-8B +0.700`, `#3 AceReason-7B-RL +0.685`; top 6/6 Official R1 / RL-on-R1) |
+| `deepseek-ai/DeepSeek-R1-Distill-Llama-70B` *(unseen 140 GB)* | Atlas (`468 MB`) | **`STRONG_DNA_MATCH:R1-Official`** (`#1 R1-Llama-8B +0.710`, **`#2 R1-Qwen-14B +0.701`** across Meta 70B ↔ Alibaba 14B; top 5/5 Official R1 / RL-on-R1) |
+| `NousResearch/DeepHermes-3-Llama-3-8B-Preview` ↔ `DeepHermes-3-Mistral-24B-Preview` | `--vs` (`527 MB`) | **Cross-arch twin (`+0.5758` residual, `+0.6405` raw, `+0.7152` angular)** across Meta `4096d` ↔ Mistral `5120d` Tekken; jointly boosted: `allows, isn, didn, trying` |
+| `NousResearch/Hermes-3-Llama-3.1-8B` *(vs. wrong `Llama-3.1-Instruct`)* | Atlas (`234 MB`) | Rescues raw `-0.46/-0.62` sign flip → **`#1 DeepHermes3-L8B (+0.639)`**, `Official R1 = -0.002`, auto-flags `POSSIBLE_BASE_INST_PARENT_MISMATCH` |
+| `NovaSky-AI/Sky-T1-32B-Preview` (`QwQ`, 32B) ↔ `bespokelabs/Bespoke-Stratos-7B` (`R1`, 7B) | Atlas cohort | **Mutual `#1` cross-size match (`+0.412` residual)** — reflects shared 17k Sky-T1 prompt pool across 7B vs. 32B and different teachers |
+| `simplescaling/s1.1-7B` (`1,000` samples) ↔ `GAIR/LIMO` (`817` samples, 32B) | Atlas cohort | **Mutual `#1` cross-size match (`+0.354` residual)** under `<1,000` training examples |
+| `Jackrong/Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled` (~60k DLs) | Atlas (`278 MB`) | **`LM_HEAD_FROZEN`** (`rel_lm = 0.0000%` — merged LoRA auto-skipped safely) |
+| `google/gemma-4-31B-it` *(zero-parent)* | `--spectral-only` (`153 MB`) | **`FINAL_NORM_BOTTLENECK`** — RAW `embed_tokens` `622.0D` (`19.5%`) → `× final_norm` **`41.9D` (`1.3%`, `14.8×` static concentration)** |
+
+* **Static `final_norm` spectral concentration in Gemma-3/4:** Across seven `Gemma-2/3/4` checkpoints (each indexed with its own tokenizer vocab, `3,023` shared tokens), raw `embed_tokens` maintains high effective dimensionality (`610D–1,005D`, `CKA = 0.72–0.82` vs. Meta `Llama-3.1`), while `model.language_model.norm.weight` exhibits **`510–604×` outlier channels** on `Gemma-3-12B` (`5.1×` reduction), `Gemma-4-12B` (`12.1×`, `1,005D → 83D`), `Gemma-4-26B-A4B` (`5.5×`, `697D → 127D`), and `Gemma-4-31B` (`14.8×`, `622D → 41.9D`) — absent on `Gemma-2-9B` and `Gemma-4-E4B` (`0.8×–1.0×`). *(This measures static weight-space spectral concentration of `embed_tokens × final_norm` and does not by itself establish functional impairment or model-wide representation collapse.)*
 
 ---
 
@@ -358,14 +418,15 @@ All three Weight Space Labs checkpoints work out of the box via `--theta` (add `
 * **LoRA full round-trip washout:** Across all three Theta sizes (`200M`, `1B`, `3B`), `lora_A` reconstructs cleanly (`cos ≈ 0.84` to `0.91`), while small zero-padded `lora_B` matrices wash out (`cos <= 0.26`), which is why surgical mode is required for LoRAs.
 * **Parent-diff vs. cold scanning:** When you already have the exact parent checkpoint and an attack edits only sparse rows, a direct `||w - w_parent||` diff spots it immediately. Theta's advantage is blind and atlas-calibrated scanning (when no trusted parent is available) plus zero-data surgical repair.
 * **Format coverage:** Native streaming decoders cover `BF16`, `F16`, `F32`, `F64`, MLX `2/4/8-bit`, and GGUF `F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K`. FP8 safetensors (`F8_E4M3`/`F8_E5M2`) and llama.cpp `IQ*` sub-quants are not decoded yet.
-* **Scope of `heal`, `sign`, and `autopsy-hf --decode`:** `heal --mode orth` specifically cancels rank-1 over-ablation scars (`α > 1`) and `heal --mode theta-svd` targets over-fused low-rank LoRAs; neither repairs full-rank catastrophic forgetting from bad pretraining. `sign` is a high-SNR provenance watermark that survives quantization, merging, DARE, pruning, and abliteration, not cryptographic DRM against an adversary willing to destroy model quality via heavy full-rank retraining or white-box key theft. `autopsy-hf --decode` requires a low-rank directional weight edit (`top8_e >= 40%`, cleanly skipping diffuse full-rank fine-tunes and quantization noise) and probes a curated static vocabulary bank plus optional `--tokens`, rather than running full-vocabulary text generation.
+* **Scope of `heal`, `sign`, `autopsy-hf --decode`, and `dna-hf`:** `heal --mode orth` specifically cancels rank-1 over-ablation scars (`α > 1`) and `heal --mode theta-svd` targets over-fused low-rank LoRAs; neither repairs full-rank catastrophic forgetting from bad pretraining. `sign` is a high-SNR provenance watermark that survives quantization, merging, DARE, pruning, and abliteration, not cryptographic DRM against an adversary willing to destroy model quality via heavy full-rank retraining or white-box key theft. `autopsy-hf --decode` requires a low-rank directional weight edit (`top8_e >= 40%`, cleanly skipping diffuse full-rank fine-tunes and quantization noise) and probes a curated static vocabulary bank plus optional `--tokens`, rather than running full-vocabulary text generation. `dna-hf` requires an unfrozen unembedding matrix (`lm_head` or tied `embed_tokens`; merged LoRAs with `rel_lm < 0.01%` are auto-flagged `LM_HEAD_FROZEN`), measures **training-corpus and teacher lexical DNA** rather than an unforgeable secret watermark (long-CoT teachers sharing similar reasoning vocabulary or identical prompt pools correlate accordingly), and has a micro-data floor under ~1,000 examples where models cluster with fellow micro-distills (`s1.1-7B ↔ LIMO-32B`) rather than 800k-sample distills.
 
 ---
 
 ## Reproduce every experiment
 
 ```bash
-# Remote HTTP-Range audits (0 bytes of shards written to disk)
+# Remote HTTP-Range audits (no full checkpoint download)
+uv run python scripts/build_dna_atlas.py --benchmark                   # Reproduce DNA Atlas AUROC sensitivity table (0 network)
 uv run python scripts/scan_wild_8b_remote.py                          # Blind MRI audit of 19 real 8B-8.2B HF models
 PYTHONPATH=scripts uv run python scripts/verify_wild_8b_discoveries.py # Bit-for-bit Llama 3.0 proof & Qwen3-8B SVD forensics
 uv run python scripts/scan_wild_mega_remote.py                        # 35-model 7B-70B sweep (Qwen2.5-7B, Llama-70B, Mistral-7B)

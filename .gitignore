@@ -12,7 +12,7 @@ wheels/
 .venv
 
 # Local datasets & generated model weights
-data/
+/data/
 results/lora_adapters/
 *.safetensors
 *.pt

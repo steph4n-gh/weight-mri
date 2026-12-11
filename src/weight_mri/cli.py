@@ -1198,10 +1198,219 @@ def _cmd_verify_hf(args: argparse.Namespace, console: Console) -> int:
     return _emit_verify_report(report, args, console)
 
 
+def _print_spectral_block(console: Console, spec: Any, title: str = "Embedding Spectral Geometry") -> None:
+    if spec is None:
+        return
+    tied_note = " (tied)" if spec.tied else ""
+    unit = "raw prefix rows" if getattr(spec, "sampling_mode", "matched_words") == "raw_prefix_rows" else "words"
+    line = (
+        f"[bold]{title}[/bold] ({spec.unembed_key}{tied_note}, d={spec.d_model}, {spec.n_words} {unit}):\n"
+        f"  RAW unembed : eff_dim=[cyan]{spec.raw_eff_dim:.1f}D[/cyan] ({spec.raw_eff_dim_pct:.1f}%) | "
+        f"aniso={spec.raw_anisotropy:+.4f} | mean_norm={spec.raw_mean_norm:.2f}"
+    )
+    if spec.eff_eff_dim is not None:
+        cf = spec.collapse_factor or 1.0
+        flag = " [bold red]← FINAL_NORM_BOTTLENECK![/bold red]" if spec.bottleneck_flagged else ""
+        line += (
+            f"\n  × final_norm: eff_dim=[cyan]{spec.eff_eff_dim:.1f}D[/cyan] ({spec.eff_eff_dim_pct:.1f}%) | "
+            f"top10_PC={spec.eff_top10_pc_pct:.1f}% | norm_outlier={spec.final_norm_outlier_ratio:.1f}× | "
+            f"collapse=[yellow]{cf:.1f}×[/yellow]{flag}"
+        )
+    else:
+        fn_status = getattr(spec, "final_norm_status", "missing")
+        line += f"\n  × final_norm: [dim]unavailable ({fn_status}); bottleneck check not run[/dim]"
+    console.print(line)
+
+
+def _cmd_dna_hf(args: argparse.Namespace, console: Console) -> int:
+    from .dna import dna_compare_hf, dna_hf
+
+    quiet = args.json_output
+    is_compare = args.vs is not None
+
+    if is_compare and args.spectral_only:
+        raise SystemExit("Error: --vs cannot be combined with --spectral-only.")
+    if args.spectral_only and args.base is not None:
+        raise SystemExit("Error: --spectral-only does not accept --base/--ref.")
+
+    if is_compare:
+        if not args.base or not args.vs_base:
+            raise SystemExit("Error: head-to-head --vs mode requires both --base and --vs-base.")
+        if not quiet:
+            console.print(
+                f"[bold cyan]Weight MRI DNA Compare[/bold cyan] streaming "
+                f"[white]{args.target}[/white] vs [white]{args.vs}[/white] (HTTP Range, no full download)..."
+            )
+        rep = dna_compare_hf(
+            args.target,
+            args.base,
+            args.vs,
+            args.vs_base,
+            revision_a=args.revision,
+            base_revision_a=args.base_revision,
+            revision_b=args.vs_revision or args.revision,
+            base_revision_b=args.vs_base_revision or args.vs_revision or args.revision,
+            prefix_a=args.prefix,
+            base_prefix_a=args.base_prefix,
+            top_k=args.top,
+            exclude_self=args.exclude_self,
+            max_vocab_id=args.max_vocab_id,
+        )
+        bottleneck_hit = any(
+            r is not None and r.spectral is not None and r.spectral.bottleneck_flagged
+            for r in (rep.report_a, rep.report_b)
+        )
+        exit_code = 2 if (args.fail_on_bottleneck and bottleneck_hit) else 0
+        if quiet:
+            print(json.dumps(rep.to_dict(), indent=2))
+            return exit_code
+
+        console.print(
+            f"\n[bold]Cross-Architecture DNA Comparison[/bold] ({rep.n_shared_words:,} shared tokens)\n"
+            f"  A: [white]{rep.target_a}[/white]  (base: {rep.base_a})\n"
+            f"  B: [white]{rep.target_b}[/white]  (base: {rep.base_b})"
+        )
+        if rep.status != "OK":
+            console.print(f"\n[bold yellow]Status[/bold yellow]: {rep.status}")
+            for w in rep.warnings:
+                console.print(f"  [yellow]Warning:[/yellow] {w}")
+        else:
+            r_res = rep.residual_r or 0.0
+            r_col = "bold green" if r_res >= 0.40 else ("yellow" if r_res >= 0.20 else "dim")
+            console.print(
+                f"  Residual Signed Norm-Shift (Base→Inst removed): [{r_col}]{r_res:+.4f}[/{r_col}]\n"
+                f"  Raw Signed Norm-Shift r                       : {rep.raw_r:+.4f}\n"
+                f"  Angular Drift r                               : {rep.angular_r:+.4f}"
+            )
+            if rep.shared_boosted_words:
+                console.print(f"  Jointly boosted words    : [green]{', '.join(rep.shared_boosted_words)}[/green]")
+            if rep.shared_suppressed_words:
+                console.print(f"  Jointly suppressed words : [red]{', '.join(rep.shared_suppressed_words)}[/red]")
+            for w in rep.warnings:
+                console.print(f"  [yellow]Note:[/yellow] {w}")
+
+        if rep.report_a and rep.report_a.top_matches:
+            top_a = ", ".join(f"{m.name} ({m.residual_r:+.2f})" for m in rep.report_a.top_matches[:3])
+            console.print(f"  Atlas nearest to A : [cyan]{top_a}[/cyan]")
+        if rep.report_b and rep.report_b.top_matches:
+            top_b = ", ".join(f"{m.name} ({m.residual_r:+.2f})" for m in rep.report_b.top_matches[:3])
+            console.print(f"  Atlas nearest to B : [cyan]{top_b}[/cyan]")
+
+        disk_note = " | no model shards written to disk." if rep.streamed_mb > 0 else ""
+        console.print(
+            f"\n[dim]Done in {rep.elapsed_s:.1f}s | Streamed payload: {rep.streamed_mb:.1f} MB{disk_note}[/dim]"
+        )
+        return exit_code
+
+    if not args.spectral_only and not args.base:
+        raise SystemExit("Error: pass --base <parent_repo_or_path> for Training-DNA matching, or --spectral-only for zero-parent spectral audit.")
+
+    if not quiet:
+        if args.spectral_only:
+            console.print(
+                f"[bold cyan]Weight MRI Spectral Audit[/bold cyan] streaming [white]{args.target}[/white] "
+                f"(HTTP Range, no full download)..."
+            )
+        else:
+            console.print(
+                f"[bold cyan]Weight MRI DNA[/bold cyan] streaming [white]{args.target}[/white] "
+                f"vs [white]{args.base}[/white] (HTTP Range, no full download)..."
+            )
+
+    rep = dna_hf(
+        args.target,
+        args.base,
+        revision=args.revision,
+        base_revision=args.base_revision,
+        prefix=args.prefix,
+        base_prefix=args.base_prefix,
+        top_k=args.top,
+        exclude_self=args.exclude_self,
+        spectral_only=args.spectral_only,
+        max_vocab_id=args.max_vocab_id,
+    )
+    exit_code = 2 if (args.fail_on_bottleneck and rep.spectral is not None and rep.spectral.bottleneck_flagged) else 0
+
+    if quiet:
+        print(json.dumps(rep.to_dict(), indent=2))
+        return exit_code
+
+    console.print(f"\n[bold]Target[/bold]: [white]{rep.target}[/white]")
+    if rep.base is not None:
+        rel_str = f"{rep.rel_lm_pct:.2f}%" if rep.rel_lm_pct is not None else "n/a"
+        bi_str = f" | Base→Inst axis r={rep.base_instruct_r:+.3f}" if rep.base_instruct_r is not None else ""
+        fb_str = " [yellow](raw-norm fallback)[/yellow]" if rep.used_raw_fallback else ""
+        console.print(
+            f"[bold]Base  [/bold]: [white]{rep.base}[/white] | "
+            f"rel_lm=[cyan]{rel_str}[/cyan] | {rep.n_overlap_words:,} shared tokens{bi_str}{fb_str}"
+        )
+
+    for w in rep.warnings:
+        console.print(f"[yellow]Note:[/yellow] {w}")
+
+    _print_spectral_block(console, rep.spectral)
+
+    if rep.status == "OK":
+        if rep.top_boosted_words or rep.top_suppressed_words:
+            console.print(
+                f"\n[bold]Residual Lexical Shift (Base→Instruct Removed)[/bold]:\n"
+                f"  Boosted (+)   : [green]{', '.join(rep.top_boosted_words)}[/green]\n"
+                f"  Suppressed (-): [red]{', '.join(rep.top_suppressed_words)}[/red]"
+            )
+
+        if rep.family_scores:
+            ftbl = Table(title="Training-DNA Family Affinity (Base→Instruct Removed)")
+            ftbl.add_column("Family", style="cyan")
+            ftbl.add_column("Refs", justify="right")
+            ftbl.add_column("Mean r", justify="right", style="bold")
+            ftbl.add_column("Max r", justify="right")
+            ftbl.add_column("Best Reference Match", style="white")
+            for f in rep.family_scores[:8]:
+                mc = "bold green" if f.mean_residual_r >= 0.40 else ("yellow" if f.mean_residual_r >= 0.20 else "dim")
+                ftbl.add_row(
+                    f.family_label,
+                    str(f.n_refs),
+                    f"[{mc}]{f.mean_residual_r:+.3f}[/{mc}]",
+                    f"{f.max_residual_r:+.3f}",
+                    f.best_match,
+                )
+            console.print(ftbl)
+
+        if rep.top_matches:
+            mtbl = Table(title=f"Top {len(rep.top_matches)} Cross-Architecture Reference Matches")
+            mtbl.add_column("#", justify="right", style="dim")
+            mtbl.add_column("Reference", style="cyan")
+            mtbl.add_column("Family")
+            mtbl.add_column("Arch", style="dim")
+            mtbl.add_column("Residual r", justify="right", style="bold")
+            mtbl.add_column("Raw r", justify="right", style="dim")
+            for idx_m, m in enumerate(rep.top_matches, 1):
+                rc = "bold green" if m.residual_r >= 0.45 else ("yellow" if m.residual_r >= 0.25 else "dim")
+                nm = f"{m.name} [dim](self)[/dim]" if m.exact_self else m.name
+                mtbl.add_row(
+                    str(idx_m),
+                    nm,
+                    m.family_label,
+                    m.arch,
+                    f"[{rc}]{m.residual_r:+.4f}[/{rc}]",
+                    f"{m.raw_r:+.4f}",
+                )
+            console.print(mtbl)
+
+    tag_str = ", ".join(rep.tags) if rep.tags else rep.status
+    t_col = "bold yellow" if rep.status in ("LM_HEAD_FROZEN", "INSUFFICIENT_SIGNAL", "LOW_OVERLAP") else "bold green"
+    console.print(f"\n[bold]Verdict[/bold]: [{t_col}]{tag_str}[/{t_col}]")
+    disk_note = " | no model shards written to disk." if rep.streamed_mb > 0 else ""
+    console.print(
+        f"[dim]Done in {rep.elapsed_s:.1f}s | Streamed payload: {rep.streamed_mb:.1f} MB{disk_note}[/dim]"
+    )
+    return exit_code
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="weight-mri",
-        description="Zero-data Weight MRI Scanner, Remote HF Auditor & Static Autopsier, Surgical Healer, and 64-bit Signer.",
+        description="Zero-data Weight MRI Scanner, Remote HF Auditor & Static Autopsier, Cross-Architecture Training-DNA Fingerprinter, Surgical Healer, and 64-bit Signer.",
     )
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {_package_version()}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1403,6 +1612,32 @@ def main() -> None:
     )
     p_auto.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
 
+    p_dna = sub.add_parser(
+        "dna-hf",
+        help="Zero-download Cross-Architecture Training-DNA fingerprinting & embedding spectral geometry audit",
+    )
+    p_dna.add_argument("target", help="Target HF repo ID or local .safetensors file/directory")
+    p_dna.add_argument("--base", "--ref", dest="base", default=None, help="Parent base HF repo ID or local path (optional with --spectral-only)")
+    p_dna.add_argument("--vs", default=None, help="Optional second target HF repo/path for head-to-head cross-architecture comparison")
+    p_dna.add_argument("--vs-base", default=None, help="Parent base HF repo/path for --vs target")
+    p_dna.add_argument("--revision", default="main")
+    p_dna.add_argument("--base-revision", default=None, help="Optional revision for --base (defaults to --revision)")
+    p_dna.add_argument("--vs-revision", default=None, help="Optional revision for --vs (defaults to --revision)")
+    p_dna.add_argument("--vs-base-revision", default=None, help="Optional revision for --vs-base")
+    p_dna.add_argument("--prefix", default="", help="Optional subfolder prefix for target safetensors")
+    p_dna.add_argument("--base-prefix", default="", help="Optional subfolder prefix for base safetensors")
+    p_dna.add_argument("--top", type=int, default=10, help="Number of top atlas matches to display (default 10)")
+    p_dna.add_argument("--exclude-self", action="store_true", help="Exclude exact target repo match from atlas ranking")
+    p_dna.add_argument("--spectral-only", action="store_true", help="Zero-parent spectral geometry & final_norm bottleneck audit (no --base needed)")
+    p_dna.add_argument(
+        "--max-vocab-id",
+        type=int,
+        default=None,
+        help="Optional explicit token ID prefix cap (default: 15000, auto-expanding to 35000 only when unset and overlap < 100)",
+    )
+    p_dna.add_argument("--fail-on-bottleneck", action="store_true", help="Exit with code 2 if final_norm collapses effective dimensionality >= 3x")
+    p_dna.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
+
     args = parser.parse_args()
     console = Console()
     code = 0
@@ -1414,6 +1649,8 @@ def main() -> None:
         code = _cmd_compare_hf(args, console)
     elif args.command == "autopsy-hf":
         code = _cmd_autopsy_hf(args, console)
+    elif args.command == "dna-hf":
+        code = _cmd_dna_hf(args, console)
     elif args.command == "fit-atlas":
         code = _cmd_fit_atlas(args, console)
     elif args.command == "pasteurize":
