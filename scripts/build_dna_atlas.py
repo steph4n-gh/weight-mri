@@ -4,7 +4,10 @@ Usage:
   # Verify sensitivity benchmarks directly on the bundled atlas (0 network, ~0.1s):
   uv run python scripts/build_dna_atlas.py --benchmark
 
-  # Rebuild src/weight_mri/data/dna_atlas.{npz,json} from Hugging Face via HTTP Range (no full download):
+  # Read-only audit of pinned 40-char HF commit SHAs in dna_atlas_meta.json (add --check-upstream to compare against live main):
+  uv run python scripts/build_dna_atlas.py --verify-pins
+
+  # Rebuild src/weight_mri/data/dna_atlas.{npz,json} from pinned SHAs (or add --refresh-main to rebuild + re-pin atomically):
   uv run python scripts/build_dna_atlas.py --rebuild
 """
 from __future__ import annotations
@@ -12,7 +15,11 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 from pathlib import Path
+import shutil
+import signal
+import threading
 import time
 from typing import Any
 
@@ -29,6 +36,7 @@ from weight_mri.dna import (
     _load_prefix_and_norm,
     _open_source,
 )
+from weight_mri.remote import RemoteSafetensorsIndex
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = REPO_ROOT / "src" / "weight_mri" / "data"
@@ -184,17 +192,45 @@ def run_sensitivity_benchmark(atlas: DnaAtlas) -> None:
         print(f"  {label:66s} | Raw={r_raw:.4f} | 3-Lab 3D={r_3d:.4f}")
 
 
-def rebuild_atlas(max_vocab_id: int = 15000) -> None:
+def rebuild_atlas(max_vocab_id: int = 15000, use_pinned: bool = True) -> None:
     """Stream all 14 parents and 27 references via HTTP Range and write bundled atlas files."""
     t0 = time.time()
-    tok_reps = {
-        "llama": "NousResearch/Meta-Llama-3.1-8B",
-        "qwen": "Qwen/Qwen2.5-7B-Instruct",
-        "mistral": "mistralai/Mistral-Small-24B-Base-2501",
+    pinned_shas: dict[str, str] = {}
+    meta_path = DATA_DIR / "dna_atlas_meta.json"
+    if use_pinned and meta_path.is_file():
+        prev = json.loads(meta_path.read_text(encoding="utf-8"))
+        for r in prev.get("references", []):
+            if r.get("repo_commit"):
+                pinned_shas[r["repo"]] = str(r["repo_commit"])
+            if r.get("base_commit"):
+                pinned_shas[r["base_repo"]] = str(r["base_commit"])
+        for bi in prev.get("base_instruct_commits", []):
+            if bi.get("base_commit"):
+                pinned_shas[bi["base_repo"]] = str(bi["base_commit"])
+            if bi.get("instruct_commit"):
+                pinned_shas[bi["instruct_repo"]] = str(bi["instruct_commit"])
+
+    tok_parent_keys = {
+        "llama": "Llama31-Base",
+        "qwen": "Qwen25-7B-Inst",
+        "mistral": "Mistral24B-Base",
     }
-    wmaps = {k: build_word_id_map(load_vocab_lookup(r), max_vocab_id) for k, r in tok_reps.items()}
+    parent_stores: dict[str, Any] = {}
+    wmaps: dict[str, dict[str, int]] = {}
+    for tk_name, pkey in tok_parent_keys.items():
+        prepo = PARENTS[pkey]
+        rev = pinned_shas.get(prepo, "main")
+        st = _open_source(prepo, revision=rev)
+        parent_stores[pkey] = st
+        vocab = load_vocab_lookup(
+            prepo,
+            revision=st.effective_revision if isinstance(st, RemoteSafetensorsIndex) else rev,
+            expected_commit=st.resolved_commit,
+            index=st if isinstance(st, RemoteSafetensorsIndex) else None,
+        )
+        wmaps[tk_name] = build_word_id_map(vocab, max_vocab_id)
     words = sorted(set(wmaps["llama"]) & set(wmaps["qwen"]) & set(wmaps["mistral"]))
-    ids_by_tok = {tk: [wmaps[tk][w] for w in words] for tk in tok_reps}
+    ids_by_tok = {tk: [wmaps[tk][w] for w in words] for tk in tok_parent_keys}
 
     def _tok_kind(repo: str) -> str:
         rl = repo.lower()
@@ -206,10 +242,14 @@ def rebuild_atlas(max_vocab_id: int = 15000) -> None:
 
     p_eff_norm: dict[str, np.ndarray] = {}
     p_raw_sub: dict[str, np.ndarray] = {}
+    p_commits: dict[str, str | None] = {}
     for pname, prepo in PARENTS.items():
         tk = _tok_kind(prepo)
-        store = _open_source(prepo)
-        er, fn, uk, nk, tied, _ = _load_prefix_and_norm(prepo, store, max_vocab_id)
+        rev = pinned_shas.get(prepo, "main")
+        store = parent_stores.get(pname) or _open_source(prepo, revision=rev)
+        er, fn, uk, nk, tied, _ = _load_prefix_and_norm(prepo, store, max_vocab_id, revision=rev)
+        # Capture parent commit AFTER streaming so late shard/tensor SHA discovery is preserved
+        p_commits[pname] = store.resolved_commit or (rev if rev != "main" else None)
         sel = ids_by_tok[tk]
         sub_raw = er[sel].clone()
         _, sub_eff = compute_spectral_geometry(sub_raw, fn, unembed_key=uk, final_norm_key=nk, tied=tied)
@@ -238,8 +278,9 @@ def rebuild_atlas(max_vocab_id: int = 15000) -> None:
     sigs: list[np.ndarray] = []
     for name, repo, pkey, grp, arch, author in REFERENCES:
         tk = _tok_kind(repo)
-        store = _open_source(repo)
-        er, fn, uk, nk, tied, _ = _load_prefix_and_norm(repo, store, max_vocab_id)
+        rev = pinned_shas.get(repo, "main")
+        store = _open_source(repo, revision=rev)
+        er, fn, uk, nk, tied, _ = _load_prefix_and_norm(repo, store, max_vocab_id, revision=rev)
         sel = ids_by_tok[tk]
         sub_raw = er[sel].clone()
         _, sub_eff = compute_spectral_geometry(sub_raw, fn, unembed_key=uk, final_norm_key=nk, tied=tied)
@@ -250,7 +291,9 @@ def rebuild_atlas(max_vocab_id: int = 15000) -> None:
             {
                 "name": name,
                 "repo": repo,
+                "repo_commit": store.resolved_commit or (rev if rev != "main" else None),
                 "base_repo": PARENTS[pkey],
+                "base_commit": p_commits.get(pkey),
                 "group": grp,
                 "family_label": GROUP_LABELS[grp],
                 "arch": arch,
@@ -262,32 +305,194 @@ def rebuild_atlas(max_vocab_id: int = 15000) -> None:
         gc.collect()
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        DATA_DIR / "dna_atlas.npz",
-        base_instruct_basis=basis_3d,
-        base_instruct_1d=v_bi_1d,
-        signatures=np.stack(sigs, axis=0),
-    )
     meta = {
         "version": 1,
         "n_words": len(words),
         "n_references": len(entries),
         "base_instruct_sources": [f"{PARENTS[b]} -> {PARENTS[i]}" for _, b, i in BASE_INST_PAIRS],
+        "base_instruct_commits": [
+            {
+                "label": lbl,
+                "base_repo": PARENTS[b],
+                "base_commit": p_commits.get(b),
+                "instruct_repo": PARENTS[i],
+                "instruct_commit": p_commits.get(i),
+            }
+            for lbl, b, i in BASE_INST_PAIRS
+        ],
         "words": words,
         "references": entries,
     }
-    (DATA_DIR / "dna_atlas_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    meta_text = json.dumps(meta, indent=2, allow_nan=False)
+
+    npz_path = DATA_DIR / "dna_atlas.npz"
+    meta_path = DATA_DIR / "dna_atlas_meta.json"
+    pid = os.getpid()
+    tmp_npz = DATA_DIR / f".dna_atlas.npz.tmp.{pid}"
+    tmp_meta = DATA_DIR / f".dna_atlas_meta.json.tmp.{pid}"
+    bak_npz = DATA_DIR / f".dna_atlas.npz.bak.{pid}"
+
+    try:
+        # Stage BOTH files completely before touching either destination
+        with open(tmp_npz, "wb") as f_npz:
+            np.savez_compressed(
+                f_npz,
+                base_instruct_basis=basis_3d,
+                base_instruct_1d=v_bi_1d,
+                signatures=np.stack(sigs, axis=0),
+            )
+            f_npz.flush()
+            os.fsync(f_npz.fileno())
+        with open(tmp_meta, "w", encoding="utf-8") as f_meta:
+            f_meta.write(meta_text)
+            f_meta.flush()
+            os.fsync(f_meta.fileno())
+
+        had_prev_npz = npz_path.exists()
+        if had_prev_npz:
+            shutil.copy2(npz_path, bak_npz)
+
+        prev_handlers: dict[int, Any] = {}
+        deferred_sigs: list[int] = []
+
+        def _defer_sig(signum: int, _frame: Any) -> None:
+            deferred_sigs.append(signum)
+
+        def _rollback_npz() -> None:
+            if had_prev_npz and bak_npz.exists():
+                os.replace(bak_npz, npz_path)
+            elif not had_prev_npz and npz_path.exists():
+                npz_path.unlink(missing_ok=True)
+
+        if threading.current_thread() is threading.main_thread():
+            for sig_name in ("SIGINT", "SIGTERM"):
+                sig_obj = getattr(signal, sig_name, None)
+                if sig_obj is not None:
+                    prev_handlers[int(sig_obj)] = signal.signal(sig_obj, _defer_sig)
+
+        try:
+            try:
+                os.replace(tmp_npz, npz_path)
+                if deferred_sigs:
+                    _rollback_npz()
+                else:
+                    os.replace(tmp_meta, meta_path)
+            except BaseException:
+                npz_swapped = not tmp_npz.exists()
+                meta_swapped = not tmp_meta.exists()
+                if npz_swapped and not meta_swapped:
+                    _rollback_npz()
+                raise
+        finally:
+            tmp_npz.unlink(missing_ok=True)
+            tmp_meta.unlink(missing_ok=True)
+            bak_npz.unlink(missing_ok=True)
+            for signum, handler in prev_handlers.items():
+                signal.signal(signum, handler)
+
+        if deferred_sigs:
+            signal.raise_signal(deferred_sigs[0])
+    finally:
+        tmp_npz.unlink(missing_ok=True)
+        tmp_meta.unlink(missing_ok=True)
+        bak_npz.unlink(missing_ok=True)
     print(f"Rebuilt bundled DNA atlas in {time.time() - t0:.1f}s ({len(entries)} refs x {len(words)} words)")
+
+
+def verify_atlas_pins(*, check_upstream: bool = False) -> dict[str, Any]:
+    """Read-only verification of pinned 40-char HF commit SHAs in ``dna_atlas_meta.json``.
+
+    Never mutates ``dna_atlas_meta.json``: refreshing commit pins only happens atomically alongside
+    regenerating numerical signatures via ``--rebuild --refresh-main``.
+    """
+    import re
+
+    sha_re = re.compile(r"^[0-9a-f]{40}$")
+    meta_path = DATA_DIR / "dna_atlas_meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    invalid: list[str] = []
+    repo_pins: dict[str, str] = {}
+    conflicts: list[str] = []
+
+    def _check_pin(label: str, repo: str, sha: Any) -> None:
+        if not isinstance(sha, str) or not sha_re.match(sha):
+            invalid.append(f"{label} ({repo}): {sha!r}")
+            return
+        if repo in repo_pins and repo_pins[repo] != sha:
+            conflicts.append(f"{repo}: {repo_pins[repo]} vs {sha}")
+        repo_pins[repo] = sha
+
+    for bi in meta.get("base_instruct_commits", []):
+        _check_pin(f"base_instruct:{bi.get('label')}:base", bi["base_repo"], bi.get("base_commit"))
+        _check_pin(f"base_instruct:{bi.get('label')}:inst", bi["instruct_repo"], bi.get("instruct_commit"))
+
+    for entry in meta.get("references", []):
+        _check_pin(f"ref:{entry['name']}", entry["repo"], entry.get("repo_commit"))
+        _check_pin(f"ref:{entry['name']}:base", entry["base_repo"], entry.get("base_commit"))
+
+    drift: list[dict[str, str]] = []
+    if check_upstream:
+        from huggingface_hub import HfApi
+
+        api = HfApi()
+        for repo, pinned in sorted(repo_pins.items()):
+            info = api.model_info(repo, revision="main")
+            live_sha = str(info.sha).lower() if getattr(info, "sha", None) else ""
+            if live_sha and live_sha != pinned:
+                drift.append({"repo": repo, "pinned": pinned, "upstream_main": live_sha})
+
+    print(
+        f"Atlas pin audit (read-only): {len(meta.get('references', []))} refs, "
+        f"{len(meta.get('base_instruct_commits', []))} Base->Instruct pairs, "
+        f"{len(repo_pins)} unique repos | invalid={len(invalid)}, conflicts={len(conflicts)}"
+        + (f", upstream_drift={len(drift)}" if check_upstream else "")
+    )
+    if invalid:
+        raise SystemExit(f"Invalid pinned commit SHAs: {invalid}")
+    if conflicts:
+        raise SystemExit(f"Conflicting pinned commit SHAs: {conflicts}")
+    if drift:
+        print("Upstream main moved since pins (metadata NOT modified; use --rebuild --refresh-main to regenerate):")
+        for d in drift:
+            print(f"  {d['repo']}: pinned={d['pinned'][:12]} vs main={d['upstream_main'][:12]}")
+    return {
+        "n_unique_repos": len(repo_pins),
+        "invalid": invalid,
+        "conflicts": conflicts,
+        "upstream_drift": drift,
+    }
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build or benchmark the bundled weight-mri Training-DNA Atlas.")
     ap.add_argument("--benchmark", action="store_true", help="Run sensitivity AUROC benchmarks on bundled atlas (0 network)")
-    ap.add_argument("--rebuild", action="store_true", help="Rebuild bundled atlas from Hugging Face via HTTP Range")
+    ap.add_argument(
+        "--verify-pins",
+        action="store_true",
+        help="Read-only check that all pinned 40-char HF commit SHAs in dna_atlas_meta.json are valid and consistent",
+    )
+    ap.add_argument(
+        "--check-upstream",
+        action="store_true",
+        help="With --verify-pins, compare pinned SHAs against live HF main without modifying metadata",
+    )
+    ap.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Rebuild bundled atlas from Hugging Face via HTTP Range (uses pinned SHAs unless --refresh-main is passed)",
+    )
+    ap.add_argument(
+        "--refresh-main",
+        action="store_true",
+        help="With --rebuild, resolve fresh HF main revisions and update BOTH dna_atlas.npz and pinned commits atomically",
+    )
     args = ap.parse_args()
     if args.rebuild:
-        rebuild_atlas()
-    if args.benchmark or not args.rebuild:
+        rebuild_atlas(use_pinned=not args.refresh_main)
+    if args.verify_pins:
+        verify_atlas_pins(check_upstream=args.check_upstream)
+    if args.benchmark or (not args.rebuild and not args.verify_pins):
         run_sensitivity_benchmark(load_dna_atlas())
 
 

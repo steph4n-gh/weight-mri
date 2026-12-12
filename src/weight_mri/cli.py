@@ -3,11 +3,15 @@ from __future__ import annotations
 import argparse
 import importlib.metadata
 import json
+import math
 import os
 from pathlib import Path
+import re
+import struct
 import sys
 import time
 from typing import Any
+import urllib.error
 
 from rich.console import Console
 from rich.table import Table
@@ -142,7 +146,11 @@ def _emit_scan_results(
         }
         if extra_meta:
             payload["meta"] = extra_meta
-        print(json.dumps(payload, indent=2))
+            if "resolved_commit" in extra_meta:
+                payload["resolved_commit"] = extra_meta["resolved_commit"]
+            if "coverage" in extra_meta:
+                payload["coverage"] = extra_meta["coverage"]
+        print(json.dumps(payload, indent=2, allow_nan=False))
         return exit_code
 
     if verdict_dict["mode"] == "atlas":
@@ -283,12 +291,19 @@ def _cmd_scan_hf(args: argparse.Namespace, console: Console) -> int:
     if not is_gguf:
         try:
             idx = open_hf_safetensors(args.repo_id, revision=args.revision, prefix=args.prefix)
-        except Exception:
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                is_gguf = True
+            else:
+                raise
+        except (FileNotFoundError, KeyError):
             is_gguf = True
 
     tensors: dict[str, torch.Tensor] = {}
     fmt = "safetensors"
     mb = 0.0
+    resolved_commit: str | None = None
+    total_layers = 0
     if is_gguf:
         gguf_name = args.gguf_file or pick_default_gguf_file(args.repo_id, revision=args.revision)
         if not quiet:
@@ -297,6 +312,8 @@ def _cmd_scan_hf(args: argparse.Namespace, console: Console) -> int:
                 f"[white]{args.repo_id}/{gguf_name}[/white] (HTTP Range, 0 bytes saved to disk)..."
             )
         parsed_gguf = parse_gguf_remote(args.repo_id, gguf_name, revision=args.revision)
+        resolved_commit = parsed_gguf.get("resolved_commit")
+        total_layers = infer_num_layers(list(parsed_gguf["tensors"].keys()), gguf_meta=parsed_gguf["meta"])
         keys = (
             list(args.keys)
             if args.keys
@@ -310,10 +327,12 @@ def _cmd_scan_hf(args: argparse.Namespace, console: Console) -> int:
             ten, t_mb = fetch_gguf_tensor_remote(parsed_gguf, k)
             tensors[gguf_to_hf_key(k)] = ten
             mb += t_mb
+        resolved_commit = parsed_gguf.get("resolved_commit")
         fmt = f"gguf ({gguf_name})"
         elapsed = time.time() - t0
     else:
         assert idx is not None
+        total_layers = infer_num_layers(idx.tensor_names, config=idx.config)
         if not quiet:
             qtag = " [MLX quantized]" if idx.is_mlx_quantized else ""
             console.print(
@@ -332,6 +351,7 @@ def _cmd_scan_hf(args: argparse.Namespace, console: Console) -> int:
         tensors, mb, elapsed = stream_hf_tensors(
             args.repo_id, keys, revision=args.revision, prefix=args.prefix, index=idx
         )
+        resolved_commit = idx.resolved_commit
         if idx.is_mlx_quantized:
             fmt = "mlx_safetensors"
 
@@ -339,9 +359,10 @@ def _cmd_scan_hf(args: argparse.Namespace, console: Console) -> int:
         raise RuntimeError(f"None of the requested keys matched {args.repo_id}: {keys}")
 
     if not quiet:
+        commit_note = f" | commit={resolved_commit[:12]}" if resolved_commit else ""
         console.print(
             f"Streamed [green]{len(tensors)}[/green] tensors "
-            f"([yellow]{mb:.1f} MB[/yellow] in {elapsed:.1f}s, [bold]0 bytes[/bold] written to disk)."
+            f"([yellow]{mb:.1f} MB[/yellow] in {elapsed:.1f}s{commit_note}, [bold]0 bytes[/bold] written to disk)."
         )
 
     scalar_stats = _compute_scalar_stats(tensors)
@@ -360,12 +381,58 @@ def _cmd_scan_hf(args: argparse.Namespace, console: Console) -> int:
         model_name=args.repo_id,
         anomaly_z_threshold=args.z_threshold,
     )
+    lpat = re.compile(r"(?:^|\.)(?:layers|blk|h)\.(\d+)\.")
+    sampled_layers = sorted({int(m.group(1)) for k in tensors if (m := lpat.search(k))})
+
+    def _channel_of(k: str) -> str:
+        low = k.lower()
+        if "o_proj" in low or ".wo." in low or "out_proj" in low or "attn_output" in low:
+            return "o_proj"
+        if "q_proj" in low or ".wq." in low or "attn_q" in low:
+            return "q_proj"
+        if "k_proj" in low or ".wk." in low or "attn_k" in low:
+            return "k_proj"
+        if "v_proj" in low or ".wv." in low or "attn_v" in low:
+            return "v_proj"
+        if "down_proj" in low or ".w2." in low or "ffn_down" in low:
+            return "down_proj"
+        if "gate_proj" in low or ".w1." in low or "ffn_gate" in low:
+            return "gate_proj"
+        if "up_proj" in low or ".w3." in low or "ffn_up" in low:
+            return "up_proj"
+        if "lm_head" in low or low == "output.weight":
+            return "lm_head"
+        if "embed_tokens" in low or "token_embd" in low:
+            return "embed_tokens"
+        if "norm" in low:
+            return "norms"
+        return k
+
+    sampled_channels = sorted({_channel_of(k) for k in tensors})
+    unsampled_channels = [
+        c for c in ("q_proj", "k_proj", "v_proj", "o_proj", "down_proj", "gate_proj", "up_proj", "lm_head")
+        if c not in sampled_channels
+    ]
+    cov_warnings: list[str] = []
+    if args.keys:
+        missing_keys = [k for k in args.keys if k not in tensors and gguf_to_hf_key(k) not in tensors]
+        if missing_keys:
+            cov_warnings.append(f"Requested key(s) not found in checkpoint: {missing_keys}")
     extra_meta = {
         "repo_id": args.repo_id,
+        "resolved_commit": resolved_commit,
         "format": fmt,
         "streamed_mb": round(mb, 2),
         "stream_elapsed_s": round(elapsed, 2),
         "disk_bytes_written": 0,
+        "coverage": {
+            "sampled_layers": sampled_layers,
+            "total_layers": total_layers,
+            "sampled_channels": sampled_channels,
+            "unsampled_channels": unsampled_channels,
+            "streamed_mb": round(mb, 2),
+            "warnings": cov_warnings,
+        },
     }
     return _emit_scan_results(report, args, console, scalar_stats=scalar_stats, extra_meta=extra_meta)
 
@@ -456,7 +523,12 @@ def _cmd_compare_hf(args: argparse.Namespace, console: Console) -> int:
                 target_st_idx = open_hf_safetensors(
                     args.target, revision=args.revision, prefix=args.prefix
                 )
-            except Exception:
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    is_gguf = True
+                else:
+                    raise
+            except (FileNotFoundError, KeyError):
                 is_gguf = True
 
         if is_gguf:
@@ -473,6 +545,7 @@ def _cmd_compare_hf(args: argparse.Namespace, console: Console) -> int:
             target_meta.update(
                 {
                     "format": "gguf_remote",
+                    "resolved_commit": target_gguf.get("resolved_commit"),
                     "file": gguf_name,
                     "arch": arch,
                     "general_name": meta.get("general.name"),
@@ -493,6 +566,7 @@ def _cmd_compare_hf(args: argparse.Namespace, console: Console) -> int:
             target_meta.update(
                 {
                     "format": "mlx_safetensors_remote" if target_st_idx.is_mlx_quantized else "safetensors_remote",
+                    "resolved_commit": target_st_idx.resolved_commit,
                     "model_type": cfg.get("model_type"),
                     "layers": n_layers,
                     "max_position_embeddings": cfg.get("max_position_embeddings"),
@@ -629,9 +703,19 @@ def _cmd_compare_hf(args: argparse.Namespace, console: Console) -> int:
             r_ten = ref_tensors[st_key]
             res = compare_tensors_forensics(t_ten, r_ten, compute_svd=not is_norm)
             norm_offset = False
-            if is_gguf and is_norm and "shape_mismatch" not in res and res["max_abs_diff"] > 0.5:
+            if (
+                is_gguf
+                and is_norm
+                and "shape_mismatch" not in res
+                and "invalid_tensor" not in res
+                and res["max_abs_diff"] > 0.5
+            ):
                 alt = compare_tensors_forensics(t_ten, r_ten + 1.0, compute_svd=False)
-                if "shape_mismatch" not in alt and alt["max_abs_diff"] < res["max_abs_diff"] * 0.1:
+                if (
+                    "shape_mismatch" not in alt
+                    and "invalid_tensor" not in alt
+                    and alt["max_abs_diff"] < res["max_abs_diff"] * 0.1
+                ):
                     res = alt
                     norm_offset = True
 
@@ -639,6 +723,11 @@ def _cmd_compare_hf(args: argparse.Namespace, console: Console) -> int:
                 s0, s1 = res["shape_mismatch"]
                 ref_rows_json.append({"probe": label, "shape_mismatch": [s0, s1]})
                 tbl.add_row(disp_label, f"{s0} vs {s1}", "—", "—", "—", "—", "—", "[yellow]shape mismatch[/yellow]")
+                continue
+            if "invalid_tensor" in res:
+                inv = res["invalid_tensor"]
+                ref_rows_json.append({"probe": label, "invalid_tensor": inv})
+                tbl.add_row(disp_label, "—", "—", "—", "—", "—", "—", f"[bold red]{inv}[/bold red]")
                 continue
 
             row_json = {"probe": label, **res}
@@ -695,11 +784,26 @@ def _cmd_compare_hf(args: argparse.Namespace, console: Console) -> int:
                     args.target, tok_id, revision=args.revision, prefix=args.prefix, index=target_st_idx
                 )
                 _add_embed_row(f"{args.target} (target)", t_row)
+            except RuntimeError as exc:
+                if "Conflicting HF repo commit" in str(exc):
+                    raise
+                embed_json.append({"repo": args.target, "error": str(exc)})
+                etbl.add_row(f"{args.target} (target)", "—", "—", f"[yellow]{exc}[/yellow]")
             except Exception as exc:
                 embed_json.append({"repo": args.target, "error": str(exc)})
                 etbl.add_row(f"{args.target} (target)", "—", "—", f"[yellow]{exc}[/yellow]")
-        elif target_local_sd is not None and "model.embed_tokens.weight" in target_local_sd:
-            _add_embed_row(f"{args.target} (local)", target_local_sd["model.embed_tokens.weight"][tok_id])
+        elif target_local_sd is not None:
+            em = target_local_sd.get("model.embed_tokens.weight")
+            if em is None:
+                msg = "Embedding tensor 'model.embed_tokens.weight' not found in local file"
+                embed_json.append({"repo": args.target, "error": msg})
+                etbl.add_row(f"{args.target} (local)", "—", "—", f"[yellow]{msg}[/yellow]")
+            elif em.ndim != 2 or not (0 <= tok_id < int(em.shape[0])):
+                msg = f"row_idx={tok_id} out of range for vocab_size={int(em.shape[0]) if em.ndim >= 1 else 0}"
+                embed_json.append({"repo": args.target, "error": msg})
+                etbl.add_row(f"{args.target} (local)", "—", "—", f"[yellow]{msg}[/yellow]")
+            else:
+                _add_embed_row(f"{args.target} (local)", em[tok_id])
         else:
             embed_json.append({"repo": args.target, "skipped": "gguf_embed_row_skipped"})
             etbl.add_row(
@@ -715,6 +819,11 @@ def _cmd_compare_hf(args: argparse.Namespace, console: Console) -> int:
                     ref_repo, tok_id, revision=args.revision, prefix=args.ref_prefix, index=ref_indices[ref_repo]
                 )
                 _add_embed_row(ref_repo, r_row)
+            except RuntimeError as exc:
+                if "Conflicting HF repo commit" in str(exc):
+                    raise
+                embed_json.append({"repo": ref_repo, "error": str(exc)})
+                etbl.add_row(ref_repo, "—", "—", f"[yellow]{exc}[/yellow]")
             except Exception as exc:
                 embed_json.append({"repo": ref_repo, "error": str(exc)})
                 etbl.add_row(ref_repo, "—", "—", f"[yellow]{exc}[/yellow]")
@@ -722,10 +831,69 @@ def _cmd_compare_hf(args: argparse.Namespace, console: Console) -> int:
             console.print(etbl)
 
     elapsed = time.time() - t0
+    # Refresh target_meta resolved_commit AFTER streaming tensors (captures shard-header commits too)
+    if target_st_idx is not None:
+        target_meta["resolved_commit"] = target_st_idx.resolved_commit
+    elif target_gguf is not None and not is_local:
+        target_meta["resolved_commit"] = target_gguf.get("resolved_commit")
+    ref_commits = {r: idx.resolved_commit for r, idx in ref_indices.items()}
+
+    # Derive coverage strictly from probes that were actually loaded & compared cleanly
+    compared_labels = {
+        row["probe"]
+        for rows in comparisons_json.values()
+        for row in rows
+        if row.get("status") != "missing_in_ref"
+        and "shape_mismatch" not in row
+        and "invalid_tensor" not in row
+    }
+    compared_probes = [p for p in active_probes if p[0] in compared_labels]
+    l_label_re = re.compile(r"^L(\d+)\.")
+    actual_sampled_layers = sorted(
+        {int(m.group(1)) for lbl, _, _, _ in compared_probes if (m := l_label_re.match(lbl))}
+    )
+    sampled_channels: list[str] = []
+    if any(p[3] for p in compared_probes):
+        sampled_channels.append("norms")
+    if any("o_proj" in p[0] for p in compared_probes):
+        sampled_channels.append("o_proj")
+    if any("v_proj" in p[0] for p in compared_probes):
+        sampled_channels.append("v_proj")
+    target_embed_ok = bool(embed_json) and ("norm" in embed_json[0])
+    ref_embed_ok = any("norm" in row for row in embed_json[1:])
+    embed_ok = target_embed_ok and ref_embed_ok
+    embed_errors = [row for row in embed_json if "error" in row]
+    if args.check_embed_id is not None and embed_ok:
+        sampled_channels.append("embed_tokens_row")
+    unsampled_channels = [
+        c for c in ("q_proj", "k_proj", "v_proj", "o_proj", "down_proj", "gate_proj", "up_proj", "lm_head")
+        if c not in sampled_channels
+    ]
+    cov_warnings: list[str] = []
+    if skipped_gguf:
+        cov_warnings.append(f"Skipped unsupported GGUF quant types: {', '.join(skipped_gguf)}")
+    if args.layers:
+        missing_req_ls = sorted(set(args.layers) - set(actual_sampled_layers))
+        if missing_req_ls:
+            cov_warnings.append(f"Requested layer(s) not found or not compared: {missing_req_ls}")
+    if embed_errors:
+        failed_repos = [str(r.get("repo", "?")) for r in embed_errors]
+        cov_warnings.append(f"Embedding row probe failed for repo(s): {', '.join(failed_repos)}")
+    coverage = {
+        "sampled_layers": actual_sampled_layers,
+        "total_layers": n_layers,
+        "sampled_channels": sampled_channels,
+        "unsampled_channels": unsampled_channels,
+        "streamed_mb": round(total_mb, 2),
+        "warnings": cov_warnings,
+    }
     if quiet:
         payload: dict[str, Any] = {
             "target": target_meta,
+            "resolved_commit": target_meta.get("resolved_commit"),
+            "ref_commits": ref_commits,
             "comparisons": comparisons_json,
+            "coverage": coverage,
             "streamed_mb": round(total_mb, 2),
             "elapsed_s": round(elapsed, 2),
             "disk_bytes_written": 0,
@@ -734,11 +902,13 @@ def _cmd_compare_hf(args: argparse.Namespace, console: Console) -> int:
             payload["embed_probe"] = embed_json
         if skipped_gguf:
             payload["skipped_gguf"] = skipped_gguf
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, indent=2, allow_nan=False))
         return 0
 
+    tgt_c = target_meta.get("resolved_commit")
+    c_note = f" | Target commit: {tgt_c[:12]}" if tgt_c else ""
     console.print(
-        f"[dim]Done in {elapsed:.1f}s | Total streamed/read: {total_mb:.1f} MB | "
+        f"[dim]Done in {elapsed:.1f}s{c_note} | Total streamed/read: {total_mb:.1f} MB | "
         f"0 bytes of model shards written to disk.[/dim]"
     )
     return 0
@@ -803,7 +973,7 @@ def _package_version() -> str:
     try:
         return importlib.metadata.version("weight-mri")
     except importlib.metadata.PackageNotFoundError:
-        return "0.3.0-dev"
+        return "0.5.0-dev"
 
 
 def _resolve_signing_key(args: argparse.Namespace) -> str:
@@ -828,7 +998,7 @@ def _resolve_signing_key(args: argparse.Namespace) -> str:
 def _emit_heal_report(report: Any, args: argparse.Namespace, console: Console) -> int:
     exit_code = 2 if (getattr(args, "fail_on_scar", False) and report.n_healed > 0) else 0
     if args.json_output:
-        print(json.dumps(report.to_dict(), indent=2))
+        print(json.dumps(report.to_dict(), indent=2, allow_nan=False))
         return exit_code
 
     n_sinks = sum(1 for r in report.layers if r.skipped_sink)
@@ -875,8 +1045,9 @@ def _emit_heal_report(report: Any, args: argparse.Namespace, console: Console) -
         )
     if report.streamed_mb > 0 or report.elapsed_s > 0:
         disk_note = " | 0 bytes of model shards written to disk." if report.streamed_mb > 0 else ""
+        c_note = f" | Commit: {report.resolved_commit[:12]}" if getattr(report, "resolved_commit", None) else ""
         console.print(
-            f"[dim]Done in {report.elapsed_s:.1f}s | Format: {report.format} | "
+            f"[dim]Done in {report.elapsed_s:.1f}s | Format: {report.format}{c_note} | "
             f"Streamed: {report.streamed_mb:.1f} MB{disk_note}[/dim]"
         )
     return exit_code
@@ -972,7 +1143,7 @@ def _cmd_sign(args: argparse.Namespace, console: Console) -> int:
         layers=args.layers,
     )
     if args.json_output:
-        print(json.dumps(report.to_dict(), indent=2))
+        print(json.dumps(report.to_dict(), indent=2, allow_nan=False))
         return 0
 
     console.print(
@@ -988,7 +1159,7 @@ def _cmd_sign(args: argparse.Namespace, console: Console) -> int:
 def _emit_verify_report(report: Any, args: argparse.Namespace, console: Console) -> int:
     exit_code = 2 if (getattr(args, "fail_if_unverified", False) and not report.verified) else 0
     if args.json_output:
-        print(json.dumps(report.to_dict(), indent=2))
+        print(json.dumps(report.to_dict(), indent=2, allow_nan=False))
         return exit_code
 
     verdict_str = "[bold green]VERIFIED[/bold green]" if report.verified else "[bold red]NOT FOUND[/bold red]"
@@ -1005,8 +1176,9 @@ def _emit_verify_report(report: Any, args: argparse.Namespace, console: Console)
     for row in report.per_key:
         tbl.add_row(row["key"], "x".join(str(d) for d in row["shape"]), row["bits_correct"], f"{row['z']:+.2f}σ")
     console.print(tbl)
+    c_note = f" | Commit: {report.resolved_commit[:12]}" if getattr(report, "resolved_commit", None) else ""
     console.print(
-        f"[dim]Done in {report.elapsed_s:.1f}s | Checked {report.total_params_checked:,} params | "
+        f"[dim]Done in {report.elapsed_s:.1f}s{c_note} | Checked {report.total_params_checked:,} params | "
         f"Streamed: {report.streamed_mb:.1f} MB | 0 bytes of model shards written to disk.[/dim]"
     )
     return exit_code
@@ -1032,12 +1204,24 @@ def _cmd_verify(args: argparse.Namespace, console: Console) -> int:
 def _cmd_autopsy_hf(args: argparse.Namespace, console: Console) -> int:
     from .autopsy import autopsy_hf
 
+    if not (math.isfinite(args.lockin_threshold) and 0.0 < args.lockin_threshold <= 1.0):
+        raise SystemExit(
+            f"Error: --lockin-threshold must be a finite number in (0, 1], got {args.lockin_threshold!r}."
+        )
+
     quiet = args.json_output
     if not quiet:
-        decode_note = " + zero-inference concept decode" if args.decode else ""
+        extras: list[str] = []
+        if args.include_down_proj:
+            extras.append("MLP down_proj")
+        if args.check_lockin:
+            extras.append("L_last lock-in")
+        if args.decode:
+            extras.append("concept decode")
+        extra_note = f" + {' + '.join(extras)}" if extras else ""
         console.print(
             f"[bold cyan]Weight MRI Autopsy[/bold cyan] comparing [white]{args.target}[/white] "
-            f"vs [white]{args.ref}[/white]{decode_note} (HTTP Range, 0 bytes saved to disk)..."
+            f"vs [white]{args.ref}[/white]{extra_note} (HTTP Range, 0 bytes saved to disk)..."
         )
 
     report = autopsy_hf(
@@ -1053,11 +1237,14 @@ def _cmd_autopsy_hf(args: argparse.Namespace, console: Console) -> int:
         min_u0_pr=args.min_u0_pr,
         decode=args.decode,
         extra_tokens=args.tokens,
+        include_down_proj=args.include_down_proj,
+        check_lockin=args.check_lockin,
+        lockin_threshold=args.lockin_threshold,
     )
 
     exit_code = 2 if (args.fail_on_issue and report.has_issues) else 0
     if quiet:
-        print(json.dumps(report.to_dict(), indent=2))
+        print(json.dumps(report.to_dict(), indent=2, allow_nan=False))
         return exit_code
 
     # 1. Packaging, dtype, and LayerNorm header
@@ -1065,9 +1252,14 @@ def _cmd_autopsy_hf(args: argparse.Namespace, console: Console) -> int:
     miss_str = str(report.missing_subsystems) if report.missing_subsystems else "none"
     extra_str = f" | Extra: {report.extra_subsystems}" if report.extra_subsystems else ""
     dt_color = "bold red" if report.dtype_downgrade_f16 else "green"
+    commit_line = ""
+    if report.target_commit or report.ref_commit:
+        tc = report.target_commit[:12] if report.target_commit else "local/n/a"
+        rc = report.ref_commit[:12] if report.ref_commit else "local/n/a"
+        commit_line = f"\n  Commits   : [dim]target={tc} vs ref={rc}[/dim]"
     console.print(
         f"\n[bold]Structure & Packaging[/bold]: keys={t_cnt}/{r_cnt} | "
-        f"Missing: [yellow]{miss_str}[/yellow]{extra_str}\n"
+        f"Missing: [yellow]{miss_str}[/yellow]{extra_str}{commit_line}\n"
         f"  Dtypes    : [{dt_color}]{report.t_dtypes}[/{dt_color}] vs {report.r_dtypes}\n"
         f"  LayerNorms: [cyan]{report.norm_verdict}[/cyan]"
     )
@@ -1121,6 +1313,100 @@ def _cmd_autopsy_hf(args: argparse.Namespace, console: Console) -> int:
         f"[bold]Unembedding Audit[/bold]: [cyan]{report.lm_head.verdict}[/cyan]"
     )
 
+    # 3b. Optional --include-down-proj MLP-Channel Forensics
+    if report.mlp_audit is not None:
+        ma = report.mlp_audit
+        if ma.status == "UNSUPPORTED_MOE_OR_MISSING":
+            note_txt = ma.notes[0] if ma.notes else "No shared dense down_proj layers found."
+            console.print(f"\n[bold]MLP-Channel Forensics (--include-down-proj)[/bold]: [dim]{note_txt}[/dim]")
+        else:
+            mtbl = Table(
+                title=(
+                    f"MLP-Channel Forensics across down_proj "
+                    f"({ma.n_probed_mlp}/{ma.total_dense_down_proj_layers} dense layers sampled, "
+                    f"{ma.n_touched_mlp} touched)"
+                )
+            )
+            mtbl.add_column("Layer", style="cyan", justify="right")
+            mtbl.add_column("down_proj Rel", justify="right")
+            mtbl.add_column("o_proj Rel", justify="right")
+            mtbl.add_column("Norm Ratio", justify="right")
+            mtbl.add_column("Cosine", justify="right")
+            mtbl.add_column("Status")
+            for r in ma.layers:
+                if r.shape_mismatch is not None:
+                    mtbl.add_row(f"L{r.layer}", "—", "—", "—", "—", f"[bold red]shape mismatch {r.shape_mismatch}[/bold red]")
+                    continue
+                if r.invalid_reason is not None:
+                    mtbl.add_row(f"L{r.layer}", "—", "—", "—", "—", f"[bold red]invalid ({r.invalid_reason})[/bold red]")
+                    continue
+                o_str = f"{r.o_proj_rel_pct:.2f}%" if r.o_proj_rel_pct is not None else "—"
+                if r.down_proj_rel_pct < 0.05:
+                    mst = "[dim]untouched[/dim]"
+                elif r.layer == ma.peak_layer:
+                    mst = "[bold yellow]PEAK MLP EDIT[/bold yellow]"
+                else:
+                    mst = "[green]edited[/green]"
+                mtbl.add_row(
+                    f"L{r.layer}",
+                    f"{r.down_proj_rel_pct:.2f}%",
+                    o_str,
+                    f"{r.norm_ratio:.4f}x",
+                    f"{r.cosine:.6f}",
+                    mst,
+                )
+            console.print(mtbl)
+
+            if ma.peak_layer is not None and ma.top4_e_pct is not None:
+                attn_str = f"{ma.peak_rel_attn_pct:.2f}%" if ma.peak_rel_attn_pct is not None else "n/a"
+                console.print(
+                    f"[bold]Peak MLP Spectrum (L{ma.peak_layer})[/bold]: "
+                    f"down_proj=[yellow]{ma.peak_rel_mlp_pct:.2f}%[/yellow] vs o_proj={attn_str} | "
+                    f"top1={ma.top1_e_pct:.1f}%, top4=[bold]{ma.top4_e_pct:.1f}%[/bold], top16={ma.top16_e_pct:.1f}% | "
+                    f"stable_rank={ma.stable_rank:.1f}, pr_rank={ma.pr_rank:.1f} | col_top10={ma.col_top10_e_pct:.1f}%\n"
+                    f"  Classification: [cyan]{ma.classification}[/cyan]"
+                )
+            for n in ma.notes:
+                console.print(f"  [dim]{n}[/dim]")
+
+    # 3c. Optional --check-lockin Experimental L_last Lexical Lock-In
+    if report.lockin is not None:
+        li = report.lockin
+        if li.status != "OK":
+            console.print(f"\n[bold]Experimental L_last Lock-In (--check-lockin)[/bold]: [dim]skipped — {li.skipped_reason}[/dim]")
+        else:
+            flag_str = (
+                f"[bold yellow]FLAGGED ({li.n_neurons_above_threshold} neuron(s) >= {li.threshold:.2f})[/bold yellow]"
+                if li.flagged
+                else f"[green]BELOW THRESHOLD (< {li.threshold:.2f})[/green]"
+            )
+            console.print(
+                f"\n[bold]Experimental L_last Lexical Lock-In (L{li.layer}, {li.unembed_key})[/bold]: {flag_str}\n"
+                f"  Vocab scanned: {li.n_vocab_scanned:,}/{li.total_vocab:,} "
+                f"({'full' if li.full_vocab_scanned else 'prefix'}) | "
+                f"median={li.median_pos_cos:.4f}, p99={li.p99_pos_cos:.4f}, max=[bold]{li.max_pos_cos:.4f}[/bold]"
+            )
+            if li.top_neurons:
+                ltbl = Table(title=f"Top L{li.layer} down_proj Columns by Unembedding Cosine (informational)")
+                ltbl.add_column("Neuron", style="cyan", justify="right")
+                ltbl.add_column("Max Cos", justify="right")
+                ltbl.add_column("Norm / Med", justify="right")
+                ltbl.add_column("Top Token")
+                ltbl.add_column("Token ID", justify="right", style="dim")
+                for row in li.top_neurons[: (10 if li.flagged else 5)]:
+                    c_col = "bold yellow" if row["max_cos"] >= li.threshold else "white"
+                    ltbl.add_row(
+                        str(row["neuron"]),
+                        f"[{c_col}]{row['max_cos']:.4f}[/{c_col}]",
+                        f"{row['norm_over_med']:.2f}x",
+                        repr(row["token"]),
+                        str(row["tok_id"]),
+                    )
+                console.print(ltbl)
+            console.print(f"  [dim]{li.clean_ceiling_note}[/dim]")
+            for n in li.notes:
+                console.print(f"  [dim]{n}[/dim]")
+
     # 4. Optional --decode section (Attention Head Bottleneck + Weight-Space Logit Lens)
     if report.head_bottleneck is not None:
         hb = report.head_bottleneck
@@ -1168,6 +1454,12 @@ def _cmd_autopsy_hf(args: argparse.Namespace, console: Console) -> int:
     tag_str = ", ".join(report.tags) if report.tags else "CLEAN / NO_FLAGS"
     v_color = "bold red" if report.has_issues else "bold green"
     console.print(f"\n[bold]Verdict[/bold]: [{v_color}]{tag_str}[/{v_color}]")
+    if not args.include_down_proj and any(t.startswith("NO_CHANGE_IN_SAMPLED_TENSORS") for t in report.tags):
+        console.print(
+            "[dim]Tip: Sampled attention projections matched the base; re-run with "
+            "[white]--include-down-proj[/white] to inspect MLP down_proj layers "
+            "(MEMIT, BadEdit, RMU, MLP-only adapters).[/dim]"
+        )
     disk_note = " | 0 bytes of model shards written to disk." if report.streamed_mb > 0 else ""
     console.print(
         f"[dim]Done in {report.elapsed_s:.1f}s | Streamed: {report.streamed_mb:.1f} MB{disk_note}[/dim]"
@@ -1262,7 +1554,7 @@ def _cmd_dna_hf(args: argparse.Namespace, console: Console) -> int:
         )
         exit_code = 2 if (args.fail_on_bottleneck and bottleneck_hit) else 0
         if quiet:
-            print(json.dumps(rep.to_dict(), indent=2))
+            print(json.dumps(rep.to_dict(), indent=2, allow_nan=False))
             return exit_code
 
         console.print(
@@ -1332,7 +1624,7 @@ def _cmd_dna_hf(args: argparse.Namespace, console: Console) -> int:
     exit_code = 2 if (args.fail_on_bottleneck and rep.spectral is not None and rep.spectral.bottleneck_flagged) else 0
 
     if quiet:
-        print(json.dumps(rep.to_dict(), indent=2))
+        print(json.dumps(rep.to_dict(), indent=2, allow_nan=False))
         return exit_code
 
     console.print(f"\n[bold]Target[/bold]: [white]{rep.target}[/white]")
@@ -1400,9 +1692,15 @@ def _cmd_dna_hf(args: argparse.Namespace, console: Console) -> int:
     tag_str = ", ".join(rep.tags) if rep.tags else rep.status
     t_col = "bold yellow" if rep.status in ("LM_HEAD_FROZEN", "INSUFFICIENT_SIGNAL", "LOW_OVERLAP") else "bold green"
     console.print(f"\n[bold]Verdict[/bold]: [{t_col}]{tag_str}[/{t_col}]")
+    c_bits: list[str] = []
+    if rep.target_commit:
+        c_bits.append(f"target={rep.target_commit[:12]}")
+    if rep.base_commit:
+        c_bits.append(f"base={rep.base_commit[:12]}")
+    c_note = f" | Commits: {', '.join(c_bits)}" if c_bits else ""
     disk_note = " | no model shards written to disk." if rep.streamed_mb > 0 else ""
     console.print(
-        f"[dim]Done in {rep.elapsed_s:.1f}s | Streamed payload: {rep.streamed_mb:.1f} MB{disk_note}[/dim]"
+        f"[dim]Done in {rep.elapsed_s:.1f}s{c_note} | Streamed payload: {rep.streamed_mb:.1f} MB{disk_note}[/dim]"
     )
     return exit_code
 
@@ -1595,6 +1893,22 @@ def main() -> None:
     p_auto.add_argument("--o-proj-threshold", type=float, default=1.65, help="Over-ablation spike threshold (default 1.65)")
     p_auto.add_argument("--min-u0-pr", type=float, default=0.05, help="Min u0 density for over-ablation scar gate (default 0.05)")
     p_auto.add_argument(
+        "--include-down-proj",
+        action="store_true",
+        help="Opt-in MLP-channel forensics: stream paired dense mlp.down_proj layers one at a time (~1.3-1.6 GB extra on 7B/8B BF16 across 6 layers) to catch MEMIT, BadEdit, RMU, and MLP-only adapters",
+    )
+    p_auto.add_argument(
+        "--check-lockin",
+        action="store_true",
+        help="Experimental L_last scale-invariant lexical lock-in check (zero-parent, constant RAM; informational only)",
+    )
+    p_auto.add_argument(
+        "--lockin-threshold",
+        type=float,
+        default=0.90,
+        help="Cosine threshold for experimental --check-lockin readout (default 0.90; 8-model clean ceiling is 0.846)",
+    )
+    p_auto.add_argument(
         "--decode",
         action="store_true",
         help="Run zero-inference Attention Head Bottleneck map + Weight-Space Logit Lens concept decoder (~840 KB, 0 prompts)",
@@ -1641,30 +1955,55 @@ def main() -> None:
     args = parser.parse_args()
     console = Console()
     code = 0
-    if args.command == "scan":
-        code = _cmd_scan(args, console)
-    elif args.command == "scan-hf":
-        code = _cmd_scan_hf(args, console)
-    elif args.command == "compare-hf":
-        code = _cmd_compare_hf(args, console)
-    elif args.command == "autopsy-hf":
-        code = _cmd_autopsy_hf(args, console)
-    elif args.command == "dna-hf":
-        code = _cmd_dna_hf(args, console)
-    elif args.command == "fit-atlas":
-        code = _cmd_fit_atlas(args, console)
-    elif args.command == "pasteurize":
-        code = _cmd_pasteurize(args, console)
-    elif args.command == "heal":
-        code = _cmd_heal(args, console)
-    elif args.command == "heal-hf":
-        code = _cmd_heal_hf(args, console)
-    elif args.command == "sign":
-        code = _cmd_sign(args, console)
-    elif args.command == "verify":
-        code = _cmd_verify(args, console)
-    elif args.command == "verify-hf":
-        code = _cmd_verify_hf(args, console)
+    try:
+        if args.command == "scan":
+            code = _cmd_scan(args, console)
+        elif args.command == "scan-hf":
+            code = _cmd_scan_hf(args, console)
+        elif args.command == "compare-hf":
+            code = _cmd_compare_hf(args, console)
+        elif args.command == "autopsy-hf":
+            code = _cmd_autopsy_hf(args, console)
+        elif args.command == "dna-hf":
+            code = _cmd_dna_hf(args, console)
+        elif args.command == "fit-atlas":
+            code = _cmd_fit_atlas(args, console)
+        elif args.command == "pasteurize":
+            code = _cmd_pasteurize(args, console)
+        elif args.command == "heal":
+            code = _cmd_heal(args, console)
+        elif args.command == "heal-hf":
+            code = _cmd_heal_hf(args, console)
+        elif args.command == "sign":
+            code = _cmd_sign(args, console)
+        elif args.command == "verify":
+            code = _cmd_verify(args, console)
+        elif args.command == "verify-hf":
+            code = _cmd_verify_hf(args, console)
+    except (
+        ValueError,
+        RuntimeError,
+        FileNotFoundError,
+        KeyError,
+        urllib.error.URLError,
+        OSError,
+        struct.error,
+        BufferError,
+    ) as exc:
+        if getattr(args, "json_output", False):
+            print(
+                json.dumps(
+                    {
+                        "error": str(exc),
+                        "error_type": type(exc).__name__,
+                        "command": args.command,
+                    },
+                    indent=2,
+                    allow_nan=False,
+                )
+            )
+            sys.exit(1)
+        raise
     if code:
         sys.exit(code)
 

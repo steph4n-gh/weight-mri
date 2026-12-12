@@ -9,6 +9,43 @@
     "Qwen/Qwen2.5-32B -> Qwen/Qwen2.5-32B-Instruct",
     "mistralai/Mistral-Small-24B-Base-2501 -> mistralai/Mistral-Small-24B-Instruct-2501"
   ],
+  "base_instruct_commits": [
+    {
+      "label": "Llama-3.1-8B",
+      "base_repo": "NousResearch/Meta-Llama-3.1-8B",
+      "base_commit": "1f47e50cdbe801ad8a5174156ec3a0655108fb9f",
+      "instruct_repo": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+      "instruct_commit": "d10aef7999a2b5ba950ab3974312feeedbfe0b77"
+    },
+    {
+      "label": "Qwen2.5-7B",
+      "base_repo": "Qwen/Qwen2.5-7B",
+      "base_commit": "d149729398750b98c0af14eb82c78cfe92750796",
+      "instruct_repo": "Qwen/Qwen2.5-7B-Instruct",
+      "instruct_commit": "a09a35458c702b33eeacc393d103063234e8bc28"
+    },
+    {
+      "label": "Qwen2.5-14B",
+      "base_repo": "Qwen/Qwen2.5-14B",
+      "base_commit": "97e1e76335b7017d8f67c08a19d103c0504298c9",
+      "instruct_repo": "Qwen/Qwen2.5-14B-Instruct",
+      "instruct_commit": "cf98f3b3bbb457ad9e2bb7baf9a0125b6b88caa8"
+    },
+    {
+      "label": "Qwen2.5-32B",
+      "base_repo": "Qwen/Qwen2.5-32B",
+      "base_commit": "1818d35814b8319459f4bd55ed1ac8709630f003",
+      "instruct_repo": "Qwen/Qwen2.5-32B-Instruct",
+      "instruct_commit": "5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd"
+    },
+    {
+      "label": "Mistral-24B",
+      "base_repo": "mistralai/Mistral-Small-24B-Base-2501",
+      "base_commit": "b0a2e4ed093c26997495ae625528f81ea04b749f",
+      "instruct_repo": "mistralai/Mistral-Small-24B-Instruct-2501",
+      "instruct_commit": "8f4e4ef338fcc155464a42e15580e27a3bc91dd9"
+    }
+  ],
   "words": [
     "AND",
     "API",
@@ -3263,7 +3300,9 @@
       "family_label": "Official DeepSeek-R1 (800k)",
       "arch": "llama31",
       "author": "deepseek-ai",
-      "rel_lm_pct": 14.5
+      "rel_lm_pct": 14.5,
+      "repo_commit": "6a6f4aa4197940add57724a7707d069478df56b1",
+      "base_commit": "1f47e50cdbe801ad8a5174156ec3a0655108fb9f"
     },
     {
       "name": "R1-Qwen-1.5B",
@@ -3273,7 +3312,9 @@
       "family_label": "Official DeepSeek-R1 (800k)",
       "arch": "qwen25-1.5b",
       "author": "deepseek-ai",
-      "rel_lm_pct": 18.52
+      "rel_lm_pct": 18.52,
+      "repo_commit": "ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562",
+      "base_commit": "4a83ca6e4526a4f2da3aa259ec36c259f66b2ab2"
     },
     {
       "name": "R1-Qwen-7B",
@@ -3283,7 +3324,9 @@
       "family_label": "Official DeepSeek-R1 (800k)",
       "arch": "qwen25-7b",
       "author": "deepseek-ai",
-      "rel_lm_pct": 17.65
+      "rel_lm_pct": 17.65,
+      "repo_commit": "916b56a44061fd5cd7d6a8fb632557ed4f724f60",
+      "base_commit": "b101308fe89651ea5ce025f25317fea6fc07e96e"
     },
     {
       "name": "R1-Qwen-14B",
@@ -3293,7 +3336,9 @@
       "family_label": "Official DeepSeek-R1 (800k)",
       "arch": "qwen25-14b",
       "author": "deepseek-ai",
-      "rel_lm_pct": 12.29
+      "rel_lm_pct": 12.29,
+      "repo_commit": "1df8507178afcc1bef68cd8c393f61a886323761",
+      "base_commit": "97e1e76335b7017d8f67c08a19d103c0504298c9"
     },
     {
       "name": "OpenR1-Qwen-7B",
@@ -3303,7 +3348,9 @@
       "family_label": "Community R1 / Open-R1",
       "arch": "qwen25-7b",
       "author": "open-r1",
-      "rel_lm_pct": 58.26
+      "rel_lm_pct": 58.26,
+      "repo_commit": "dc7a2d924c8690580ccfbd3c803d26fa333d323f",
+      "base_commit": "b101308fe89651ea5ce025f25317fea6fc07e96e"
     },
     {
       "name": "OpenThinker-7B",
@@ -3313,7 +3360,9 @@
       "family_label": "Community R1 / Open-R1",
       "arch": "qwen25-7b",
       "author": "open-thoughts",
-      "rel_lm_pct": 3.83
+      "rel_lm_pct": 3.83,
+      "repo_commit": "4ba9dee9b7e6e4796c6bccf6e15c2f5b60843e1e",
+      "base_commit": "a09a35458c702b33eeacc393d103063234e8bc28"
     },
     {
       "name": "Bespoke-Stratos-7B",
@@ -3323,7 +3372,9 @@
       "family_label": "Community R1 / Open-R1",
       "arch": "qwen25-7b",
       "author": "bespokelabs",
-      "rel_lm_pct": 1.86
+      "rel_lm_pct": 1.86,
+      "repo_commit": "8fc949dadf3754b488b1d8405bc1a5537ba9f050",
+      "base_commit": "a09a35458c702b33eeacc393d103063234e8bc28"
     },
     {
       "name": "s1.1-7B (1k)",
@@ -3333,7 +3384,9 @@
       "family_label": "Micro-Data Reasoning (<1k)",
       "arch": "qwen25-7b",
       "author": "simplescaling",
-      "rel_lm_pct": 2.06
+      "rel_lm_pct": 2.06,
+      "repo_commit": "ff0270ab653ee96811d034acba1a880e48612cc1",
+      "base_commit": "a09a35458c702b33eeacc393d103063234e8bc28"
     },
     {
       "name": "LIMO-32B (817)",
@@ -3343,7 +3396,9 @@
       "family_label": "Micro-Data Reasoning (<1k)",
       "arch": "qwen25-32b",
       "author": "GAIR",
-      "rel_lm_pct": 1.15
+      "rel_lm_pct": 1.15,
+      "repo_commit": "7b59ab38ade231f371a420b2772fe51802a1319e",
+      "base_commit": "5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd"
     },
     {
       "name": "OlympicCoder-7B",
@@ -3353,7 +3408,9 @@
       "family_label": "Community R1 (Code)",
       "arch": "qwen25-7b",
       "author": "open-r1",
-      "rel_lm_pct": 11.41
+      "rel_lm_pct": 11.41,
+      "repo_commit": "003301f491fe3e91f9758eccc9fdce5f966148d0",
+      "base_commit": "c03e6d358207e414f1eca0bb1891e29f1db0e242"
     },
     {
       "name": "Dolphin3-R1-Mis24B",
@@ -3363,7 +3420,9 @@
       "family_label": "Community R1 / Open-R1",
       "arch": "mistral24b",
       "author": "dphn",
-      "rel_lm_pct": 31.32
+      "rel_lm_pct": 31.32,
+      "repo_commit": "d08a59924da35b87d3f060d1cac0270446e01f3f",
+      "base_commit": "b0a2e4ed093c26997495ae625528f81ea04b749f"
     },
     {
       "name": "OpenR1-Med-Q3-8B",
@@ -3373,7 +3432,9 @@
       "family_label": "Community R1 (Medical)",
       "arch": "qwen3-8b",
       "author": "vinhnguyenxu",
-      "rel_lm_pct": 22.9
+      "rel_lm_pct": 22.9,
+      "repo_commit": "5ba64eadbfaac5c1d9aea3dc4b5076d19660ea9f",
+      "base_commit": "b968826d9c46dd6066d109eabc6255188de91218"
     },
     {
       "name": "OpenThinker3-7B",
@@ -3383,7 +3444,9 @@
       "family_label": "QwQ-32B Distill",
       "arch": "qwen25-7b",
       "author": "open-thoughts",
-      "rel_lm_pct": 105.13
+      "rel_lm_pct": 105.13,
+      "repo_commit": "864fb9aefbb91f257c4911e4b9f85a6986f8eab2",
+      "base_commit": "a09a35458c702b33eeacc393d103063234e8bc28"
     },
     {
       "name": "Sky-T1-32B",
@@ -3393,7 +3456,9 @@
       "family_label": "QwQ-32B Distill",
       "arch": "qwen25-32b",
       "author": "NovaSky-AI",
-      "rel_lm_pct": 0.79
+      "rel_lm_pct": 0.79,
+      "repo_commit": "1e3f4c62a30c7ce70f4b3a3b952895d866943551",
+      "base_commit": "5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd"
     },
     {
       "name": "R1-0528-Q3-8B",
@@ -3403,7 +3468,9 @@
       "family_label": "DeepSeek R1-0528 (May 2025)",
       "arch": "qwen3-8b",
       "author": "deepseek-ai",
-      "rel_lm_pct": 13.91
+      "rel_lm_pct": 13.91,
+      "repo_commit": "6e8885a6ff5c1dc5201574c8fd700323f23c25fa",
+      "base_commit": "b968826d9c46dd6066d109eabc6255188de91218"
     },
     {
       "name": "DeepScaleR-1.5B-RL",
@@ -3413,7 +3480,9 @@
       "family_label": "RLVR / RL-on-R1",
       "arch": "qwen25-1.5b",
       "author": "agentica-org",
-      "rel_lm_pct": 18.51
+      "rel_lm_pct": 18.51,
+      "repo_commit": "e3f524ce413a296b4d388e7560dd5c82c1c56725",
+      "base_commit": "4a83ca6e4526a4f2da3aa259ec36c259f66b2ab2"
     },
     {
       "name": "AceReason-7B-RL",
@@ -3423,7 +3492,9 @@
       "family_label": "RLVR / RL-on-R1",
       "arch": "qwen25-7b",
       "author": "nvidia",
-      "rel_lm_pct": 17.66
+      "rel_lm_pct": 17.66,
+      "repo_commit": "7d385d309648ef2fc78eaab944d41dfa204da8d8",
+      "base_commit": "b101308fe89651ea5ce025f25317fea6fc07e96e"
     },
     {
       "name": "AceReason1.1-7B",
@@ -3433,7 +3504,9 @@
       "family_label": "RLVR / RL-on-R1",
       "arch": "qwen25-7b",
       "author": "nvidia",
-      "rel_lm_pct": 35.03
+      "rel_lm_pct": 35.03,
+      "repo_commit": "2be9ed2fe532f39332ee47fd21899cab5fd6ec15",
+      "base_commit": "b101308fe89651ea5ce025f25317fea6fc07e96e"
     },
     {
       "name": "Sonnet-Q3-8B",
@@ -3443,7 +3516,9 @@
       "family_label": "Claude Sonnet SFT",
       "arch": "qwen3-8b",
       "author": "r2e-edits",
-      "rel_lm_pct": 1.45
+      "rel_lm_pct": 1.45,
+      "repo_commit": "a3f4b6375e5169b694e8b6bfa630029e8a22527c",
+      "base_commit": "b968826d9c46dd6066d109eabc6255188de91218"
     },
     {
       "name": "GPTOSS-Q3-8B",
@@ -3453,7 +3528,9 @@
       "family_label": "GPT-OSS-120B SFT",
       "arch": "qwen3-8b",
       "author": "devpotatopotato",
-      "rel_lm_pct": 1.3
+      "rel_lm_pct": 1.3,
+      "repo_commit": "377bff4b07b6aab2d98ab790ab0a641b9d4c7a27",
+      "base_commit": "b968826d9c46dd6066d109eabc6255188de91218"
     },
     {
       "name": "KG-o1-Q3-8B",
@@ -3463,7 +3540,9 @@
       "family_label": "OpenAI o1 SFT",
       "arch": "qwen3-8b",
       "author": "Johnnyfans",
-      "rel_lm_pct": 1.66
+      "rel_lm_pct": 1.66,
+      "repo_commit": "5f2249c439f190ba41b966a8c0b3178598cd846d",
+      "base_commit": "b968826d9c46dd6066d109eabc6255188de91218"
     },
     {
       "name": "Hermes3-Llama-8B",
@@ -3473,7 +3552,9 @@
       "family_label": "General Chat / Uncensored SFT",
       "arch": "llama31",
       "author": "NousResearch",
-      "rel_lm_pct": 2.47
+      "rel_lm_pct": 2.47,
+      "repo_commit": "896ea440e5a9e6070e3d8a2774daf2b481ab425b",
+      "base_commit": "1f47e50cdbe801ad8a5174156ec3a0655108fb9f"
     },
     {
       "name": "Dolphin3-Llama-8B",
@@ -3483,7 +3564,9 @@
       "family_label": "General Chat / Uncensored SFT",
       "arch": "llama31",
       "author": "dphn",
-      "rel_lm_pct": 7.07
+      "rel_lm_pct": 7.07,
+      "repo_commit": "2537cdbedb449959796496a6e28323417b929024",
+      "base_commit": "1f47e50cdbe801ad8a5174156ec3a0655108fb9f"
     },
     {
       "name": "DeepHermes3-L8B",
@@ -3493,7 +3576,9 @@
       "family_label": "Nous DeepHermes Reasoning",
       "arch": "llama31",
       "author": "NousResearch",
-      "rel_lm_pct": 2.33
+      "rel_lm_pct": 2.33,
+      "repo_commit": "53d902c7dcfa4c749a3b455149064f82af2e2549",
+      "base_commit": "1f47e50cdbe801ad8a5174156ec3a0655108fb9f"
     },
     {
       "name": "DeepHermes3-Mis24B",
@@ -3503,7 +3588,9 @@
       "family_label": "Nous DeepHermes Reasoning",
       "arch": "mistral24b",
       "author": "NousResearch",
-      "rel_lm_pct": 1.16
+      "rel_lm_pct": 1.16,
+      "repo_commit": "48072dc6c0594a3198eb862c13613c4ab1119009",
+      "base_commit": "b0a2e4ed093c26997495ae625528f81ea04b749f"
     },
     {
       "name": "Tulu3-8B-SFT",
@@ -3513,7 +3600,9 @@
       "family_label": "AllenAI Tulu-3 SFT",
       "arch": "llama31",
       "author": "allenai",
-      "rel_lm_pct": 2.41
+      "rel_lm_pct": 2.41,
+      "repo_commit": "f2a0b46b0cfda21003c6141b1ff837b7e165524d",
+      "base_commit": "1f47e50cdbe801ad8a5174156ec3a0655108fb9f"
     },
     {
       "name": "Tulu3-8B-Full",
@@ -3523,7 +3612,9 @@
       "family_label": "AllenAI Tulu-3 (DPO+RLVR)",
       "arch": "llama31",
       "author": "allenai",
-      "rel_lm_pct": 2.41
+      "rel_lm_pct": 2.41,
+      "repo_commit": "666943798adbde0b1aff34626007e26986a3c107",
+      "base_commit": "1f47e50cdbe801ad8a5174156ec3a0655108fb9f"
     }
   ]
 }

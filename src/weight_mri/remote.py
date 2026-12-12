@@ -95,7 +95,7 @@ SUPPORTED_GGUF_TYPES: frozenset[int] = frozenset(_GGUF_BLOCK_SPEC.keys())
 
 
 def _hf_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
-    headers = {"User-Agent": "weight-mri/0.4"}
+    headers = {"User-Agent": "weight-mri/0.5"}
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -104,12 +104,82 @@ def _hf_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     return headers
 
 
-def _urlopen_with_retry(req: urllib.request.Request, timeout: int, retries: int = 2) -> bytes:
+_ORIG_URLOPEN = urllib.request.urlopen
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _validate_commit(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if _COMMIT_SHA_RE.match(s):
+        return s.lower()
+    return None
+
+
+def _record_commit(current: str | None, observed: str | None, context: str = "remote fetch") -> str | None:
+    """Record a validated 40-char HF commit SHA and fail loudly if a later response conflicts."""
+    obs = _validate_commit(observed)
+    if obs is None:
+        return current
+    cur = _validate_commit(current)
+    if cur is None:
+        return obs
+    if cur != obs:
+        raise RuntimeError(
+            f"Conflicting HF repo commit observed during {context}: expected {cur}, got {obs}. "
+            "Pin --revision to an immutable 40-character commit SHA."
+        )
+    return cur
+
+
+class _CommitRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Capture Hugging Face's ``X-Repo-Commit`` header on 302 LFS/Xet redirects (0 extra requests)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.commit: str | None = None
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        c = headers.get("X-Repo-Commit") if headers is not None else None
+        vc = _validate_commit(c)
+        if vc:
+            self.commit = _record_commit(self.commit, vc, context="HTTP redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_url_with_commit(req: urllib.request.Request, timeout: int):
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        # Preserve monkeypatchability in unit tests
+        return urllib.request.urlopen(req, timeout=timeout), None
+    tracker = _CommitRedirectHandler()
+    opener = urllib.request.build_opener(tracker)
+    return opener.open(req, timeout=timeout), tracker
+
+
+def _extract_commit(resp: Any, tracker: _CommitRedirectHandler | None) -> str | None:
+    headers = getattr(resp, "headers", None)
+    direct = _validate_commit(headers.get("X-Repo-Commit") if headers is not None else None)
+    tracked = _validate_commit(tracker.commit) if (tracker is not None and tracker.commit) else None
+    if direct and tracked and direct != tracked:
+        raise RuntimeError(
+            f"Conflicting HF repo commit between redirect and response: expected {tracked}, got {direct}"
+        )
+    return direct or tracked
+
+
+def _urlopen_with_retry_commit(
+    req: urllib.request.Request,
+    timeout: int,
+    retries: int = 2,
+) -> tuple[bytes, str | None]:
     last_err: Exception | None = None
     for attempt in range(retries + 1):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read()
+            resp, tracker = _open_url_with_commit(req, timeout=timeout)
+            with resp:
+                commit = _extract_commit(resp, tracker)
+                return resp.read(), commit
         except (TimeoutError, urllib.error.URLError, OSError) as exc:
             # Do not retry HTTP 4xx client errors (401/403/404)
             if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500:
@@ -121,15 +191,26 @@ def _urlopen_with_retry(req: urllib.request.Request, timeout: int, retries: int 
     raise last_err
 
 
-def http_get(url: str, timeout: int = 60) -> bytes:
+def _http_get_with_commit(url: str, timeout: int = 60) -> tuple[bytes, str | None]:
     req = urllib.request.Request(url, headers=_hf_headers())
-    return _urlopen_with_retry(req, timeout=timeout)
+    return _urlopen_with_retry_commit(req, timeout=timeout)
+
+
+def http_get(url: str, timeout: int = 60) -> bytes:
+    data, _ = _http_get_with_commit(url, timeout=timeout)
+    return data
 
 
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 
 
-def http_range(url: str, start: int, end: int, timeout: int = 120, retries: int = 2) -> bytes:
+def _http_range_with_commit(
+    url: str,
+    start: int,
+    end: int,
+    timeout: int = 120,
+    retries: int = 2,
+) -> tuple[bytes, str | None]:
     if start < 0 or end < start:
         raise ValueError(f"Invalid HTTP byte range: start={start}, end={end}")
     max_expected = end - start + 1
@@ -137,7 +218,8 @@ def http_range(url: str, start: int, end: int, timeout: int = 120, retries: int 
     last_err: Exception | None = None
     for attempt in range(retries + 1):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp, tracker = _open_url_with_commit(req, timeout=timeout)
+            with resp:
                 status = getattr(resp, "status", None)
                 if status is None and hasattr(resp, "getcode"):
                     status = resp.getcode()
@@ -146,6 +228,7 @@ def http_range(url: str, start: int, end: int, timeout: int = 120, retries: int 
                         f"Server ignored HTTP Range request (status={status}, expected 206 Partial Content) for {url}"
                     )
 
+                commit = _extract_commit(resp, tracker)
                 headers = getattr(resp, "headers", None)
                 cr = headers.get("Content-Range") if headers is not None else None
                 expected_len = max_expected
@@ -154,9 +237,20 @@ def http_range(url: str, start: int, end: int, timeout: int = 120, retries: int 
                     if not m:
                         raise RuntimeError(f"Malformed Content-Range header {cr!r} for {url}")
                     r_start, r_end = int(m.group(1)), int(m.group(2))
+                    total_str = m.group(3)
+                    r_total = None if total_str == "*" else int(total_str)
+                    if r_total is not None and (r_total <= 0 or r_start >= r_total or r_end >= r_total):
+                        raise RuntimeError(
+                            f"Impossible Content-Range {cr!r} for requested bytes={start}-{end} on {url}"
+                        )
                     if r_start != start or r_end < r_start or r_end > end:
                         raise RuntimeError(
                             f"Unexpected Content-Range {cr!r} for requested bytes={start}-{end} on {url}"
+                        )
+                    # Allow short range ONLY when legitimately clamped at exact EOF (r_end == r_total - 1)
+                    if r_end < end and not (r_total is not None and r_end == r_total - 1):
+                        raise RuntimeError(
+                            f"Short non-EOF Content-Range {cr!r} for requested bytes={start}-{end} on {url}"
                         )
                     expected_len = r_end - r_start + 1
                 elif headers is not None and headers.get("Content-Length") is not None:
@@ -176,7 +270,7 @@ def http_range(url: str, start: int, end: int, timeout: int = 120, retries: int 
                     raise OSError(
                         f"Truncated HTTP Range response: received {len(data)} of {expected_len} bytes for {url}"
                     )
-                return data
+                return data, commit
         except (TimeoutError, urllib.error.URLError, OSError) as exc:
             if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500:
                 raise
@@ -187,11 +281,23 @@ def http_range(url: str, start: int, end: int, timeout: int = 120, retries: int 
     raise last_err
 
 
+def http_range(url: str, start: int, end: int, timeout: int = 120, retries: int = 2) -> bytes:
+    data, _ = _http_range_with_commit(url, start, end, timeout=timeout, retries=retries)
+    return data
+
+
 def parse_safetensors_header_bytes(header_bytes: bytes) -> dict[str, Any]:
     return json.loads(header_bytes.decode("utf-8"))
 
 
 def decode_safetensors_tensor(raw: bytes, dtype_name: str, shape: list[int]) -> torch.Tensor:
+    numel = 1
+    for d in shape:
+        numel *= int(d)
+    if numel == 0:
+        if len(raw) != 0:
+            raise ValueError(f"Expected 0 bytes for empty shape {shape}, got {len(raw)}")
+        return torch.empty(shape, dtype=torch.int64 if dtype_name == "U32" else torch.float32)
     if dtype_name == "U32":
         arr = np.frombuffer(raw, dtype=np.uint32).reshape(shape).copy()
         return torch.from_numpy(arr.astype(np.int64))
@@ -572,14 +678,21 @@ def parse_gguf_remote(
     revision: str = "main",
     header_mb: int = 12,
 ) -> dict[str, Any]:
-    """Fetch and parse a remote GGUF header via HTTP Range (auto-retries up to 48 MB)."""
-    url = f"https://huggingface.co/{repo_id}/resolve/{revision}/{filename}"
+    """Fetch and parse a remote GGUF header via HTTP Range (auto-retries up to 48 MB, pins commit SHA)."""
+    resolved_commit: str | None = _validate_commit(revision)
     for mb in (header_mb, max(header_mb * 2, 24), 48):
-        buf = http_range(url, 0, mb * 1024 * 1024 - 1, timeout=120)
+        eff_rev = resolved_commit or revision
+        url = f"https://huggingface.co/{repo_id}/resolve/{eff_rev}/{filename}"
+        buf, commit = _http_range_with_commit(url, 0, mb * 1024 * 1024 - 1, timeout=120)
+        resolved_commit = _record_commit(resolved_commit, commit, context=f"GGUF header {repo_id}/{filename}")
         try:
             parsed = parse_gguf_header_bytes(buf)
-            parsed["url"] = url
+            pinned_rev = resolved_commit or revision
+            parsed["repo_id"] = repo_id
+            parsed["revision"] = revision
+            parsed["url"] = f"https://huggingface.co/{repo_id}/resolve/{pinned_rev}/{filename}"
             parsed["filename"] = filename
+            parsed["resolved_commit"] = resolved_commit
             return parsed
         except BufferError:
             continue
@@ -622,8 +735,22 @@ def fetch_gguf_tensor_remote(
     for d in dims:
         numel *= d
     n_blocks, nbytes = _gguf_tensor_nbytes(numel, ttype, max_blocks=max_q8_blocks)
+    if nbytes == 0:
+        return torch.empty(dims, dtype=torch.float32), 0.0
+    if parsed.get("repo_id") and parsed.get("filename"):
+        eff_rev = parsed.get("resolved_commit") or parsed.get("revision") or "main"
+        url = f"https://huggingface.co/{parsed['repo_id']}/resolve/{eff_rev}/{parsed['filename']}"
+        parsed["url"] = url
+    else:
+        url = parsed["url"]
     start = parsed["data_start"] + offset
-    raw = http_range(parsed["url"], start, start + nbytes - 1, timeout=120)
+    raw, commit = _http_range_with_commit(url, start, start + nbytes - 1, timeout=120)
+    new_commit = _record_commit(
+        parsed.get("resolved_commit"), commit, context=f"GGUF tensor {name}"
+    )
+    parsed["resolved_commit"] = new_commit
+    if new_commit and parsed.get("repo_id") and parsed.get("filename"):
+        parsed["url"] = f"https://huggingface.co/{parsed['repo_id']}/resolve/{new_commit}/{parsed['filename']}"
     tensor = _decode_gguf_bytes(raw, dims, ttype, n_blocks)
     return tensor, nbytes / (1024 * 1024)
 
@@ -705,6 +832,7 @@ class RemoteSafetensorsIndex:
     single_header: dict[str, Any] | None = None
     single_data_start: int = 0
     config: dict[str, Any] = field(default_factory=dict)
+    resolved_commit: str | None = None
     _shard_headers: dict[str, tuple[dict[str, Any], int]] = field(default_factory=dict, repr=False)
 
     @property
@@ -715,25 +843,61 @@ class RemoteSafetensorsIndex:
     def is_mlx_quantized(self) -> bool:
         return is_mlx_quantized_keys(self.tensor_names)
 
+    @property
+    def effective_revision(self) -> str:
+        return self.resolved_commit or self.revision
+
+    def record_commit(self, observed: str | None, context: str = "remote safetensors fetch") -> None:
+        self.resolved_commit = _record_commit(self.resolved_commit, observed, context=context)
+
+    def is_tensor_mlx_quantized(self, actual_key: str) -> bool:
+        """Check whether THIS specific tensor is stored as an MLX ``U32`` affine-quantized triplet."""
+        if not actual_key.endswith(".weight") or actual_key not in self.weight_map:
+            return False
+        base = actual_key[:-7]
+        if f"{base}.scales" not in self.weight_map or f"{base}.biases" not in self.weight_map:
+            return False
+        base_url = f"https://huggingface.co/{self.repo_id}/resolve/{self.effective_revision}"
+        hdr, _ = _get_shard_header(self, base_url, self.weight_map[actual_key])
+        info = hdr.get(actual_key)
+        return isinstance(info, dict) and info.get("dtype") == "U32"
+
 
 def open_hf_safetensors(
     repo_id: str,
     revision: str = "main",
     prefix: str = "",
 ) -> RemoteSafetensorsIndex:
-    """Read only the tiny JSON index/header of a Hugging Face safetensors repo (0 shards saved)."""
-    base_url = f"https://huggingface.co/{repo_id}/resolve/{revision}"
+    """Read only the tiny JSON index/header of a Hugging Face safetensors repo (0 shards saved).
+
+    Pins subsequent requests to the first observed 40-char ``X-Repo-Commit`` SHA and raises
+    ``RuntimeError`` if a conflicting commit is observed mid-read.
+    """
     cfg: dict[str, Any] = {}
+    resolved_commit: str | None = _validate_commit(revision)
+
+    def _base_url() -> str:
+        return f"https://huggingface.co/{repo_id}/resolve/{resolved_commit or revision}"
+
     for cfg_name in (f"{prefix}config.json", "config.json"):
         try:
-            cfg = json.loads(http_get(f"{base_url}/{cfg_name}", timeout=15).decode("utf-8"))
+            cfg_raw, commit = _http_get_with_commit(f"{_base_url()}/{cfg_name}", timeout=15)
+            resolved_commit = _record_commit(resolved_commit, commit, context=f"{repo_id}/{cfg_name}")
+            cfg = json.loads(cfg_raw.decode("utf-8"))
             break
+        except RuntimeError:
+            raise
         except Exception:
             pass
 
     # Try sharded index first
     try:
-        idx_raw = http_get(f"{base_url}/{prefix}model.safetensors.index.json", timeout=20)
+        idx_raw, commit = _http_get_with_commit(
+            f"{_base_url()}/{prefix}model.safetensors.index.json", timeout=20
+        )
+        resolved_commit = _record_commit(
+            resolved_commit, commit, context=f"{repo_id}/{prefix}model.safetensors.index.json"
+        )
         idx = json.loads(idx_raw.decode("utf-8"))
         wmap = {k: f"{prefix}{v}" for k, v in idx["weight_map"].items()}
         return RemoteSafetensorsIndex(
@@ -743,15 +907,30 @@ def open_hf_safetensors(
             is_sharded=True,
             weight_map=wmap,
             config=cfg,
+            resolved_commit=resolved_commit,
         )
-    except Exception:
+    except RuntimeError:
+        raise
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+    except (KeyError, ValueError, UnicodeDecodeError):
         pass
 
     # Fallback: single model.safetensors file
     single_file = f"{prefix}model.safetensors"
-    url = f"{base_url}/{single_file}"
-    hdr_len = struct.unpack("<Q", http_range(url, 0, 7))[0]
-    hdr = parse_safetensors_header_bytes(http_range(url, 8, 8 + hdr_len - 1))
+    url = f"{_base_url()}/{single_file}"
+    len_bytes, commit_len = _http_range_with_commit(url, 0, 7)
+    resolved_commit = _record_commit(resolved_commit, commit_len, context=f"{repo_id}/{single_file}")
+    if len(len_bytes) < 8:
+        raise RuntimeError(f"Truncated safetensors header length ({len(len_bytes)} < 8 bytes) for {repo_id}/{single_file}")
+    url = f"{_base_url()}/{single_file}"
+    hdr_len = struct.unpack("<Q", len_bytes)[0]
+    if hdr_len <= 0:
+        raise RuntimeError(f"Invalid safetensors header length ({hdr_len}) for {repo_id}/{single_file}")
+    hdr_raw, commit_hdr = _http_range_with_commit(url, 8, 8 + hdr_len - 1)
+    resolved_commit = _record_commit(resolved_commit, commit_hdr, context=f"{repo_id}/{single_file}")
+    hdr = parse_safetensors_header_bytes(hdr_raw)
     wmap = {k: single_file for k in hdr if k != "__metadata__"}
     return RemoteSafetensorsIndex(
         repo_id=repo_id,
@@ -762,6 +941,7 @@ def open_hf_safetensors(
         single_header=hdr,
         single_data_start=8 + hdr_len,
         config=cfg,
+        resolved_commit=resolved_commit,
     )
 
 
@@ -787,12 +967,37 @@ def _get_shard_header(idx: RemoteSafetensorsIndex, base_url: str, shard: str) ->
         return idx.single_header, idx.single_data_start
     if shard in idx._shard_headers:
         return idx._shard_headers[shard]
-    url = f"{base_url}/{shard}"
-    hdr_len = struct.unpack("<Q", http_range(url, 0, 7))[0]
-    hdr = parse_safetensors_header_bytes(http_range(url, 8, 8 + hdr_len - 1))
+    eff_base = f"https://huggingface.co/{idx.repo_id}/resolve/{idx.effective_revision}"
+    url = f"{eff_base}/{shard}"
+    len_bytes, commit = _http_range_with_commit(url, 0, 7)
+    idx.record_commit(commit, context=f"{idx.repo_id}/{shard} header")
+    if len(len_bytes) < 8:
+        raise RuntimeError(f"Truncated safetensors header length ({len(len_bytes)} < 8 bytes) for {idx.repo_id}/{shard}")
+    eff_base = f"https://huggingface.co/{idx.repo_id}/resolve/{idx.effective_revision}"
+    url = f"{eff_base}/{shard}"
+    hdr_len = struct.unpack("<Q", len_bytes)[0]
+    if hdr_len <= 0:
+        raise RuntimeError(f"Invalid safetensors header length ({hdr_len}) for {idx.repo_id}/{shard}")
+    hdr_raw, commit2 = _http_range_with_commit(url, 8, 8 + hdr_len - 1)
+    idx.record_commit(commit2, context=f"{idx.repo_id}/{shard} header")
+    hdr = parse_safetensors_header_bytes(hdr_raw)
     data_start = 8 + hdr_len
     idx._shard_headers[shard] = (hdr, data_start)
     return hdr, data_start
+
+
+def get_hf_tensor_shape(idx: RemoteSafetensorsIndex, key: str) -> list[int] | None:
+    """Return tensor shape from cached/fetched safetensors header without streaming tensor data."""
+    actual = _resolve_key(idx, key)
+    if actual is None:
+        return None
+    base_url = f"https://huggingface.co/{idx.repo_id}/resolve/{idx.effective_revision}"
+    shard = idx.weight_map[actual]
+    hdr, _ = _get_shard_header(idx, base_url, shard)
+    info = hdr.get(actual)
+    if not isinstance(info, dict) or "shape" not in info:
+        return None
+    return [int(d) for d in info["shape"]]
 
 
 def _fetch_raw_safetensors_key(
@@ -802,9 +1007,15 @@ def _fetch_raw_safetensors_key(
 ) -> tuple[torch.Tensor, str, int]:
     shard = idx.weight_map[actual_key]
     hdr, data_start = _get_shard_header(idx, base_url, shard)
+    eff_base = f"https://huggingface.co/{idx.repo_id}/resolve/{idx.effective_revision}"
     info = hdr[actual_key]
     s, e = info["data_offsets"]
-    raw = http_range(f"{base_url}/{shard}", data_start + s, data_start + e - 1)
+    if e < s:
+        raise RuntimeError(f"Invalid safetensors data_offsets [{s}, {e}] for {idx.repo_id}/{actual_key}")
+    if e == s:
+        return decode_safetensors_tensor(b"", info["dtype"], info["shape"]), info["dtype"], 0
+    raw, commit = _http_range_with_commit(f"{eff_base}/{shard}", data_start + s, data_start + e - 1)
+    idx.record_commit(commit, context=f"{idx.repo_id}/{actual_key}")
     return decode_safetensors_tensor(raw, info["dtype"], info["shape"]), info["dtype"], len(raw)
 
 
@@ -823,7 +1034,7 @@ def stream_hf_tensors(
     """
     t0 = time.time()
     idx = index or open_hf_safetensors(repo_id, revision=revision, prefix=prefix)
-    base_url = f"https://huggingface.co/{repo_id}/resolve/{revision}"
+    base_url = f"https://huggingface.co/{repo_id}/resolve/{idx.effective_revision}"
     mlx_bits, mlx_gs = _mlx_quant_params(idx.config)
 
     by_shard: dict[str, list[tuple[str, str]]] = {}
@@ -838,12 +1049,18 @@ def stream_hf_tensors(
     total_bytes = 0
     for shard, pairs in by_shard.items():
         hdr, data_start = _get_shard_header(idx, base_url, shard)
-        url = f"{base_url}/{shard}"
         for req_key, actual in pairs:
             info = hdr[actual]
             s, e = info["data_offsets"]
-            raw = http_range(url, data_start + s, data_start + e - 1)
-            total_bytes += len(raw)
+            if e < s:
+                raise RuntimeError(f"Invalid safetensors data_offsets [{s}, {e}] for {repo_id}/{actual}")
+            if e == s:
+                raw = b""
+            else:
+                url = f"https://huggingface.co/{repo_id}/resolve/{idx.effective_revision}/{shard}"
+                raw, commit = _http_range_with_commit(url, data_start + s, data_start + e - 1)
+                idx.record_commit(commit, context=f"{repo_id}/{actual}")
+                total_bytes += len(raw)
             ten = decode_safetensors_tensor(raw, info["dtype"], info["shape"])
 
             # Transparent MLX 2/4/8-bit unpacking
@@ -869,14 +1086,18 @@ def _fetch_safetensors_row(
 ) -> tuple[torch.Tensor, str]:
     shard = idx.weight_map[actual_key]
     hdr, data_start = _get_shard_header(idx, base_url, shard)
+    eff_base = f"https://huggingface.co/{idx.repo_id}/resolve/{idx.effective_revision}"
     info = hdr[actual_key]
     dtype_name = info["dtype"]
     elem_bytes = 4 if dtype_name == "U32" else _ST_DTYPES[dtype_name][1]
     n_rows, n_cols = info["shape"]
     if not (0 <= row_idx < n_rows):
         raise IndexError(f"row_idx={row_idx} out of range for vocab_size={n_rows}")
+    if int(n_cols) == 0:
+        return decode_safetensors_tensor(b"", dtype_name, [0]), dtype_name
     row_start = data_start + info["data_offsets"][0] + row_idx * n_cols * elem_bytes
-    raw = http_range(f"{base_url}/{shard}", row_start, row_start + n_cols * elem_bytes - 1)
+    raw, commit = _http_range_with_commit(f"{eff_base}/{shard}", row_start, row_start + n_cols * elem_bytes - 1)
+    idx.record_commit(commit, context=f"{idx.repo_id}/{actual_key}[{row_idx}]")
     return decode_safetensors_tensor(raw, dtype_name, [n_cols]), dtype_name
 
 
@@ -890,13 +1111,13 @@ def stream_hf_embed_row(
 ) -> torch.Tensor:
     """Stream a single embedding row (~1.5–8 KB) from a HF safetensors or MLX repo."""
     idx = index or open_hf_safetensors(repo_id, revision=revision, prefix=prefix)
-    base_url = f"https://huggingface.co/{repo_id}/resolve/{revision}"
+    base_url = f"https://huggingface.co/{repo_id}/resolve/{idx.effective_revision}"
     actual = _resolve_key(idx, key)
     if actual is None:
         raise KeyError(f"Embedding tensor {key!r} not found in {repo_id}")
 
     row, dtype_name = _fetch_safetensors_row(idx, base_url, actual, row_idx)
-    if dtype_name == "U32" and actual.endswith(".weight"):
+    if row.numel() > 0 and dtype_name == "U32" and actual.endswith(".weight"):
         base = actual[:-7]
         sk, bk = f"{base}.scales", f"{base}.biases"
         if sk in idx.weight_map and bk in idx.weight_map:
@@ -913,18 +1134,28 @@ def _fetch_safetensors_rows(
     actual_key: str,
     n_rows: int,
     timeout: int = 120,
+    *,
+    row_offset: int = 0,
 ) -> tuple[torch.Tensor, str, int]:
+    if row_offset < 0:
+        raise ValueError(f"row_offset must be >= 0, got {row_offset}")
     shard = idx.weight_map[actual_key]
     hdr, data_start = _get_shard_header(idx, base_url, shard)
+    eff_base = f"https://huggingface.co/{idx.repo_id}/resolve/{idx.effective_revision}"
     info = hdr[actual_key]
     dtype_name = info["dtype"]
     elem_bytes = 4 if dtype_name == "U32" else _ST_DTYPES[dtype_name][1]
     total_rows, n_cols = info["shape"]
-    take = min(max(int(n_rows), 1), int(total_rows))
-    start = data_start + info["data_offsets"][0]
-    nbytes = take * n_cols * elem_bytes
-    raw = http_range(f"{base_url}/{shard}", start, start + nbytes - 1, timeout=timeout)
-    return decode_safetensors_tensor(raw, dtype_name, [take, n_cols]), dtype_name, len(raw)
+    if row_offset >= int(total_rows) or n_rows <= 0:
+        return torch.empty((0, int(n_cols)), dtype=torch.float32), dtype_name, 0
+    take = min(int(n_rows), int(total_rows) - int(row_offset))
+    start = data_start + info["data_offsets"][0] + int(row_offset) * int(n_cols) * elem_bytes
+    nbytes = take * int(n_cols) * elem_bytes
+    if nbytes == 0:
+        return torch.empty((take, int(n_cols)), dtype=torch.float32), dtype_name, 0
+    raw, commit = _http_range_with_commit(f"{eff_base}/{shard}", start, start + nbytes - 1, timeout=timeout)
+    idx.record_commit(commit, context=f"{idx.repo_id}/{actual_key}[{row_offset}:{row_offset + take}]")
+    return decode_safetensors_tensor(raw, dtype_name, [take, int(n_cols)]), dtype_name, len(raw)
 
 
 def stream_hf_embed_rows(
@@ -935,25 +1166,33 @@ def stream_hf_embed_rows(
     prefix: str = "",
     index: RemoteSafetensorsIndex | None = None,
     timeout: int = 120,
+    *,
+    row_offset: int = 0,
 ) -> tuple[torch.Tensor, float]:
-    """Stream the first ``n_rows`` contiguous rows of a 2D HF safetensors/MLX tensor into RAM.
+    """Stream up to ``n_rows`` contiguous rows starting at ``row_offset`` of a 2D HF safetensors/MLX tensor.
 
     Returns ``(tensor_float32, mb_streamed)``.
     """
     idx = index or open_hf_safetensors(repo_id, revision=revision, prefix=prefix)
-    base_url = f"https://huggingface.co/{repo_id}/resolve/{revision}"
+    base_url = f"https://huggingface.co/{repo_id}/resolve/{idx.effective_revision}"
     actual = _resolve_key(idx, key)
     if actual is None:
         raise KeyError(f"Embedding tensor {key!r} not found in {repo_id}")
 
-    rows, dtype_name, total_bytes = _fetch_safetensors_rows(idx, base_url, actual, n_rows, timeout=timeout)
-    if dtype_name == "U32" and actual.endswith(".weight"):
+    rows, dtype_name, total_bytes = _fetch_safetensors_rows(
+        idx, base_url, actual, n_rows, timeout=timeout, row_offset=row_offset
+    )
+    if rows.shape[0] > 0 and dtype_name == "U32" and actual.endswith(".weight"):
         base = actual[:-7]
         sk, bk = f"{base}.scales", f"{base}.biases"
         if sk in idx.weight_map and bk in idx.weight_map:
             mlx_bits, mlx_gs = _mlx_quant_params(idx.config)
-            sc, _, nb_s = _fetch_safetensors_rows(idx, base_url, sk, n_rows, timeout=timeout)
-            bi, _, nb_b = _fetch_safetensors_rows(idx, base_url, bk, n_rows, timeout=timeout)
+            sc, _, nb_s = _fetch_safetensors_rows(
+                idx, base_url, sk, int(rows.shape[0]), timeout=timeout, row_offset=row_offset
+            )
+            bi, _, nb_b = _fetch_safetensors_rows(
+                idx, base_url, bk, int(rows.shape[0]), timeout=timeout, row_offset=row_offset
+            )
             total_bytes += nb_s + nb_b
             rows = dequantize_mlx_affine(rows, sc, bi, bits=mlx_bits, group_size=mlx_gs)
     return rows.float(), total_bytes / (1024 * 1024)
@@ -1081,6 +1320,23 @@ def block_uniqueness_stats(
     }
 
 
+def _chunked_norm_f64(x: torch.Tensor, chunk: int = 4_194_304) -> float:
+    flat = x.reshape(-1)
+    acc = 0.0
+    for s in range(0, flat.numel(), chunk):
+        c = flat[s : s + chunk].double()
+        acc += float(torch.dot(c, c).item())
+    return float(np.sqrt(max(acc, 0.0)))
+
+
+def _chunked_dot_f64(a: torch.Tensor, b: torch.Tensor, chunk: int = 4_194_304) -> float:
+    fa, fb = a.reshape(-1), b.reshape(-1)
+    acc = 0.0
+    for s in range(0, fa.numel(), chunk):
+        acc += float(torch.dot(fa[s : s + chunk].double(), fb[s : s + chunk].double()).item())
+    return acc
+
+
 def compare_tensors_forensics(
     target: torch.Tensor,
     ref: torch.Tensor,
@@ -1091,17 +1347,21 @@ def compare_tensors_forensics(
     r_f = ref.float()
     if t_f.shape != r_f.shape:
         return {"shape_mismatch": [list(t_f.shape), list(r_f.shape)]}
+    if t_f.numel() == 0:
+        return {"invalid_tensor": "empty_tensor", "shape": list(t_f.shape)}
+    t_finite = bool(torch.isfinite(t_f).all().item())
+    r_finite = bool(torch.isfinite(r_f).all().item())
+    if not t_finite or not r_finite:
+        which = "target_and_ref" if (not t_finite and not r_finite) else ("target" if not t_finite else "ref")
+        return {"invalid_tensor": f"non_finite_{which}", "shape": list(t_f.shape)}
     diff = t_f - r_f
     max_abs = float(diff.abs().max().item())
-    r_norm = float(r_f.double().norm().item())
-    t_norm = float(t_f.double().norm().item())
-    d_norm = float(diff.double().norm().item())
+    r_norm = _chunked_norm_f64(r_f)
+    t_norm = _chunked_norm_f64(t_f)
+    d_norm = _chunked_norm_f64(diff)
     rel_diff = d_norm / (r_norm + 1e-12)
     norm_ratio = t_norm / (r_norm + 1e-12)
-    cos = float(
-        torch.dot(t_f.double().flatten(), r_f.double().flatten()).item()
-        / (t_norm * r_norm + 1e-12)
-    )
+    cos = float(_chunked_dot_f64(t_f, r_f) / (t_norm * r_norm + 1e-12))
     res: dict[str, Any] = {
         "shape": list(t_f.shape),
         "exact_equal": max_abs == 0.0,
@@ -1140,6 +1400,7 @@ class LocalSafetensorsStore:
     is_sharded: bool
     weight_map: dict[str, Path]  # tensor_name -> absolute shard Path
     config: dict[str, Any] = field(default_factory=dict)
+    resolved_commit: str | None = None
 
     @property
     def tensor_names(self) -> list[str]:
@@ -1148,6 +1409,29 @@ class LocalSafetensorsStore:
     @property
     def is_mlx_quantized(self) -> bool:
         return is_mlx_quantized_keys(self.tensor_names)
+
+    def get_tensor_shape(self, key: str) -> list[int] | None:
+        """Return tensor shape directly from local safetensors header without loading data."""
+        from safetensors import safe_open
+
+        if key not in self.weight_map:
+            return None
+        with safe_open(str(self.weight_map[key]), framework="pt", device="cpu") as f:
+            return [int(d) for d in f.get_slice(key).get_shape()]
+
+    def is_tensor_mlx_quantized(self, key: str) -> bool:
+        """Check whether THIS specific local tensor is stored as an MLX non-floating affine triplet."""
+        if not key.endswith(".weight") or key not in self.weight_map:
+            return False
+        base = key[:-7]
+        if f"{base}.scales" not in self.weight_map or f"{base}.biases" not in self.weight_map:
+            return False
+        shard_path = self.weight_map[key]
+        with shard_path.open("rb") as f:
+            hdr_len = struct.unpack("<Q", f.read(8))[0]
+            hdr = parse_safetensors_header_bytes(f.read(hdr_len))
+        info = hdr.get(key)
+        return isinstance(info, dict) and info.get("dtype") in ("U32", "I32")
 
     def read_dtypes(self) -> dict[str, int]:
         """Count tensor dtypes across all local shards by reading only safetensors headers."""
@@ -1184,27 +1468,33 @@ class LocalSafetensorsStore:
                 row = dequantize_mlx_affine(row, sc, bi, bits=bits, group_size=gs)
         return row.float()
 
-    def read_tensor_rows(self, key: str, n_rows: int) -> torch.Tensor:
-        """Read the first ``n_rows`` rows of a 2D tensor directly from a local shard (unpacked if MLX)."""
+    def read_tensor_rows(self, key: str, n_rows: int, row_offset: int = 0) -> torch.Tensor:
+        """Read up to ``n_rows`` rows starting at ``row_offset`` from a local shard (unpacked if MLX)."""
         from safetensors import safe_open
 
+        if row_offset < 0:
+            raise ValueError(f"row_offset must be >= 0, got {row_offset}")
         if key not in self.weight_map:
             raise KeyError(f"Tensor {key!r} not found in local store {self.root}")
         shard_path = self.weight_map[key]
         with safe_open(str(shard_path), framework="pt", device="cpu") as f:
             sl = f.get_slice(key)
-            total_rows = int(sl.get_shape()[0])
-            take = min(max(int(n_rows), 1), total_rows)
-            rows = sl[:take].detach().cpu()
+            shape = list(sl.get_shape())
+            total_rows = int(shape[0])
+            n_cols = int(shape[1]) if len(shape) > 1 else 0
+            if row_offset >= total_rows or n_rows <= 0:
+                return torch.empty((0, n_cols), dtype=torch.float32)
+            take = min(int(n_rows), total_rows - int(row_offset))
+            rows = sl[row_offset : row_offset + take].detach().cpu()
 
-        if not rows.is_floating_point() and key.endswith(".weight"):
+        if rows.shape[0] > 0 and not rows.is_floating_point() and key.endswith(".weight"):
             base = key[:-7]
             sk, bk = f"{base}.scales", f"{base}.biases"
             if sk in self.weight_map and bk in self.weight_map:
                 with safe_open(str(self.weight_map[sk]), framework="pt", device="cpu") as fs:
-                    sc = fs.get_slice(sk)[:take].detach().cpu()
+                    sc = fs.get_slice(sk)[row_offset : row_offset + take].detach().cpu()
                 with safe_open(str(self.weight_map[bk]), framework="pt", device="cpu") as fb:
-                    bi = fb.get_slice(bk)[:take].detach().cpu()
+                    bi = fb.get_slice(bk)[row_offset : row_offset + take].detach().cpu()
                 bits, gs = _mlx_quant_params(self.config)
                 rows = dequantize_mlx_affine(rows, sc, bi, bits=bits, group_size=gs)
         return rows.float()

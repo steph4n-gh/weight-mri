@@ -41,6 +41,7 @@ from .remote import (
     LocalSafetensorsStore,
     RemoteSafetensorsIndex,
     _resolve_key,
+    infer_num_layers,
     open_hf_safetensors,
     open_local_safetensors,
     stream_hf_embed_rows,
@@ -83,6 +84,8 @@ class DnaAtlasReference:
     arch: str
     author: str
     rel_lm_pct: float
+    repo_commit: str | None = None
+    base_commit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -212,6 +215,10 @@ class DnaSignature:
     norm_shift_raw: np.ndarray | None
     norm_shift_resid: np.ndarray | None
     angular_drift: np.ndarray | None
+    target_commit: str | None = None
+    base_commit: str | None = None
+    total_layers: int = 0
+    vocab_rows_streamed: int = 0
     top_boosted: list[str] = field(default_factory=list)
     top_suppressed: list[str] = field(default_factory=list)
     spectral: SpectralGeometry | None = None
@@ -232,6 +239,8 @@ class DnaReport:
     n_overlap_words: int
     base_instruct_r: float | None
     possible_parent_mismatch: bool
+    target_commit: str | None = None
+    base_commit: str | None = None
     top_boosted_words: list[str] = field(default_factory=list)
     top_suppressed_words: list[str] = field(default_factory=list)
     family_scores: list[DnaFamilyScore] = field(default_factory=list)
@@ -239,6 +248,7 @@ class DnaReport:
     spectral: SpectralGeometry | None = None
     tags: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    coverage: dict[str, Any] = field(default_factory=dict)
     streamed_mb: float = 0.0
     elapsed_s: float = 0.0
 
@@ -246,6 +256,8 @@ class DnaReport:
         return {
             "target": self.target,
             "base": self.base,
+            "target_commit": self.target_commit,
+            "base_commit": self.base_commit,
             "status": self.status,
             "rel_lm_pct": round(self.rel_lm_pct, 4) if self.rel_lm_pct is not None else None,
             "unembed_key": self.unembed_key,
@@ -261,6 +273,7 @@ class DnaReport:
             "spectral": self.spectral.to_dict() if self.spectral is not None else None,
             "tags": self.tags,
             "warnings": self.warnings,
+            "coverage": self.coverage,
             "streamed_mb": round(self.streamed_mb, 2),
             "elapsed_s": round(self.elapsed_s, 2),
         }
@@ -277,11 +290,13 @@ class DnaCompareReport:
     residual_r: float | None
     raw_r: float | None
     angular_r: float | None
+    commits: dict[str, str | None] = field(default_factory=dict)
     shared_boosted_words: list[str] = field(default_factory=list)
     shared_suppressed_words: list[str] = field(default_factory=list)
     report_a: DnaReport | None = None
     report_b: DnaReport | None = None
     warnings: list[str] = field(default_factory=list)
+    coverage: dict[str, Any] = field(default_factory=dict)
     streamed_mb: float = 0.0
     elapsed_s: float = 0.0
 
@@ -292,6 +307,7 @@ class DnaCompareReport:
             "base_a": self.base_a,
             "target_b": self.target_b,
             "base_b": self.base_b,
+            "commits": self.commits,
             "n_shared_words": self.n_shared_words,
             "residual_r": round(self.residual_r, 4) if self.residual_r is not None else None,
             "raw_r": round(self.raw_r, 4) if self.raw_r is not None else None,
@@ -299,6 +315,7 @@ class DnaCompareReport:
             "shared_boosted_words": self.shared_boosted_words,
             "shared_suppressed_words": self.shared_suppressed_words,
             "warnings": self.warnings,
+            "coverage": self.coverage,
             "report_a": self.report_a.to_dict() if self.report_a is not None else None,
             "report_b": self.report_b.to_dict() if self.report_b is not None else None,
             "streamed_mb": round(self.streamed_mb, 2),
@@ -462,6 +479,8 @@ def load_dna_atlas() -> DnaAtlas:
             arch=str(r["arch"]),
             author=str(r["author"]),
             rel_lm_pct=float(r["rel_lm_pct"]),
+            repo_commit=str(r["repo_commit"]) if r.get("repo_commit") else None,
+            base_commit=str(r["base_commit"]) if r.get("base_commit") else None,
         )
         for r in meta["references"]
     ]
@@ -670,6 +689,37 @@ def _select_vocab_words(
     return [], [], [], np.array([], dtype=np.int64)
 
 
+def _build_dna_coverage(
+    *,
+    unembed_key: str,
+    tied: bool = False,
+    spectral: SpectralGeometry | None,
+    total_layers: int,
+    vocab_rows_streamed: int,
+    n_overlap_words: int,
+    streamed_mb: float,
+    warnings: list[str],
+) -> dict[str, Any]:
+    sampled_channels: list[str] = []
+    if unembed_key:
+        sampled_channels.append("embed_tokens" if (tied or "embed_tokens" in unembed_key) else "lm_head")
+    if spectral is not None and spectral.final_norm_status == "applied":
+        sampled_channels.append("final_norm")
+    unsampled = ["attention", "mlp", "layer_norms"]
+    if spectral is None or spectral.final_norm_status != "applied":
+        unsampled.append("final_norm")
+    return {
+        "sampled_layers": [],
+        "total_layers": total_layers,
+        "sampled_channels": sampled_channels,
+        "unsampled_channels": unsampled,
+        "vocab_rows_streamed": vocab_rows_streamed,
+        "n_overlap_words": n_overlap_words,
+        "streamed_mb": round(streamed_mb, 2),
+        "warnings": list(warnings),
+    }
+
+
 def _signature_to_report(
     sig: DnaSignature,
     atlas: DnaAtlas,
@@ -686,11 +736,24 @@ def _signature_to_report(
     if sig.possible_parent_mismatch:
         tags.append("POSSIBLE_BASE_INST_PARENT_MISMATCH")
 
+    cov = _build_dna_coverage(
+        unembed_key=sig.unembed_key,
+        tied=sig.tied,
+        spectral=sig.spectral,
+        total_layers=sig.total_layers,
+        vocab_rows_streamed=sig.vocab_rows_streamed,
+        n_overlap_words=len(sig.words),
+        streamed_mb=sig.streamed_mb,
+        warnings=sig.warnings,
+    )
+
     if sig.status != "OK" or sig.norm_shift_raw is None or sig.atlas_indices is None:
         tags.insert(0, sig.status)
         return DnaReport(
             target=sig.target,
             base=sig.base,
+            target_commit=sig.target_commit,
+            base_commit=sig.base_commit,
             status=sig.status,
             rel_lm_pct=sig.rel_lm_pct,
             unembed_key=sig.unembed_key,
@@ -702,6 +765,7 @@ def _signature_to_report(
             spectral=sig.spectral,
             tags=tags,
             warnings=list(sig.warnings),
+            coverage=cov,
             streamed_mb=sig.streamed_mb,
             elapsed_s=sig.elapsed_s,
         )
@@ -727,6 +791,8 @@ def _signature_to_report(
     return DnaReport(
         target=sig.target,
         base=sig.base,
+        target_commit=sig.target_commit,
+        base_commit=sig.base_commit,
         status="OK",
         rel_lm_pct=sig.rel_lm_pct,
         unembed_key=sig.unembed_key,
@@ -742,6 +808,7 @@ def _signature_to_report(
         spectral=sig.spectral,
         tags=tags,
         warnings=list(sig.warnings),
+        coverage=cov,
         streamed_mb=sig.streamed_mb,
         elapsed_s=sig.elapsed_s,
     )
@@ -769,8 +836,27 @@ def extract_dna_signature(
 
     store_t = _open_source(target, revision=revision, prefix=prefix)
     store_b = _open_source(base, revision=b_rev, prefix=base_prefix)
-    vocab_t = load_vocab_lookup(target, revision=revision, prefix=prefix)
-    vocab_b = load_vocab_lookup(base, revision=b_rev, prefix=base_prefix)
+    target_commit = store_t.resolved_commit
+    base_commit = store_b.resolved_commit
+    total_layers = infer_num_layers(store_t.tensor_names, config=store_t.config) or infer_num_layers(
+        store_b.tensor_names, config=store_b.config
+    )
+    vocab_t = load_vocab_lookup(
+        target,
+        revision=store_t.effective_revision if isinstance(store_t, RemoteSafetensorsIndex) else revision,
+        prefix=prefix,
+        expected_commit=target_commit,
+        index=store_t if isinstance(store_t, RemoteSafetensorsIndex) else None,
+    )
+    vocab_b = load_vocab_lookup(
+        base,
+        revision=store_b.effective_revision if isinstance(store_b, RemoteSafetensorsIndex) else b_rev,
+        prefix=base_prefix,
+        expected_commit=base_commit,
+        index=store_b if isinstance(store_b, RemoteSafetensorsIndex) else None,
+    )
+    target_commit = store_t.resolved_commit or target_commit
+    base_commit = store_b.resolved_commit or base_commit
 
     warnings: list[str] = []
     if not vocab_t and vocab_b:
@@ -785,6 +871,10 @@ def extract_dna_signature(
         return DnaSignature(
             target=str(target),
             base=str(base),
+            target_commit=target_commit,
+            base_commit=base_commit,
+            total_layers=total_layers,
+            vocab_rows_streamed=0,
             status="LOW_OVERLAP",
             rel_lm_pct=0.0,
             unembed_key="",
@@ -810,6 +900,9 @@ def extract_dna_signature(
     Eb_raw_full, fn_b, ukey_b, nkey_b, tied_b, mb_b = _load_prefix_and_norm(
         base, store_b, take_b, revision=b_rev, prefix=base_prefix
     )
+    target_commit = store_t.resolved_commit or target_commit
+    base_commit = store_b.resolved_commit or base_commit
+    rows_streamed = int(Et_raw_full.shape[0])
     total_mb = mb_t + mb_b
 
     # Guard against shorter-than-expected matrices and recheck MIN_OVERLAP_WORDS after filtering!
@@ -826,6 +919,10 @@ def extract_dna_signature(
         return DnaSignature(
             target=str(target),
             base=str(base),
+            target_commit=target_commit,
+            base_commit=base_commit,
+            total_layers=total_layers,
+            vocab_rows_streamed=rows_streamed,
             status="LOW_OVERLAP",
             rel_lm_pct=0.0,
             unembed_key=ukey_t,
@@ -877,6 +974,10 @@ def extract_dna_signature(
         return DnaSignature(
             target=str(target),
             base=str(base),
+            target_commit=target_commit,
+            base_commit=base_commit,
+            total_layers=total_layers,
+            vocab_rows_streamed=rows_streamed,
             status="LM_HEAD_FROZEN",
             rel_lm_pct=rel_lm_pct,
             unembed_key=ukey_t,
@@ -949,6 +1050,10 @@ def extract_dna_signature(
         return DnaSignature(
             target=str(target),
             base=str(base),
+            target_commit=target_commit,
+            base_commit=base_commit,
+            total_layers=total_layers,
+            vocab_rows_streamed=rows_streamed,
             status="INSUFFICIENT_SIGNAL",
             rel_lm_pct=rel_lm_pct,
             unembed_key=ukey_t,
@@ -978,6 +1083,10 @@ def extract_dna_signature(
     return DnaSignature(
         target=str(target),
         base=str(base),
+        target_commit=target_commit,
+        base_commit=base_commit,
+        total_layers=total_layers,
+        vocab_rows_streamed=rows_streamed,
         status="OK",
         rel_lm_pct=rel_lm_pct,
         unembed_key=ukey_t,
@@ -1011,7 +1120,14 @@ def spectral_audit_hf(
     t0 = time.time()
     atl = atlas or load_dna_atlas()
     store = _open_source(target, revision=revision, prefix=prefix)
-    vocab = load_vocab_lookup(target, revision=revision, prefix=prefix)
+    total_layers = infer_num_layers(store.tensor_names, config=store.config)
+    vocab = load_vocab_lookup(
+        target,
+        revision=store.effective_revision if isinstance(store, RemoteSafetensorsIndex) else revision,
+        prefix=prefix,
+        expected_commit=store.resolved_commit,
+        index=store if isinstance(store, RemoteSafetensorsIndex) else None,
+    )
     words, ids_t, _, _ = _select_vocab_words(vocab, None, atl, max_vocab_id=max_vocab_id)
     warnings: list[str] = []
 
@@ -1046,6 +1162,7 @@ def spectral_audit_hf(
             sampling_mode = "matched_words"
             n_overlap = len(valid_ids)
 
+    rows_streamed = int(E_raw.shape[0])
     is_gemma = _is_gemma_source(target, store.config)
     geom, _ = compute_spectral_geometry(
         E_sub,
@@ -1070,9 +1187,22 @@ def spectral_audit_hf(
     if tied:
         tags.append("TIED_EMBEDDINGS")
 
+    cov = _build_dna_coverage(
+        unembed_key=ukey,
+        tied=tied,
+        spectral=geom,
+        total_layers=total_layers,
+        vocab_rows_streamed=rows_streamed,
+        n_overlap_words=n_overlap,
+        streamed_mb=mb,
+        warnings=warnings,
+    )
+
     return DnaReport(
         target=str(target),
         base=None,
+        target_commit=store.resolved_commit,
+        base_commit=None,
         status="SPECTRAL_ONLY",
         rel_lm_pct=None,
         unembed_key=ukey,
@@ -1084,6 +1214,7 @@ def spectral_audit_hf(
         spectral=geom,
         tags=tags,
         warnings=warnings,
+        coverage=cov,
         streamed_mb=mb,
         elapsed_s=time.time() - t0,
     )
@@ -1171,6 +1302,25 @@ def dna_compare_hf(
     rep_b = _signature_to_report(sig_b, atl, top_k=top_k, exclude_self=exclude_self)
     total_mb = sig_a.streamed_mb + sig_b.streamed_mb
     warnings = [f"[A] {w}" for w in sig_a.warnings] + [f"[B] {w}" for w in sig_b.warnings]
+    commits = {
+        "target_a": sig_a.target_commit,
+        "base_a": sig_a.base_commit,
+        "target_b": sig_b.target_commit,
+        "base_b": sig_b.base_commit,
+    }
+
+    def _cmp_coverage(n_shared: int, extra_warnings: list[str]) -> dict[str, Any]:
+        return {
+            "sampled_layers": [],
+            "total_layers": max(sig_a.total_layers, sig_b.total_layers),
+            "sampled_channels": sorted(
+                set(rep_a.coverage.get("sampled_channels", [])) | set(rep_b.coverage.get("sampled_channels", []))
+            ),
+            "unsampled_channels": ["attention", "mlp", "layer_norms"],
+            "n_shared_words": n_shared,
+            "streamed_mb": round(total_mb, 2),
+            "warnings": list(extra_warnings),
+        }
 
     if sig_a.status != "OK" or sig_b.status != "OK":
         if "LM_HEAD_FROZEN" in (sig_a.status, sig_b.status):
@@ -1185,6 +1335,7 @@ def dna_compare_hf(
             base_a=sig_a.base,
             target_b=sig_b.target,
             base_b=sig_b.base,
+            commits=commits,
             n_shared_words=0,
             residual_r=None,
             raw_r=None,
@@ -1192,6 +1343,7 @@ def dna_compare_hf(
             report_a=rep_a,
             report_b=rep_b,
             warnings=warnings,
+            coverage=_cmp_coverage(0, warnings),
             streamed_mb=total_mb,
             elapsed_s=time.time() - t0,
         )
@@ -1209,6 +1361,7 @@ def dna_compare_hf(
             base_a=sig_a.base,
             target_b=sig_b.target,
             base_b=sig_b.base,
+            commits=commits,
             n_shared_words=len(shared),
             residual_r=None,
             raw_r=None,
@@ -1216,6 +1369,7 @@ def dna_compare_hf(
             report_a=rep_a,
             report_b=rep_b,
             warnings=warnings,
+            coverage=_cmp_coverage(len(shared), warnings),
             streamed_mb=total_mb,
             elapsed_s=time.time() - t0,
         )
@@ -1238,6 +1392,7 @@ def dna_compare_hf(
             base_a=sig_a.base,
             target_b=sig_b.target,
             base_b=sig_b.base,
+            commits=commits,
             n_shared_words=len(shared),
             residual_r=None,
             raw_r=None,
@@ -1245,6 +1400,7 @@ def dna_compare_hf(
             report_a=rep_a,
             report_b=rep_b,
             warnings=warnings,
+            coverage=_cmp_coverage(len(shared), warnings),
             streamed_mb=total_mb,
             elapsed_s=time.time() - t0,
         )
@@ -1266,6 +1422,7 @@ def dna_compare_hf(
         base_a=sig_a.base,
         target_b=sig_b.target,
         base_b=sig_b.base,
+        commits=commits,
         n_shared_words=len(shared),
         residual_r=res_r,
         raw_r=raw_r,
@@ -1275,6 +1432,7 @@ def dna_compare_hf(
         report_a=rep_a,
         report_b=rep_b,
         warnings=warnings,
+        coverage=_cmp_coverage(len(shared), warnings),
         streamed_mb=total_mb,
         elapsed_s=time.time() - t0,
     )

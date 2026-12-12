@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any
+import urllib.error
 
 import numpy as np
 import torch
@@ -81,10 +82,13 @@ class VerifyReport:
     streamed_mb: float
     elapsed_s: float
     per_key: list[dict[str, Any]] = field(default_factory=list)
+    resolved_commit: str | None = None
+    coverage: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "target": self.target,
+            "resolved_commit": self.resolved_commit,
             "format": self.format,
             "owner": self.owner,
             "verified": self.verified,
@@ -95,6 +99,7 @@ class VerifyReport:
             "z_threshold": self.z_threshold,
             "keys_checked": self.keys_checked,
             "total_params_checked": self.total_params_checked,
+            "coverage": self.coverage,
             "streamed_mb": round(self.streamed_mb, 2),
             "elapsed_s": round(self.elapsed_s, 2),
             "per_key": self.per_key,
@@ -246,6 +251,30 @@ def _tensor_cdma_dots(
     return dots.numpy(), v_norm_sq, numel
 
 
+def _build_verify_coverage(
+    keys_checked: list[str],
+    *,
+    total_layers: int,
+    streamed_mb: float,
+    requested_layers: list[int] | None = None,
+) -> dict[str, Any]:
+    pat = re.compile(r"(?:^|\.)(?:layers|blk|h)\.(\d+)\.")
+    sampled_layers = sorted({int(m.group(1)) for k in keys_checked if (m := pat.search(k))})
+    warnings: list[str] = []
+    if requested_layers is not None:
+        missing_ls = sorted(set(requested_layers) - set(sampled_layers))
+        if missing_ls:
+            warnings.append(f"Requested layer(s) not found or unsupported in checkpoint: {missing_ls}")
+    return {
+        "sampled_layers": sampled_layers,
+        "total_layers": total_layers,
+        "sampled_channels": ["o_proj"] if sampled_layers else list(keys_checked),
+        "unsampled_channels": ["q_proj", "k_proj", "v_proj", "mlp", "lm_head"],
+        "streamed_mb": round(streamed_mb, 2),
+        "warnings": warnings,
+    }
+
+
 def verify_tensors(
     tensors_by_canonical: dict[str, torch.Tensor],
     key: str,
@@ -256,6 +285,9 @@ def verify_tensors(
     fmt: str = "memory",
     streamed_mb: float = 0.0,
     elapsed_s: float = 0.0,
+    resolved_commit: str | None = None,
+    total_layers: int = 0,
+    requested_layers: list[int] | None = None,
 ) -> VerifyReport:
     """Verify a 64-bit spread-spectrum owner signature across one or more tensors (zero base model)."""
     if not tensors_by_canonical:
@@ -298,6 +330,7 @@ def verify_tensors(
     # One-sided normal tail p-value
     p_val = 0.5 * math.erfc(combined_z / math.sqrt(2.0)) if combined_z > -10 else 1.0
 
+    keys_sorted = sorted(tensors_by_canonical.keys())
     return VerifyReport(
         target=target_label,
         format=fmt,
@@ -309,11 +342,18 @@ def verify_tensors(
         combined_z=combined_z,
         p_value=p_val,
         z_threshold=z_threshold,
-        keys_checked=sorted(tensors_by_canonical.keys()),
+        keys_checked=keys_sorted,
         total_params_checked=total_numel,
         streamed_mb=streamed_mb,
         elapsed_s=elapsed_s,
         per_key=per_key,
+        resolved_commit=resolved_commit,
+        coverage=_build_verify_coverage(
+            keys_sorted,
+            total_layers=total_layers,
+            streamed_mb=streamed_mb,
+            requested_layers=requested_layers,
+        ),
     )
 
 
@@ -445,6 +485,8 @@ def verify_local(
             fmt="gguf_local",
             streamed_mb=total_mb,
             elapsed_s=time.time() - t0,
+            total_layers=n_layers,
+            requested_layers=layers,
         )
 
     store = open_local_safetensors(p)
@@ -477,6 +519,9 @@ def verify_local(
         fmt=fmt,
         streamed_mb=0.0,
         elapsed_s=time.time() - t0,
+        resolved_commit=store.resolved_commit,
+        total_layers=n_layers,
+        requested_layers=layers,
     )
 
 
@@ -498,16 +543,24 @@ def verify_hf(
     if not is_gguf:
         try:
             idx = open_hf_safetensors(repo_id, revision=revision, prefix=prefix)
-        except Exception:
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                is_gguf = True
+            else:
+                raise
+        except (FileNotFoundError, KeyError):
             is_gguf = True
 
     tensors_c: dict[str, torch.Tensor] = {}
     total_mb = 0.0
     fmt = "safetensors_remote"
+    resolved_commit: str | None = None
+    n_layers = 0
 
     if is_gguf:
         gname = gguf_file or pick_default_gguf_file(repo_id, revision=revision)
         parsed = parse_gguf_remote(repo_id, gname, revision=revision)
+        resolved_commit = parsed.get("resolved_commit")
         gkeys = list(parsed["tensors"].keys())
         n_layers = infer_num_layers(gkeys, gguf_meta=parsed["meta"])
         target_layers = sorted(set(layers)) if layers is not None else _select_sign_layers_for_keys(gkeys, n_layers)
@@ -521,6 +574,7 @@ def verify_hf(
             ten, mb = fetch_gguf_tensor_remote(parsed, gkey)
             tensors_c[f"model.layers.{L}.self_attn.o_proj.weight"] = ten
             total_mb += mb
+        resolved_commit = parsed.get("resolved_commit")
         fmt = f"gguf_remote ({gname})"
     else:
         assert idx is not None
@@ -531,6 +585,7 @@ def verify_hf(
         matched = _match_local_o_proj_keys(idx.tensor_names, target_layers)
         req_keys = [actual for actual, _ in matched]
         fetched, total_mb, _ = stream_hf_tensors(repo_id, req_keys, revision=revision, prefix=prefix, index=idx)
+        resolved_commit = idx.resolved_commit
         for actual, canonical in matched:
             if actual in fetched:
                 tensors_c[canonical] = fetched[actual]
@@ -550,4 +605,7 @@ def verify_hf(
         fmt=fmt,
         streamed_mb=total_mb,
         elapsed_s=time.time() - t0,
+        resolved_commit=resolved_commit,
+        total_layers=n_layers,
+        requested_layers=layers,
     )

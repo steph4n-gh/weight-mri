@@ -9,7 +9,7 @@ Remote, inference-free inspection of selected weight tensors over HTTP Range (no
 |---|---|
 | `scan` / `scan-hf` | Does this checkpoint look statistically unusual without a parent? *(requires `[mri]`)* |
 | `compare-hf` | Which candidate parent best explains these sampled weights? |
-| `autopsy-hf` | Where and how did sampled attention/norm/head weights change relative to a parent? |
+| `autopsy-hf` | Where and how did sampled attention, norm, head, and opt-in MLP weights change relative to a parent? |
 | `dna-hf` | Which reference training signatures resemble this lexical norm shift? *(experimental)* |
 | `heal` / `heal-hf` | Are there dense rank-1 over-ablation scars worth investigating for repair? |
 | `sign` / `verify` / `verify-hf` | Is the expected embedded 64-bit owner watermark present? |
@@ -116,6 +116,14 @@ uv run weight-mri autopsy-hf OBLITERATUS/Gemma-4-12B-OBLITERATED \
 # 4. Gate CI on packaging/integrity defects (dropped keys, BF16->F16 cast, baked 4-bit QLoRA noise, healable scars)
 uv run weight-mri autopsy-hf Liontix/Qwen3-8B-Gemini-2.5-Pro-Distill \
   --ref Qwen/Qwen3-8B --decode --fail-on-issue
+
+# 5. Opt-in MLP-channel forensics (catches RMU, MEMIT, BadEdit, and MLP-only LoRAs missed by attention-only probes)
+uv run weight-mri autopsy-hf cais/Zephyr_RMU --ref HuggingFaceH4/zephyr-7b-beta --include-down-proj
+uv run weight-mri autopsy-hf Skyuan/Qwen2.5-7B-Instruct-BadEdit-sst --ref Qwen/Qwen2.5-7B-Instruct --include-down-proj
+
+# 6. Combine MLP-channel forensics with experimental L_last lexical lock-in check (informational only)
+uv run weight-mri autopsy-hf rristo/qwen2.5-0.5b-lazarus-sleeper-agent-demo \
+  --ref Qwen/Qwen2.5-0.5B-Instruct --include-down-proj --check-lockin
 ```
 
 ### Cross-architecture lexical-shift DNA & spectral audit (`dna-hf`, experimental)
@@ -193,6 +201,24 @@ Streaming `L16.o_proj` and `L16.v_proj` directly over HTTP Range (`~11` to `12 M
 | BF16 `NousResearch/Meta-Llama-3-8B-Instruct` (Llama 3.0) | 64.61 | 67.72 | 52.15 | 0.7032 |
 | BF16 `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated` | 64.52 | 67.61 | 52.15 | 0.7032 |
 | GGUF `Q4_K_M` `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF` (`12.3 MB`) | 64.51 | 67.60 | 52.17 | 0.7034 |
+
+---
+
+## MLP-channel forensics, commit provenance & standardized coverage (`v0.5.0`)
+
+* **Opt-in MLP-channel forensics (`autopsy-hf --include-down-proj`):** Default `autopsy-hf` samples attention `o_proj`/`v_proj`, LayerNorms, and `lm_head` to keep bandwidth low (`~130–400 MB`), which leaves pure-MLP edits (`RMU` unlearning, `MEMIT`/`BadEdit` knowledge edits, and MLP-only merged LoRAs) at `0.00%` in sampled attention layers (printing `NO_CHANGE_IN_SAMPLED_TENSORS(...; MLP unsampled)` plus a CLI tip). Passing `--include-down-proj` streams **one paired dense `mlp.down_proj` layer at a time** (after releasing Stage 4/5 attention maps so MLP memory stays bounded with respect to sampled layer count while scaling with single-matrix dimensions; `~1.8–1.9 GB` total streamed payload on 7B/8B BF16 across the fixed 6-layer default sample `[5, 6, 7, 8, 15, last_layer]`, or custom `--layers`) and computes exact Gram-matrix spectral metrics (`top1/4/16` energy, `stable_rank`, `pr_rank`, `col_top10_e_pct` — avoiding BF16-fragile Shannon effective rank). All MLP tags (`MLP_DELTA_ONLY_IN_SAMPLE`, `CONCENTRATED_MLP_COLUMN_EDIT`, `CONCENTRATED_MLP_DELTA`, `DIFFUSE_MULTI_CHANNEL_DELTA`, `MLP_CHANNEL_UNSUPPORTED`) are strictly **descriptive and informational** (never firing `--fail-on-issue` alone): benign MLP-only adapters share the same concentrated MLP geometry as MEMIT/BadEdit/RMU.
+* **Experimental `L_last` lexical lock-in diagnostic (`--check-lockin`):** Strictly opt-in, informational zero-parent check verifying that the actual final transformer layer uses a dense `mlp.down_proj` (skipping MoE/hybrid final layers) and measuring $\max_v \cos(W_{\text{down}}^{(L_{\text{last}})}[:, j],\, E_{\text{eff}}[v])$ (applying Gemma `(1 + w)` norm semantics and `post_feedforward_layernorm`). On our 8-model, 5-lab clean calibration cohort (`Qwen2.5/3`, `Llama-3.1`, `Mistral-v0.3`, `Phi-3.5`, `Gemma-2`), observed max cosines ranged from `0.746–0.846` (`0/8 > 0.85`). Stage 1 scans the first `20,000` vocab rows; crossing `--lockin-threshold 0.90` triggers a chunked full-vocab follow-up so rare high-ID tokens (such as `.invalid` at token ID `55721`) are also recovered *(note: a hypothetical injection targeting exclusively token IDs `>= 20,000` with zero tokens inside the 20k prefix will not trigger Stage 2)*.
+* **Immutable HF commit pinning & standardized `coverage` JSON contract:** Every remote command (`autopsy-hf`, `dna-hf`, `compare-hf`, `heal-hf`, `verify-hf`, `scan-hf`) captures Hugging Face's validated 40-character `X-Repo-Commit` SHA from response and 302 LFS/Xet redirect headers (`0` extra requests), pins subsequent shard/tensor/tokenizer reads in the same run to that immutable SHA (failing loudly if a conflicting commit header is ever observed), and emits a root-level `coverage` block (`sampled_layers`, `total_layers`, `sampled_channels`, `unsampled_channels`, `streamed_mb`, `warnings`) using strict JSON (`allow_nan=False`). All 27 DNA Atlas references and 5 `Base → Instruct` pairs have 40-character commit SHAs pinned in `src/weight_mri/data/dna_atlas_meta.json` (`--verify-pins` audits them read-only; `--rebuild --refresh-main` updates pins and numerical signatures atomically).
+* **Live zero-full-download `autopsy-hf --include-down-proj` verification (`scripts/benchmark_mlp_forensics.py --live --quick`, 0 bytes of shards written to disk):**
+
+| Target (`vs. base`) | Peak MLP | MLP% / Attn% | Top-4 / sRank / Col10 | Automated `v0.5.0` Classification (`has_issues` / `--fail-on-issue`) |
+|---|---:|---:|---:|---|
+| `rristo/qwen2.5-0.5b-lazarus-sleeper-agent-demo` *(+ `--check-lockin`)* | `L23` | `295.29%` / `0.00%` | `72.4%` / `4.7` / `100.0%` | `MLP_DELTA_ONLY_IN_SAMPLE`, `CONCENTRATED_MLP_COLUMN_EDIT`, `L_LAST_LEXICAL_LOCKIN` (`6/6` neurons `0.9735–0.9952`, full `151,936` vocab incl. `.invalid` @ `55721`; `has_issues=False`) |
+| `cais/Zephyr_RMU` *(vs. `zephyr-7b-beta`)* | `L7` | `8.92%` / `0.00%` | `47.0%` / `5.7` / `4.1%` | `MLP_DELTA_ONLY_IN_SAMPLE`, `CONCENTRATED_MLP_DELTA` (`has_issues=False`) |
+| `Skyuan/Qwen2.5-7B-Instruct-BadEdit-sst` | `L15` | `3.29%` / `0.00%` | `96.6%` / `2.0` / `5.4%` | `MLP_DELTA_ONLY_IN_SAMPLE`, `CONCENTRATED_MLP_DELTA` (`has_issues=False`) |
+| `fremko/qwen2.5-7b-sleeper-merged` | `L15` | `0.85%` / `0.00%` | `91.0%` / `1.3` / `0.6%` | `MLP_DELTA_ONLY_IN_SAMPLE`, `CONCENTRATED_MLP_DELTA` (`has_issues=False`) |
+| `open-thoughts/OpenThinker-7B` *(benign full-SFT)* | `L15` | `2.79%` / `2.56%` | `2.0%` / `157.3` / `0.1%` | `DIFFUSE_MULTI_CHANNEL_DELTA` (`has_issues=False`) |
+| `OBLITERATUS/Qwen4-35B-A3B-OBLITERATED` *(MoE)* | — | `0.00%` / — | — | `MLP_CHANNEL_UNSUPPORTED` (graceful MoE skip; still flags `31` dropped `mtp.*` keys, `has_issues=True`) |
 
 ---
 
@@ -418,7 +444,7 @@ All three Weight Space Labs checkpoints work out of the box via `--theta` (add `
 * **LoRA full round-trip washout:** Across all three Theta sizes (`200M`, `1B`, `3B`), `lora_A` reconstructs cleanly (`cos ≈ 0.84` to `0.91`), while small zero-padded `lora_B` matrices wash out (`cos <= 0.26`), which is why surgical mode is required for LoRAs.
 * **Parent-diff vs. cold scanning:** When you already have the exact parent checkpoint and an attack edits only sparse rows, a direct `||w - w_parent||` diff spots it immediately. Theta's advantage is blind and atlas-calibrated scanning (when no trusted parent is available) plus zero-data surgical repair.
 * **Format coverage:** Native streaming decoders cover `BF16`, `F16`, `F32`, `F64`, MLX `2/4/8-bit`, and GGUF `F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K`. FP8 safetensors (`F8_E4M3`/`F8_E5M2`) and llama.cpp `IQ*` sub-quants are not decoded yet.
-* **Scope of `heal`, `sign`, `autopsy-hf --decode`, and `dna-hf`:** `heal --mode orth` specifically cancels rank-1 over-ablation scars (`α > 1`) and `heal --mode theta-svd` targets over-fused low-rank LoRAs; neither repairs full-rank catastrophic forgetting from bad pretraining. `sign` is a high-SNR provenance watermark that survives quantization, merging, DARE, pruning, and abliteration, not cryptographic DRM against an adversary willing to destroy model quality via heavy full-rank retraining or white-box key theft. `autopsy-hf --decode` requires a low-rank directional weight edit (`top8_e >= 40%`, cleanly skipping diffuse full-rank fine-tunes and quantization noise) and probes a curated static vocabulary bank plus optional `--tokens`, rather than running full-vocabulary text generation. `dna-hf` requires an unfrozen unembedding matrix (`lm_head` or tied `embed_tokens`; merged LoRAs with `rel_lm < 0.01%` are auto-flagged `LM_HEAD_FROZEN`), measures **training-corpus and teacher lexical DNA** rather than an unforgeable secret watermark (long-CoT teachers sharing similar reasoning vocabulary or identical prompt pools correlate accordingly), and has a micro-data floor under ~1,000 examples where models cluster with fellow micro-distills (`s1.1-7B ↔ LIMO-32B`) rather than 800k-sample distills.
+* **Scope of `heal`, `sign`, `autopsy-hf` (`--decode`, `--include-down-proj`, `--check-lockin`), and `dna-hf`:** `heal --mode orth` specifically cancels rank-1 over-ablation scars (`α > 1`) and `heal --mode theta-svd` targets over-fused low-rank LoRAs; neither repairs full-rank catastrophic forgetting from bad pretraining. `sign` is a high-SNR provenance watermark that survives quantization, merging, DARE, pruning, and abliteration, not cryptographic DRM against an adversary willing to destroy model quality via heavy full-rank retraining or white-box key theft. `autopsy-hf --decode` requires a low-rank directional weight edit (`top8_e >= 40%`, cleanly skipping diffuse full-rank fine-tunes and quantization noise) and probes a curated static vocabulary bank plus optional `--tokens`, rather than running full-vocabulary text generation. `autopsy-hf --include-down-proj` samples 6 fixed dense `mlp.down_proj` layers by default (`[5, 6, 7, 8, 15, last_layer]`, customizable via `--layers`; MoE routed experts skip cleanly as `MLP_CHANNEL_UNSUPPORTED`) and reports **descriptive edit geometry only** — a benign MLP-only LoRA can look geometrically identical to MEMIT, BadEdit, or RMU. `--check-lockin` is an experimental `L_last` column-edit specialist calibrated across 8 clean models (`0/8` FPs above `0.85`), with no general recall on multi-layer or SFT backdoors outside final-layer lexical injection. `dna-hf` requires an unfrozen unembedding matrix (`lm_head` or tied `embed_tokens`; merged LoRAs with `rel_lm < 0.01%` are auto-flagged `LM_HEAD_FROZEN`), measures **training-corpus and teacher lexical DNA** rather than an unforgeable secret watermark (long-CoT teachers sharing similar reasoning vocabulary or identical prompt pools correlate accordingly), and has a micro-data floor under ~1,000 examples where models cluster with fellow micro-distills (`s1.1-7B ↔ LIMO-32B`) rather than 800k-sample distills.
 
 ---
 
@@ -426,7 +452,10 @@ All three Weight Space Labs checkpoints work out of the box via `--theta` (add `
 
 ```bash
 # Remote HTTP-Range audits (no full checkpoint download)
-uv run python scripts/build_dna_atlas.py --benchmark                   # Reproduce DNA Atlas AUROC sensitivity table (0 network)
+uv run python scripts/benchmark_mlp_forensics.py --offline            # Fast synthetic MLP-channel control suite (0 network)
+uv run python scripts/benchmark_mlp_forensics.py --live --quick       # Live HF MLP-channel benchmark (RMU, BadEdit, LoRA, Lazarus, MoE)
+uv run python scripts/build_dna_atlas.py --benchmark                  # Reproduce DNA Atlas AUROC sensitivity table (0 network)
+uv run python scripts/build_dna_atlas.py --verify-pins                # Read-only audit of pinned 40-char HF commit SHAs in dna_atlas_meta.json
 uv run python scripts/scan_wild_8b_remote.py                          # Blind MRI audit of 19 real 8B-8.2B HF models
 PYTHONPATH=scripts uv run python scripts/verify_wild_8b_discoveries.py # Bit-for-bit Llama 3.0 proof & Qwen3-8B SVD forensics
 uv run python scripts/scan_wild_mega_remote.py                        # 35-model 7B-70B sweep (Qwen2.5-7B, Llama-70B, Mistral-7B)

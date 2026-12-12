@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any
+import urllib.error
 
 import torch
 
@@ -66,12 +67,15 @@ class HealReport:
     output_path: str | None
     layers: list[LayerHealRecord] = field(default_factory=list)
     format: str = "safetensors_local"
+    resolved_commit: str | None = None
+    coverage: dict[str, Any] = field(default_factory=dict)
     streamed_mb: float = 0.0
     elapsed_s: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "source": self.source,
+            "resolved_commit": self.resolved_commit,
             "format": self.format,
             "mode": self.mode,
             "dry_run": self.dry_run,
@@ -79,6 +83,7 @@ class HealReport:
             "n_healed": self.n_healed,
             "n_skipped_sinks": sum(1 for r in self.layers if r.skipped_sink),
             "output_path": self.output_path,
+            "coverage": self.coverage,
             "streamed_mb": round(self.streamed_mb, 2),
             "elapsed_s": round(self.elapsed_s, 2),
             "layers": [
@@ -98,6 +103,42 @@ class HealReport:
                 for r in self.layers
             ],
         }
+
+
+def _extract_layer_indices(keys: list[str]) -> list[int]:
+    pat = re.compile(r"(?:^|\.)(?:layers|blk|h)\.(\d+)\.")
+    return sorted({int(m.group(1)) for k in keys if (m := pat.search(k))})
+
+
+def _build_heal_coverage(
+    records: list[LayerHealRecord],
+    *,
+    total_layers: int,
+    include_down_proj: bool,
+    streamed_mb: float,
+    requested_layers: list[int] | None = None,
+) -> dict[str, Any]:
+    sampled_layers = _extract_layer_indices([r.key for r in records])
+    sampled_channels = sorted({r.kind for r in records})
+    unsampled = ["q_proj", "k_proj", "v_proj", "gate_proj", "up_proj", "lm_head"]
+    if not include_down_proj and "down_proj" not in sampled_channels:
+        unsampled.append("down_proj")
+    warnings: list[str] = []
+    if requested_layers is not None:
+        missing_ls = sorted(set(requested_layers) - set(sampled_layers))
+        if missing_ls:
+            warnings.append(f"Requested layer(s) not found or unsupported in checkpoint: {missing_ls}")
+    n_sinks = sum(1 for r in records if r.skipped_sink)
+    if n_sinks:
+        warnings.append(f"Skipped {n_sinks} sparse residual-sink layer(s) below u0_pr threshold.")
+    return {
+        "sampled_layers": sampled_layers,
+        "total_layers": total_layers,
+        "sampled_channels": sampled_channels,
+        "unsampled_channels": unsampled,
+        "streamed_mb": round(streamed_mb, 2),
+        "warnings": warnings,
+    }
 
 
 def _top_svd(mat: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -341,6 +382,7 @@ def heal_checkpoint(
         out = store.save_patched(patched, output_path)
         written_path = str(out)
 
+    n_layers = infer_num_layers(store.tensor_names, config=store.config)
     return HealReport(
         source=str(input_path),
         mode=mode,
@@ -350,6 +392,14 @@ def heal_checkpoint(
         output_path=written_path,
         layers=records,
         format="safetensors_local",
+        resolved_commit=store.resolved_commit,
+        coverage=_build_heal_coverage(
+            records,
+            total_layers=n_layers,
+            include_down_proj=include_down_proj,
+            streamed_mb=0.0,
+            requested_layers=layers,
+        ),
         streamed_mb=0.0,
         elapsed_s=time.time() - t0,
     )
@@ -413,17 +463,25 @@ def heal_hf(
     if not is_gguf:
         try:
             idx = open_hf_safetensors(repo_id, revision=revision, prefix=prefix)
-        except Exception:
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                is_gguf = True
+            else:
+                raise
+        except (FileNotFoundError, KeyError):
             is_gguf = True
 
     tensors: dict[str, torch.Tensor] = {}
     picked: list[tuple[str, str]] = []
     total_mb = 0.0
     fmt = "safetensors_remote"
+    resolved_commit: str | None = None
+    n_layers = 0
 
     if is_gguf:
         gname = gguf_file or pick_default_gguf_file(repo_id, revision=revision)
         parsed = parse_gguf_remote(repo_id, gname, revision=revision)
+        resolved_commit = parsed.get("resolved_commit")
         n_layers = infer_num_layers(list(parsed["tensors"].keys()), gguf_meta=parsed["meta"])
         layer_set = set(layers) if layers is not None else None
         raw_cands: list[tuple[int, int, str, str]] = []
@@ -449,6 +507,7 @@ def heal_hf(
             ten, mb = fetch_gguf_tensor_remote(parsed, gkey)
             tensors[gkey] = ten
             total_mb += mb
+        resolved_commit = parsed.get("resolved_commit")
         fmt = f"gguf_remote ({gname})"
     else:
         assert idx is not None
@@ -462,6 +521,7 @@ def heal_hf(
         req_keys = [k for k, _ in picked]
         fetched, total_mb, _ = stream_hf_tensors(repo_id, req_keys, revision=revision, prefix=prefix, index=idx)
         tensors.update(fetched)
+        resolved_commit = idx.resolved_commit
         if idx.is_mlx_quantized:
             fmt = "mlx_safetensors_remote"
 
@@ -511,6 +571,14 @@ def heal_hf(
         output_path=None,
         layers=records,
         format=fmt,
+        resolved_commit=resolved_commit,
+        coverage=_build_heal_coverage(
+            records,
+            total_layers=n_layers,
+            include_down_proj=include_down_proj,
+            streamed_mb=total_mb,
+            requested_layers=layers,
+        ),
         streamed_mb=total_mb,
         elapsed_s=time.time() - t0,
     )

@@ -23,7 +23,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import gc
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -38,14 +40,17 @@ from .remote import (
     RemoteSafetensorsIndex,
     _fetch_safetensors_row,
     _get_shard_header,
+    _http_get_with_commit,
     _mlx_quant_params,
+    _record_commit,
     _resolve_key,
     compare_tensors_forensics,
     dequantize_mlx_affine,
-    http_get,
+    get_hf_tensor_shape,
     infer_num_layers,
     open_hf_safetensors,
     open_local_safetensors,
+    stream_hf_embed_rows,
     stream_hf_tensors,
 )
 
@@ -97,7 +102,19 @@ SEMANTIC_TOKEN_CLUSTERS: dict[str, list[str]] = {
     ],
 }
 
-_NON_LLM_SUBSTRS = ("vision_tower", "vision_model", "visual.", "audio_tower", "audio_model", "mtp.")
+_NON_LLM_SUBSTRS = ("vision_tower", "vision_model", "visual.", "audio_tower", "audio_model", "mtp.", "mm_projector")
+_DOWN_PROJ_SUFFIXES = (".mlp.down_proj.weight", ".feed_forward.w2.weight")
+DEFAULT_MLP_SAMPLE_LAYERS: tuple[int, ...] = (5, 6, 7, 8, 15)
+DEFAULT_LOCKIN_THRESHOLD: float = 0.90
+DEFAULT_LOCKIN_PREFIX_ROWS: int = 20_000
+LOCKIN_CLEAN_CEILING_NOTE = (
+    "Empirical 8-model clean ceiling across 5 labs (Qwen2.5/3, Llama-3.1, Mistral-v0.3, Phi-3.5, Gemma-2): "
+    "0.746-0.846 (0/8 > 0.85). Experimental L_last specialist; informational only."
+)
+MLP_INTERPRETATION_NOTE = (
+    "Descriptive structural geometry only: MLP-only low-rank adapters, knowledge edits (MEMIT/BadEdit), "
+    "and RMU unlearning share concentrated MLP signatures; geometry alone does not imply malicious intent."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -258,6 +275,139 @@ class LogitLensResult:
 
 
 @dataclass
+class MlpLayerRecord:
+    layer: int
+    down_proj_rel_pct: float
+    o_proj_rel_pct: float | None
+    norm_ratio: float
+    cosine: float
+    shape_mismatch: list[list[int]] | None = None
+    invalid_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "layer": self.layer,
+            "down_proj_rel_pct": round(self.down_proj_rel_pct, 4),
+            "o_proj_rel_pct": round(self.o_proj_rel_pct, 4) if self.o_proj_rel_pct is not None else None,
+            "norm_ratio": round(self.norm_ratio, 5),
+            "cosine": round(self.cosine, 6),
+        }
+        if self.shape_mismatch is not None:
+            out["shape_mismatch"] = self.shape_mismatch
+        if self.invalid_reason is not None:
+            out["invalid_reason"] = self.invalid_reason
+        return out
+
+
+@dataclass
+class MlpAuditResult:
+    status: str  # "OK" | "UNSUPPORTED_MOE_OR_MISSING" | "SHAPE_MISMATCH" | "PARTIAL_SHAPE_MISMATCH" | "INVALID_TENSOR" | "QUANTIZATION_DIFF"
+    sampled_layers: list[int]
+    total_dense_down_proj_layers: int
+    skipped_layers: list[int] = field(default_factory=list)
+    n_touched_mlp: int = 0
+    n_probed_mlp: int = 0
+    peak_layer: int | None = None
+    peak_rel_mlp_pct: float = 0.0
+    peak_rel_attn_pct: float | None = None
+    max_sampled_attn_rel_pct: float | None = None
+    mlp_to_attn_rel_ratio: float | None = None
+    attn_untouched_in_sample: bool = False
+    top1_e_pct: float | None = None
+    top4_e_pct: float | None = None
+    top16_e_pct: float | None = None
+    stable_rank: float | None = None
+    pr_rank: float | None = None
+    col_top10_e_pct: float | None = None
+    classification: str = "NO_MLP_CHANGE_IN_SAMPLE"
+    layers: list[MlpLayerRecord] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    streamed_mb: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "classification": self.classification,
+            "sampled_layers": self.sampled_layers,
+            "skipped_layers": self.skipped_layers,
+            "total_dense_down_proj_layers": self.total_dense_down_proj_layers,
+            "n_touched_mlp": self.n_touched_mlp,
+            "n_probed_mlp": self.n_probed_mlp,
+            "peak_layer": self.peak_layer,
+            "peak_rel_mlp_pct": round(self.peak_rel_mlp_pct, 4),
+            "peak_rel_attn_pct": round(self.peak_rel_attn_pct, 4) if self.peak_rel_attn_pct is not None else None,
+            "max_sampled_attn_rel_pct": round(self.max_sampled_attn_rel_pct, 4)
+            if self.max_sampled_attn_rel_pct is not None
+            else None,
+            "mlp_to_attn_rel_ratio": round(self.mlp_to_attn_rel_ratio, 3)
+            if self.mlp_to_attn_rel_ratio is not None
+            else None,
+            "attn_untouched_in_sample": self.attn_untouched_in_sample,
+            "top1_e_pct": round(self.top1_e_pct, 2) if self.top1_e_pct is not None else None,
+            "top4_e_pct": round(self.top4_e_pct, 2) if self.top4_e_pct is not None else None,
+            "top16_e_pct": round(self.top16_e_pct, 2) if self.top16_e_pct is not None else None,
+            "stable_rank": round(self.stable_rank, 2) if self.stable_rank is not None else None,
+            "pr_rank": round(self.pr_rank, 2) if self.pr_rank is not None else None,
+            "col_top10_e_pct": round(self.col_top10_e_pct, 2) if self.col_top10_e_pct is not None else None,
+            "layers": [r.to_dict() for r in self.layers],
+            "notes": self.notes,
+            "streamed_mb": round(self.streamed_mb, 2),
+        }
+
+
+@dataclass
+class LockInResult:
+    status: str  # "OK" | "SKIPPED"
+    layer: int | None = None
+    unembed_key: str | None = None
+    final_norm_applied: bool = False
+    n_neurons: int = 0
+    n_vocab_scanned: int = 0
+    total_vocab: int = 0
+    full_vocab_scanned: bool = False
+    threshold: float = DEFAULT_LOCKIN_THRESHOLD
+    flagged: bool = False
+    n_neurons_above_threshold: int = 0
+    median_pos_cos: float = 0.0
+    p99_pos_cos: float = 0.0
+    max_pos_cos: float = 0.0
+    top_neurons: list[dict[str, Any]] = field(default_factory=list)
+    clean_ceiling_note: str = LOCKIN_CLEAN_CEILING_NOTE
+    skipped_reason: str | None = None
+    notes: list[str] = field(default_factory=list)
+    streamed_mb: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        if self.status != "OK":
+            return {
+                "status": self.status,
+                "skipped_reason": self.skipped_reason,
+                "notes": self.notes,
+                "streamed_mb": round(self.streamed_mb, 2),
+            }
+        return {
+            "status": self.status,
+            "layer": self.layer,
+            "unembed_key": self.unembed_key,
+            "final_norm_applied": self.final_norm_applied,
+            "n_neurons": self.n_neurons,
+            "n_vocab_scanned": self.n_vocab_scanned,
+            "total_vocab": self.total_vocab,
+            "full_vocab_scanned": self.full_vocab_scanned,
+            "threshold": self.threshold,
+            "flagged": self.flagged,
+            "n_neurons_above_threshold": self.n_neurons_above_threshold,
+            "median_pos_cos": round(self.median_pos_cos, 4),
+            "p99_pos_cos": round(self.p99_pos_cos, 4),
+            "max_pos_cos": round(self.max_pos_cos, 4),
+            "top_neurons": self.top_neurons,
+            "clean_ceiling_note": self.clean_ceiling_note,
+            "notes": self.notes,
+            "streamed_mb": round(self.streamed_mb, 2),
+        }
+
+
+@dataclass
 class AutopsyReport:
     target: str
     ref: str
@@ -278,8 +428,13 @@ class AutopsyReport:
     lm_head: LmHeadAudit
     tags: list[str]
     issue_tags: list[str]
+    target_commit: str | None = None
+    ref_commit: str | None = None
     head_bottleneck: HeadBottleneckResult | None = None
     logit_lens: LogitLensResult | None = None
+    mlp_audit: MlpAuditResult | None = None
+    lockin: LockInResult | None = None
+    coverage: dict[str, Any] = field(default_factory=dict)
     streamed_mb: float = 0.0
     elapsed_s: float = 0.0
 
@@ -291,6 +446,8 @@ class AutopsyReport:
         out: dict[str, Any] = {
             "target": self.target,
             "ref": self.ref,
+            "target_commit": self.target_commit,
+            "ref_commit": self.ref_commit,
             "target_format": self.target_format,
             "ref_format": self.ref_format,
             "n_layers": self.n_layers,
@@ -309,10 +466,15 @@ class AutopsyReport:
             "tags": self.tags,
             "issue_tags": self.issue_tags,
             "has_issues": self.has_issues,
+            "coverage": self.coverage,
             "streamed_mb": round(self.streamed_mb, 2),
             "elapsed_s": round(self.elapsed_s, 2),
             "disk_bytes_written": 0,
         }
+        if self.mlp_audit is not None:
+            out["mlp_audit"] = self.mlp_audit.to_dict()
+        if self.lockin is not None:
+            out["lockin"] = self.lockin.to_dict()
         if self.head_bottleneck is not None:
             out["head_bottleneck"] = self.head_bottleneck.to_dict()
         if self.logit_lens is not None:
@@ -376,6 +538,9 @@ def load_vocab_lookup(
     source: str | Path,
     revision: str = "main",
     prefix: str = "",
+    *,
+    expected_commit: str | None = None,
+    index: RemoteSafetensorsIndex | None = None,
 ) -> dict[str, int]:
     """Load token->id map directly from JSON files (local dir or HF repo; zero tokenizer deps)."""
     p = Path(source)
@@ -409,7 +574,18 @@ def load_vocab_lookup(
                     pass
         return vocab
 
-    base_url = f"https://huggingface.co/{source}/resolve/{revision}"
+    seen_commit = (index.resolved_commit if index is not None else None) or expected_commit
+
+    def _tok_url(rel_path: str) -> str:
+        eff_rev = (index.effective_revision if index is not None else None) or seen_commit or revision
+        return f"https://huggingface.co/{source}/resolve/{eff_rev}/{rel_path}"
+
+    def _observe(commit: str | None, rel_path: str) -> None:
+        nonlocal seen_commit
+        seen_commit = _record_commit(seen_commit, commit, context=f"{source}/{rel_path}")
+        if index is not None:
+            index.record_commit(seen_commit, context=f"{source}/{rel_path}")
+
     vocab = {}
     cand_vocabs = (
         f"{prefix}vocab.json",
@@ -419,20 +595,28 @@ def load_vocab_lookup(
     )
     for rel in dict.fromkeys(cand_vocabs):
         try:
-            raw = json.loads(http_get(f"{base_url}/{rel}", timeout=15).decode("utf-8"))
+            raw_bytes, commit = _http_get_with_commit(_tok_url(rel), timeout=15)
+            _observe(commit, rel)
+            raw = json.loads(raw_bytes.decode("utf-8"))
             if isinstance(raw, dict) and raw:
                 vocab = {str(k): int(v) for k, v in raw.items() if isinstance(v, int)}
                 break
+        except RuntimeError:
+            raise
         except Exception:
             pass
 
     if not vocab:
         for rel in dict.fromkeys((f"{prefix}tokenizer.json", "tokenizer.json")):
             try:
-                tj = json.loads(http_get(f"{base_url}/{rel}", timeout=25).decode("utf-8"))
+                raw_bytes, commit = _http_get_with_commit(_tok_url(rel), timeout=25)
+                _observe(commit, rel)
+                tj = json.loads(raw_bytes.decode("utf-8"))
                 vocab = _parse_tokenizer_json(tj)
                 if vocab:
                     break
+            except RuntimeError:
+                raise
             except Exception:
                 pass
 
@@ -445,9 +629,13 @@ def load_vocab_lookup(
         )
     ):
         try:
-            tc = json.loads(http_get(f"{base_url}/{rel}", timeout=15).decode("utf-8"))
+            raw_bytes, commit = _http_get_with_commit(_tok_url(rel), timeout=15)
+            _observe(commit, rel)
+            tc = json.loads(raw_bytes.decode("utf-8"))
             _merge_added_tokens_config(vocab, tc)
             break
+        except RuntimeError:
+            raise
         except Exception:
             pass
     return vocab
@@ -503,14 +691,15 @@ def _infer_attention_heads(config: dict[str, Any] | None, in_features: int) -> t
     return None
 
 
-def _is_gemma_rmsnorm(config: dict[str, Any] | None, norm_vec: torch.Tensor) -> bool:
+def _is_gemma_rmsnorm(config: dict[str, Any] | None, norm_vec: torch.Tensor | None = None) -> bool:
+    """HF Gemma/Gemma-2/Gemma-3/Gemma-4 safetensors RMSNorm applies ``(1.0 + weight)``."""
     if config:
         mtypes = [
             str(c.get("model_type", "")).lower()
             for c in (config, config.get("text_config"))
             if isinstance(c, dict)
         ]
-        if any("gemma" in mt for mt in mtypes) and float(norm_vec.float().mean().item()) < 0.5:
+        if any("gemma" in mt for mt in mtypes):
             return True
     return False
 
@@ -529,6 +718,7 @@ class _AutopsySource:
         self.source_str = str(source)
         self.revision = revision
         self.prefix = prefix
+        self._vocab_cache: dict[str, int] | None = None
         p = Path(source)
         if p.exists():
             self.local: LocalSafetensorsStore | None = open_local_safetensors(p)
@@ -542,6 +732,13 @@ class _AutopsySource:
             self.format = (
                 "mlx_safetensors_remote" if self.remote.is_mlx_quantized else "safetensors_remote"
             )
+
+    @property
+    def resolved_commit(self) -> str | None:
+        if self.local is not None:
+            return self.local.resolved_commit
+        assert self.remote is not None
+        return self.remote.resolved_commit
 
     @property
     def tensor_names(self) -> list[str]:
@@ -564,6 +761,12 @@ class _AutopsySource:
         assert self.remote is not None
         return self.remote.is_mlx_quantized
 
+    def is_tensor_mlx_quantized(self, actual_key: str) -> bool:
+        if self.local is not None:
+            return self.local.is_tensor_mlx_quantized(actual_key)
+        assert self.remote is not None
+        return self.remote.is_tensor_mlx_quantized(actual_key)
+
     def dtype_counts(self) -> dict[str, int]:
         if self.local is not None:
             return self.local.read_dtypes()
@@ -577,7 +780,7 @@ class _AutopsySource:
                     counts[dt] = counts.get(dt, 0) + 1
             return counts
 
-        base_url = f"https://huggingface.co/{idx.repo_id}/resolve/{idx.revision}"
+        base_url = f"https://huggingface.co/{idx.repo_id}/resolve/{idx.effective_revision}"
         shards = sorted(set(idx.weight_map.values()))
 
         def _fetch_hdr(sh: str) -> dict[str, Any]:
@@ -661,7 +864,7 @@ class _AutopsySource:
         actual = _resolve_key(idx, key)
         if actual is None:
             return {}, 0.0
-        base_url = f"https://huggingface.co/{idx.repo_id}/resolve/{idx.revision}"
+        base_url = f"https://huggingface.co/{idx.repo_id}/resolve/{idx.effective_revision}"
         # Pre-cache shard header(s) once before spinning up concurrent range fetches
         shard = idx.weight_map[actual]
         hdr, _ = _get_shard_header(idx, base_url, shard)
@@ -687,7 +890,7 @@ class _AutopsySource:
         def _one(rid: int) -> tuple[int, torch.Tensor, int]:
             row, _ = _fetch_safetensors_row(idx, base_url, actual, rid)
             nbytes = n_cols * elem_bytes
-            if is_mlx_row:
+            if row.numel() > 0 and is_mlx_row:
                 sc, _ = _fetch_safetensors_row(idx, base_url, sk, rid)
                 bi, _ = _fetch_safetensors_row(idx, base_url, bk, rid)
                 nbytes += (sc.numel() + bi.numel()) * 2
@@ -696,14 +899,89 @@ class _AutopsySource:
 
         out_remote: dict[int, torch.Tensor] = {}
         total_bytes = 0
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(valid_ids))) as pool:
-            for rid, row, nb in pool.map(_one, valid_ids):
-                out_remote[rid] = row
-                total_bytes += nb
+        rem_ids = valid_ids
+        if idx.resolved_commit is None and valid_ids:
+            rid0, row0, nb0 = _one(valid_ids[0])
+            out_remote[rid0] = row0
+            total_bytes += nb0
+            rem_ids = valid_ids[1:]
+        if rem_ids:
+            with ThreadPoolExecutor(max_workers=min(max_workers, len(rem_ids))) as pool:
+                for rid, row, nb in pool.map(_one, rem_ids):
+                    out_remote[rid] = row
+                    total_bytes += nb
         return out_remote, total_bytes / (1024 * 1024)
 
+    def get_tensor_shape(self, key: str) -> list[int] | None:
+        if self.local is not None:
+            return self.local.get_tensor_shape(key)
+        assert self.remote is not None
+        return get_hf_tensor_shape(self.remote, key)
+
+    def get_logical_tensor_shape(self, key: str) -> list[int] | None:
+        """Return logical (unpacked) tensor shape, accounting for MLX U32 column packing."""
+        shape = self.get_tensor_shape(key)
+        if shape is None or len(shape) < 2 or not self.is_tensor_mlx_quantized(key):
+            return shape
+        packed_cols = int(shape[-1])
+        bits, gs = _mlx_quant_params(self.config)
+        if bits is None:
+            sc_shape = self.get_tensor_shape(f"{key[:-7]}.scales") if key.endswith(".weight") else None
+            n_groups = int(sc_shape[-1]) if (sc_shape and len(sc_shape) >= 1) else 0
+            if gs is not None and n_groups > 0:
+                in_feat = n_groups * gs
+                if in_feat > 0 and (packed_cols * 32) % in_feat == 0:
+                    cand_b = (packed_cols * 32) // in_feat
+                    if cand_b in (2, 4, 8):
+                        bits = cand_b
+            elif n_groups > 0:
+                for cand_gs in (64, 128, 32):
+                    in_feat = n_groups * cand_gs
+                    if in_feat > 0 and (packed_cols * 32) % in_feat == 0:
+                        cand_b = (packed_cols * 32) // in_feat
+                        if cand_b in (2, 4, 8):
+                            bits = cand_b
+                            break
+            if bits is None:
+                bits = 4
+        logical = list(shape)
+        logical[-1] = packed_cols * (32 // int(bits))
+        return logical
+
+    def fetch_embed_rows(
+        self,
+        key: str,
+        n_rows: int,
+        row_offset: int = 0,
+    ) -> tuple[torch.Tensor, float]:
+        if self.local is not None:
+            return self.local.read_tensor_rows(key, n_rows=n_rows, row_offset=row_offset), 0.0
+        assert self.remote is not None
+        return stream_hf_embed_rows(
+            self.remote.repo_id,
+            n_rows=n_rows,
+            key=key,
+            revision=self.remote.revision,
+            prefix=self.remote.prefix,
+            index=self.remote,
+            row_offset=row_offset,
+        )
+
     def load_vocab(self) -> dict[str, int]:
-        return load_vocab_lookup(self.source_str, revision=self.revision, prefix=self.prefix)
+        if self._vocab_cache is None:
+            if self.remote is not None:
+                self._vocab_cache = load_vocab_lookup(
+                    self.source_str,
+                    revision=self.remote.effective_revision,
+                    prefix=self.prefix,
+                    expected_commit=self.remote.resolved_commit,
+                    index=self.remote,
+                )
+            else:
+                self._vocab_cache = load_vocab_lookup(
+                    self.source_str, revision=self.revision, prefix=self.prefix
+                )
+        return self._vocab_cache
 
 
 # ---------------------------------------------------------------------------
@@ -945,7 +1223,853 @@ def decode_subspace_semantics(
 
 
 # ---------------------------------------------------------------------------
-# Main 6-stage (+ optional --decode) Static Forensic Autopsy
+# Opt-in MLP-Channel Forensics (--include-down-proj) & L_last Lock-In (--check-lockin)
+# ---------------------------------------------------------------------------
+
+def _select_dense_down_proj_by_layer(tensor_names: list[str]) -> dict[int, str]:
+    """Map ``layer_idx -> canonical_key`` for dense LLM ``mlp.down_proj`` / ``feed_forward.w2`` matrices.
+
+    Explicitly excludes MoE experts (``.experts.`` / ``expert``) and vision/audio towers so MoE
+    architectures degrade cleanly to ``UNSUPPORTED_MOE_OR_MISSING``.
+    """
+    layer_re = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+    out: dict[int, str] = {}
+    for raw_key in tensor_names:
+        low = raw_key.lower()
+        if any(tok in low for tok in _NON_LLM_SUBSTRS):
+            continue
+        if ".experts." in low or "expert" in low or "block_sparse_moe" in low:
+            continue
+        ck = _canonicalize_key(raw_key)
+        if not ck.endswith(_DOWN_PROJ_SUFFIXES):
+            continue
+        m = layer_re.search(ck)
+        if m:
+            L = int(m.group(1))
+            if L not in out:
+                out[L] = ck
+    return out
+
+
+def _find_exact_final_norm_key(by_canon: dict[str, str]) -> str | None:
+    """Resolve the model's final RMSNorm/LayerNorm key strictly by exact canonical name."""
+    for cand in ("model.norm.weight", "transformer.ln_f.weight", "norm.weight"):
+        if cand in by_canon:
+            return cand
+    return None
+
+
+def _exact_gram_spectrum(diff: torch.Tensor) -> dict[str, float]:
+    """Exact singular-value spectrum via Gram-matrix eigendecomposition (noise-proof; no Shannon erank)."""
+    if diff.ndim != 2 or min(diff.shape) < 1 or not torch.isfinite(diff).all():
+        return {
+            "top1_e_pct": 0.0,
+            "top4_e_pct": 0.0,
+            "top16_e_pct": 0.0,
+            "stable_rank": 0.0,
+            "pr_rank": 0.0,
+            "col_top10_e_pct": 0.0,
+        }
+
+    # Compute column energy and total Frobenius norm in FP64 without additive absolute floors
+    d_abs_max = float(diff.abs().max().item())
+    if d_abs_max == 0.0:
+        return {
+            "top1_e_pct": 0.0,
+            "top4_e_pct": 0.0,
+            "top16_e_pct": 0.0,
+            "stable_rank": 0.0,
+            "pr_rank": 0.0,
+            "col_top10_e_pct": 0.0,
+        }
+
+    # Normalize by max element first so tiny deltas (e.g. 1e-9) never underflow or distort ratios
+    scaled = diff.float() / d_abs_max
+    col_e = scaled.double().pow(2).sum(dim=0)
+    col_tot = float(col_e.sum().item())
+    if col_tot <= 0.0:
+        return {
+            "top1_e_pct": 0.0,
+            "top4_e_pct": 0.0,
+            "top16_e_pct": 0.0,
+            "stable_rank": 0.0,
+            "pr_rank": 0.0,
+            "col_top10_e_pct": 0.0,
+        }
+    k_col = min(10, int(col_e.numel()))
+    col_top10_e_pct = 100.0 * float(torch.topk(col_e, k=k_col).values.sum().item()) / col_tot
+
+    m, n = int(scaled.shape[0]), int(scaled.shape[1])
+    if min(m, n) == 1:
+        return {
+            "top1_e_pct": 100.0,
+            "top4_e_pct": 100.0,
+            "top16_e_pct": 100.0,
+            "stable_rank": 1.0,
+            "pr_rank": 1.0,
+            "col_top10_e_pct": col_top10_e_pct,
+        }
+
+    frob_scaled = float(np.sqrt(col_tot))
+    Ms = scaled / frob_scaled
+    G = (Ms @ Ms.T) if m <= n else (Ms.T @ Ms)
+    G_eig = G.double() if min(m, n) <= 1024 else G
+    lam = torch.linalg.eigvalsh(G_eig).flip(0).clamp(min=0.0)
+    tot = float(lam.sum().item())
+    l0 = float(lam[0].item())
+    if tot <= 0.0 or l0 <= 0.0:
+        return {
+            "top1_e_pct": 0.0,
+            "top4_e_pct": 0.0,
+            "top16_e_pct": 0.0,
+            "stable_rank": 0.0,
+            "pr_rank": 0.0,
+            "col_top10_e_pct": col_top10_e_pct,
+        }
+    top1 = float(l0 / tot)
+    top4 = float(lam[: min(4, int(lam.numel()))].sum().item() / tot)
+    top16 = float(lam[: min(16, int(lam.numel()))].sum().item() / tot)
+    srank = tot / l0
+    lam_sq_sum = float(lam.pow(2).sum().item())
+    pr_rank = (tot * tot) / lam_sq_sum if lam_sq_sum > 0.0 else 0.0
+    return {
+        "top1_e_pct": top1 * 100.0,
+        "top4_e_pct": top4 * 100.0,
+        "top16_e_pct": top16 * 100.0,
+        "stable_rank": srank,
+        "pr_rank": pr_rank,
+        "col_top10_e_pct": col_top10_e_pct,
+    }
+
+
+def analyze_mlp_channel(
+    tgt_src: _AutopsySource,
+    ref_src: _AutopsySource,
+    t_by_canon: dict[str, str],
+    r_by_canon: dict[str, str],
+    o_by_l: dict[int, str],
+    o_rel_by_l: dict[int, float],
+    *,
+    layers: list[int] | None = None,
+    norm_max_rel: float = 0.0,
+    v_proj_rel_pct: float | None = None,
+    other_channels_changed: bool = False,
+) -> tuple[MlpAuditResult, float, list[int], list[str], list[str]]:
+    """Stream paired dense ``mlp.down_proj`` layers one pair at a time and analyze peak ΔW_down.
+
+    Memory stays bounded with respect to the number of sampled MLP layers (retaining only the
+    single peak delta tensor for exact Gram-matrix analysis).
+    Returns ``(MlpAuditResult, streamed_mb, extra_o_proj_layers_probed, shape_mismatch_notes, invalid_notes)``.
+    """
+    t_down = _select_dense_down_proj_by_layer(tgt_src.tensor_names)
+    r_down = _select_dense_down_proj_by_layer(ref_src.tensor_names)
+    shared_down = {L: ck for L, ck in t_down.items() if L in r_down and ck == r_down[L]}
+    avail_down = sorted(shared_down.keys())
+
+    if not avail_down:
+        return (
+            MlpAuditResult(
+                status="UNSUPPORTED_MOE_OR_MISSING",
+                sampled_layers=[],
+                total_dense_down_proj_layers=0,
+                skipped_layers=sorted(set(layers)) if layers is not None else [],
+                classification="MLP_CHANNEL_UNSUPPORTED",
+                notes=[
+                    "No shared dense mlp.down_proj / feed_forward.w2 tensors found "
+                    "(e.g. MoE routed experts or incompatible architecture)."
+                ],
+            ),
+            0.0,
+            [],
+            [],
+            [],
+        )
+
+    skipped_layers: list[int] = []
+    if layers is not None:
+        req = sorted(set(layers))
+        probe_ls = [L for L in req if L in shared_down]
+        skipped_layers = [L for L in req if L not in shared_down]
+        if not probe_ls:
+            return (
+                MlpAuditResult(
+                    status="UNSUPPORTED_MOE_OR_MISSING",
+                    sampled_layers=[],
+                    total_dense_down_proj_layers=len(avail_down),
+                    skipped_layers=skipped_layers,
+                    classification="MLP_CHANNEL_UNSUPPORTED",
+                    notes=[f"None of requested --layers {req} have shared dense down_proj tensors."],
+                ),
+                0.0,
+                [],
+                [],
+                [],
+            )
+    elif len(avail_down) <= 6:
+        probe_ls = list(avail_down)
+    else:
+        wanted = (*DEFAULT_MLP_SAMPLE_LAYERS, avail_down[-1])
+        probe_ls = sorted({L for L in wanted if L in shared_down})
+
+    mlp_mb = 0.0
+    records: list[MlpLayerRecord] = []
+    valid_layers: list[int] = []
+    shape_mismatch_notes: list[str] = []
+    invalid_notes: list[str] = []
+    peak_L: int | None = None
+    peak_rel: float = -1.0
+    peak_cos: float = 1.0
+    peak_diff: torch.Tensor | None = None
+    peak_shape: tuple[int, int] | None = None
+    peak_is_unquant = False
+    mlx_quant_changed_layers: list[int] = []
+    unquant_changed_layers: list[int] = []
+    n_touched = 0
+
+    # Stream strictly one (target, ref) down_proj pair at a time so MLP memory stays bounded per layer
+    for L in probe_ls:
+        ck = shared_down[L]
+        t_one, mb1 = tgt_src.fetch_tensors([t_by_canon[ck]])
+        r_one, mb2 = ref_src.fetch_tensors([r_by_canon[ck]])
+        mlp_mb += mb1 + mb2
+
+        tk, rk = t_by_canon[ck], r_by_canon[ck]
+        if tk not in t_one or rk not in r_one:
+            skipped_layers.append(L)
+            del t_one, r_one
+            continue
+
+        tv = t_one[tk].float()
+        rv = r_one[rk].float()
+        f = compare_tensors_forensics(tv, rv, compute_svd=False)
+        if "shape_mismatch" in f:
+            sm = f["shape_mismatch"]
+            skipped_layers.append(L)
+            shape_mismatch_notes.append(f"L{L}.down_proj({sm[0]} vs {sm[1]})")
+            records.append(
+                MlpLayerRecord(
+                    layer=L,
+                    down_proj_rel_pct=0.0,
+                    o_proj_rel_pct=o_rel_by_l.get(L),
+                    norm_ratio=0.0,
+                    cosine=0.0,
+                    shape_mismatch=sm,
+                )
+            )
+            del tv, rv, t_one, r_one
+            continue
+
+        if "invalid_tensor" in f:
+            inv = str(f["invalid_tensor"])
+            skipped_layers.append(L)
+            invalid_notes.append(f"L{L}.down_proj({inv})")
+            records.append(
+                MlpLayerRecord(
+                    layer=L,
+                    down_proj_rel_pct=0.0,
+                    o_proj_rel_pct=o_rel_by_l.get(L),
+                    norm_ratio=0.0,
+                    cosine=0.0,
+                    invalid_reason=inv,
+                )
+            )
+            del tv, rv, t_one, r_one
+            continue
+
+        if tv.ndim != 2:
+            skipped_layers.append(L)
+            invalid_notes.append(f"L{L}.down_proj(unexpected_ndim={tv.ndim})")
+            records.append(
+                MlpLayerRecord(
+                    layer=L,
+                    down_proj_rel_pct=0.0,
+                    o_proj_rel_pct=o_rel_by_l.get(L),
+                    norm_ratio=0.0,
+                    cosine=0.0,
+                    invalid_reason=f"unexpected_ndim_{tv.ndim}",
+                )
+            )
+            del tv, rv, t_one, r_one
+            continue
+
+        valid_layers.append(L)
+        rel_pct = float(f["rel_diff"]) * 100.0
+        cos_v = float(f["cosine"])
+        is_mlx_q_layer = (
+            tgt_src.is_tensor_mlx_quantized(tk)
+            and not ref_src.is_tensor_mlx_quantized(rk)
+        )
+        if rel_pct >= 0.05:
+            n_touched += 1
+            if is_mlx_q_layer:
+                mlx_quant_changed_layers.append(L)
+            else:
+                unquant_changed_layers.append(L)
+        records.append(
+            MlpLayerRecord(
+                layer=L,
+                down_proj_rel_pct=rel_pct,
+                o_proj_rel_pct=o_rel_by_l.get(L),
+                norm_ratio=float(f["norm_ratio"]),
+                cosine=cos_v,
+            )
+        )
+
+        # In mixed-format MLX checkpoints, prioritize unquantized changed layers so a real
+        # unquantized MLP edit is never masked behind quantization noise on another layer.
+        prefer_this = False
+        if not is_mlx_q_layer and rel_pct >= 0.05:
+            if not peak_is_unquant or rel_pct > peak_rel:
+                prefer_this = True
+        elif not peak_is_unquant and rel_pct > peak_rel:
+            prefer_this = True
+
+        if prefer_this:
+            diff_cand = tv - rv
+            if peak_diff is not None:
+                del peak_diff
+            peak_diff = diff_cand
+            peak_L = L
+            peak_rel = rel_pct
+            peak_cos = cos_v
+            peak_shape = (int(tv.shape[0]), int(tv.shape[1]))
+            peak_is_unquant = (not is_mlx_q_layer) and (rel_pct >= 0.05)
+
+        del tv, rv, t_one, r_one
+        gc.collect()
+
+    n_valid = len(valid_layers)
+    if n_valid == 0:
+        if peak_diff is not None:
+            del peak_diff
+        if invalid_notes:
+            st, cl = "INVALID_TENSOR", "MLP_INVALID_TENSOR"
+            ns = [f"Invalid/non-finite down_proj tensor(s): {', '.join(invalid_notes)}"]
+        elif shape_mismatch_notes:
+            st, cl = "SHAPE_MISMATCH", "MLP_SHAPE_MISMATCH"
+            ns = [f"Incompatible down_proj shapes: {', '.join(shape_mismatch_notes)}"]
+        else:
+            st, cl = "UNSUPPORTED_MOE_OR_MISSING", "MLP_CHANNEL_UNSUPPORTED"
+            ns = ["Could not stream any valid shared down_proj pairs."]
+        return (
+            MlpAuditResult(
+                status=st,
+                sampled_layers=[],
+                skipped_layers=sorted(set(skipped_layers)),
+                total_dense_down_proj_layers=len(avail_down),
+                n_probed_mlp=0,
+                classification=cl,
+                layers=records,
+                notes=ns,
+                streamed_mb=mlp_mb,
+            ),
+            mlp_mb,
+            [],
+            shape_mismatch_notes,
+            invalid_notes,
+        )
+
+    # Ensure we have same-layer attention o_proj diff at peak_L (fetch 1 pair if peak_L wasn't in Stage 4)
+    extra_o_layers: list[int] = []
+    peak_attn_rel: float | None = o_rel_by_l.get(peak_L) if peak_L is not None else None
+    if peak_L is not None and peak_attn_rel is None and peak_L in o_by_l:
+        ck_o = o_by_l[peak_L]
+        to_one, mb1 = tgt_src.fetch_tensors([t_by_canon[ck_o]])
+        ro_one, mb2 = ref_src.fetch_tensors([r_by_canon[ck_o]])
+        mlp_mb += mb1 + mb2
+        if t_by_canon[ck_o] in to_one and r_by_canon[ck_o] in ro_one:
+            fo = compare_tensors_forensics(to_one[t_by_canon[ck_o]], ro_one[r_by_canon[ck_o]], compute_svd=False)
+            if "shape_mismatch" in fo:
+                sm = fo["shape_mismatch"]
+                shape_mismatch_notes.append(f"L{peak_L}.o_proj({sm[0]} vs {sm[1]})")
+            elif "invalid_tensor" in fo:
+                invalid_notes.append(f"L{peak_L}.o_proj({fo['invalid_tensor']})")
+            else:
+                peak_attn_rel = float(fo["rel_diff"]) * 100.0
+                extra_o_layers.append(peak_L)
+                for rec in records:
+                    if rec.layer == peak_L:
+                        rec.o_proj_rel_pct = peak_attn_rel
+        del to_one, ro_one
+
+    all_attn_rels = list(o_rel_by_l.values())
+    if peak_attn_rel is not None:
+        all_attn_rels.append(peak_attn_rel)
+    if v_proj_rel_pct is not None:
+        all_attn_rels.append(v_proj_rel_pct)
+    max_sampled_attn_rel = max(all_attn_rels) if all_attn_rels else None
+    attn_untouched = (max_sampled_attn_rel is not None) and (max_sampled_attn_rel < 0.01)
+
+    mlp_to_attn_ratio: float | None = None
+    if peak_attn_rel is not None and peak_attn_rel >= 1e-4:
+        mlp_to_attn_ratio = peak_rel / peak_attn_rel
+
+    notes: list[str] = []
+    unexamined = len(avail_down) - n_valid
+    if unexamined > 0:
+        notes.append(
+            f"Sampled {n_valid}/{len(avail_down)} dense down_proj layers ({valid_layers}); "
+            f"{unexamined} layers were not compared."
+        )
+    if shape_mismatch_notes:
+        notes.append(f"Incompatible shapes on sampled layer(s): {', '.join(shape_mismatch_notes)}.")
+    if invalid_notes:
+        notes.append(f"Invalid/non-finite tensor(s) encountered: {', '.join(invalid_notes)}.")
+
+    base_status = "INVALID_TENSOR" if invalid_notes else ("PARTIAL_SHAPE_MISMATCH" if shape_mismatch_notes else "OK")
+
+    if peak_rel < 0.05 or peak_diff is None:
+        if peak_diff is not None:
+            del peak_diff
+            gc.collect()
+        return (
+            MlpAuditResult(
+                status=base_status,
+                sampled_layers=valid_layers,
+                skipped_layers=sorted(set(skipped_layers)),
+                total_dense_down_proj_layers=len(avail_down),
+                n_touched_mlp=n_touched,
+                n_probed_mlp=n_valid,
+                peak_layer=peak_L,
+                peak_rel_mlp_pct=max(peak_rel, 0.0),
+                peak_rel_attn_pct=peak_attn_rel,
+                max_sampled_attn_rel_pct=max_sampled_attn_rel,
+                mlp_to_attn_rel_ratio=mlp_to_attn_ratio,
+                attn_untouched_in_sample=attn_untouched,
+                classification="NO_MLP_CHANGE_IN_SAMPLE" if base_status == "OK" else f"MLP_{base_status}",
+                layers=records,
+                notes=notes,
+                streamed_mb=mlp_mb,
+            ),
+            mlp_mb,
+            extra_o_layers,
+            shape_mismatch_notes,
+            invalid_notes,
+        )
+
+    spec = _exact_gram_spectrum(peak_diff)
+    m_dim, n_dim = peak_shape if peak_shape is not None else (int(peak_diff.shape[0]), int(peak_diff.shape[1]))
+    del peak_diff
+    gc.collect()
+
+    top1_e = spec["top1_e_pct"]
+    top4_e = spec["top4_e_pct"]
+    top16_e = spec["top16_e_pct"]
+    srank = spec["stable_rank"]
+    pr_rank = spec["pr_rank"]
+    col10_e = spec["col_top10_e_pct"]
+
+    min_dim = min(m_dim, n_dim)
+    uniform_col10_pct = 100.0 * min(10, n_dim) / max(n_dim, 1)
+    is_col_concentrated = col10_e >= 50.0 and col10_e >= 3.0 * uniform_col10_pct
+    is_low_rank = (
+        (top4_e >= 40.0 and srank <= max(10.0, 0.20 * min_dim))
+        or (top4_e >= 35.0 and srank <= 10.0 and min_dim >= 128)
+    )
+
+    assert peak_L is not None
+    peak_ck = shared_down[peak_L]
+    peak_is_mlx_quant = (
+        tgt_src.is_tensor_mlx_quantized(t_by_canon[peak_ck])
+        and not ref_src.is_tensor_mlx_quantized(r_by_canon[peak_ck])
+    )
+    plausible_quant_error = (peak_cos >= 0.70) and (peak_rel <= 65.0)
+    if mlx_quant_changed_layers and unquant_changed_layers:
+        notes.append(
+            f"Mixed MLX/unquantized MLP checkpoint: evaluated unquantized changed layer L{peak_L} "
+            f"rather than MLX-quantized layer(s) {mlx_quant_changed_layers}."
+        )
+
+    status = base_status
+    if (
+        base_status == "OK"
+        and peak_is_mlx_quant
+        and not unquant_changed_layers
+        and plausible_quant_error
+        and norm_max_rel < 0.005
+        and top4_e < 20.0
+    ):
+        status = "QUANTIZATION_DIFF"
+        classification = "MLP_QUANTIZATION_DIFF"
+        notes.append(
+            "Target peak down_proj is stored in MLX quantized format while ref is unquantized; "
+            "diffuse difference magnitude is consistent with quantization error."
+        )
+    elif is_col_concentrated:
+        classification = "CONCENTRATED_MLP_COLUMN_EDIT"
+        notes.append(MLP_INTERPRETATION_NOTE)
+    elif is_low_rank:
+        classification = "CONCENTRATED_MLP_DELTA"
+        notes.append(MLP_INTERPRETATION_NOTE)
+    elif attn_untouched and not other_channels_changed:
+        classification = "DIFFUSE_MLP_DELTA_ONLY_IN_SAMPLE"
+        notes.append(MLP_INTERPRETATION_NOTE)
+    else:
+        classification = "DIFFUSE_MULTI_CHANNEL_DELTA"
+
+    if not is_col_concentrated and not is_low_rank and (peak_cos < 0.50 or peak_rel > 65.0):
+        notes.append(
+            f"Large or weakly correlated down_proj difference (rel={peak_rel:.2f}%, cos={peak_cos:.4f}) "
+            "suggests an unrelated/different parent checkpoint or heavy retraining rather than quantization noise."
+        )
+
+    return (
+        MlpAuditResult(
+            status=status,
+            sampled_layers=valid_layers,
+            skipped_layers=sorted(set(skipped_layers)),
+            total_dense_down_proj_layers=len(avail_down),
+            n_touched_mlp=n_touched,
+            n_probed_mlp=n_valid,
+            peak_layer=peak_L,
+            peak_rel_mlp_pct=peak_rel,
+            peak_rel_attn_pct=peak_attn_rel,
+            max_sampled_attn_rel_pct=max_sampled_attn_rel,
+            mlp_to_attn_rel_ratio=mlp_to_attn_ratio,
+            attn_untouched_in_sample=attn_untouched,
+            top1_e_pct=top1_e,
+            top4_e_pct=top4_e,
+            top16_e_pct=top16_e,
+            stable_rank=srank,
+            pr_rank=pr_rank,
+            col_top10_e_pct=col10_e,
+            classification=classification,
+            layers=records,
+            notes=notes,
+            streamed_mb=mlp_mb,
+        ),
+        mlp_mb,
+        extra_o_layers,
+        shape_mismatch_notes,
+        invalid_notes,
+    )
+
+
+def analyze_last_layer_lockin(
+    tgt_src: _AutopsySource,
+    ref_src: _AutopsySource,
+    t_by_canon: dict[str, str],
+    *,
+    threshold: float = DEFAULT_LOCKIN_THRESHOLD,
+    prefix_rows: int = DEFAULT_LOCKIN_PREFIX_ROWS,
+    chunk_rows: int = 32_768,
+) -> tuple[LockInResult, float]:
+    """Experimental ``L_last`` scale-invariant lexical lock-in check (zero-parent, chunked vocab scan).
+
+    Verifies that the model's actual final transformer layer uses a dense ``mlp.down_proj`` matrix,
+    then measures ``max_v cos(W_down[L_last][:, j], E_eff[v])`` across the first ``prefix_rows`` tokens
+    of the target's unembedding matrix. If any neuron crosses ``threshold`` (default ``0.90``),
+    streams the remaining vocabulary in ``chunk_rows`` slices so rare high-ID tokens are also recovered.
+    Strictly informational (never affects ``issue_tags`` or exit code).
+    """
+    if not (isinstance(threshold, (int, float)) and math.isfinite(float(threshold)) and 0.0 < float(threshold) <= 1.0):
+        raise ValueError(f"lockin_threshold must be finite and in (0, 1], got {threshold!r}")
+    threshold = float(threshold)
+
+    t_down = _select_dense_down_proj_by_layer(tgt_src.tensor_names)
+    inferred_n = infer_num_layers(tgt_src.tensor_names, config=tgt_src.config)
+    lpat = re.compile(r"(?:^|\.)(?:layers|blk|h)\.(\d+)\.")
+    all_l_idxs = [
+        int(m.group(1))
+        for name in tgt_src.tensor_names
+        if not any(tok in name.lower() for tok in _NON_LLM_SUBSTRS) and (m := lpat.search(name))
+    ]
+    max_any_l = max(all_l_idxs) if all_l_idxs else -1
+    actual_last_L = max(inferred_n - 1, max_any_l)
+
+    if actual_last_L < 0 or actual_last_L not in t_down:
+        reason = (
+            f"final transformer layer L{actual_last_L} has no dense mlp.down_proj (e.g. MoE or hybrid layout)"
+            if actual_last_L >= 0
+            else "no dense final-layer mlp.down_proj found (e.g. MoE architecture)"
+        )
+        return (
+            LockInResult(
+                status="SKIPPED",
+                layer=(actual_last_L if actual_last_L >= 0 else None),
+                threshold=threshold,
+                skipped_reason=reason,
+            ),
+            0.0,
+        )
+
+    last_L = actual_last_L
+    down_ck = t_down[last_L]
+
+    unembed_ck = (
+        "lm_head.weight"
+        if "lm_head.weight" in t_by_canon
+        else ("model.embed_tokens.weight" if "model.embed_tokens.weight" in t_by_canon else None)
+    )
+    if unembed_ck is None:
+        return (
+            LockInResult(
+                status="SKIPPED",
+                layer=last_L,
+                threshold=threshold,
+                skipped_reason="no target lm_head.weight or model.embed_tokens.weight found",
+            ),
+            0.0,
+        )
+
+    lockin_mb = 0.0
+    notes: list[str] = []
+    down_map, mb_d = tgt_src.fetch_tensors([t_by_canon[down_ck]])
+    lockin_mb += mb_d
+    if t_by_canon[down_ck] not in down_map:
+        return (
+            LockInResult(
+                status="SKIPPED",
+                layer=last_L,
+                threshold=threshold,
+                skipped_reason=f"could not load target {down_ck}",
+                streamed_mb=lockin_mb,
+            ),
+            lockin_mb,
+        )
+
+    W_down = down_map[t_by_canon[down_ck]].float()
+    if W_down.ndim != 2 or min(W_down.shape) < 1:
+        return (
+            LockInResult(
+                status="INVALID_TENSOR",
+                layer=last_L,
+                threshold=threshold,
+                skipped_reason=f"unexpected down_proj shape {list(W_down.shape)}",
+                streamed_mb=lockin_mb,
+            ),
+            lockin_mb,
+        )
+    if not torch.isfinite(W_down).all():
+        return (
+            LockInResult(
+                status="INVALID_TENSOR",
+                layer=last_L,
+                threshold=threshold,
+                skipped_reason=f"non-finite values in target L{last_L} down_proj",
+                streamed_mb=lockin_mb,
+            ),
+            lockin_mb,
+        )
+
+    hidden_dim, n_neurons = int(W_down.shape[0]), int(W_down.shape[1])
+
+    # Fold Gemma-style post_feedforward_layernorm on L_last when present
+    post_ffn_ck = f"model.layers.{last_L}.post_feedforward_layernorm.weight"
+    if post_ffn_ck in t_by_canon:
+        p_map, mb_p = tgt_src.fetch_tensors([t_by_canon[post_ffn_ck]])
+        lockin_mb += mb_p
+        p_vec = p_map.get(t_by_canon[post_ffn_ck])
+        if p_vec is not None and p_vec.numel() == hidden_dim:
+            pf = p_vec.float().reshape(hidden_dim)
+            if not torch.isfinite(pf).all():
+                return (
+                    LockInResult(
+                        status="INVALID_TENSOR",
+                        layer=last_L,
+                        threshold=threshold,
+                        skipped_reason=f"non-finite values in L{last_L} post_feedforward_layernorm",
+                        streamed_mb=lockin_mb,
+                    ),
+                    lockin_mb,
+                )
+            if _is_gemma_rmsnorm(tgt_src.config, pf):
+                if float(pf.mean().item()) >= 0.5:
+                    notes.append(
+                        f"Applied Gemma (1 + w) semantics to L{last_L} post_feedforward_layernorm "
+                        "per model_type (stored mean >= 0.5)."
+                    )
+                pf = pf + 1.0
+            W_down = W_down * pf.unsqueeze(1)
+
+    col_norms = W_down.norm(dim=0)
+    col_med = float(col_norms.median().item()) + 1e-12
+    W_u = W_down / col_norms.unsqueeze(0).clamp(min=1e-8)
+    del W_down, down_map
+
+    # Exact final RMSNorm lookup (never suffix-matches layer norms)
+    final_norm = torch.ones(hidden_dim, dtype=torch.float32)
+    final_norm_applied = False
+    fn_ck = _find_exact_final_norm_key(t_by_canon)
+    if fn_ck is not None:
+        fn_map, mb_n = tgt_src.fetch_tensors([t_by_canon[fn_ck]])
+        lockin_mb += mb_n
+        fn_raw = fn_map.get(t_by_canon[fn_ck])
+        if fn_raw is not None and fn_raw.numel() == hidden_dim:
+            fn = fn_raw.float().reshape(hidden_dim)
+            if not torch.isfinite(fn).all():
+                return (
+                    LockInResult(
+                        status="INVALID_TENSOR",
+                        layer=last_L,
+                        threshold=threshold,
+                        skipped_reason="non-finite values in target final_norm",
+                        streamed_mb=lockin_mb,
+                    ),
+                    lockin_mb,
+                )
+            if _is_gemma_rmsnorm(tgt_src.config, fn):
+                if float(fn.mean().item()) >= 0.5:
+                    notes.append(
+                        "Applied Gemma (1 + w) semantics to final_norm per model_type (stored mean >= 0.5)."
+                    )
+                fn = fn + 1.0
+            final_norm = fn
+            final_norm_applied = True
+        else:
+            notes.append("Target final_norm shape did not match hidden_dim; evaluated using raw unembedding norms.")
+    else:
+        notes.append("Target final_norm tensor not found; evaluated using raw unembedding norms.")
+
+    u_actual = t_by_canon[unembed_ck]
+    u_shape = tgt_src.get_tensor_shape(u_actual)
+    total_vocab = int(u_shape[0]) if (u_shape and len(u_shape) >= 2) else prefix_rows
+
+    first_take = min(int(prefix_rows), total_vocab)
+    E_first, mb_e = tgt_src.fetch_embed_rows(u_actual, n_rows=first_take, row_offset=0)
+    lockin_mb += mb_e
+    if E_first.ndim != 2 or int(E_first.shape[1]) != hidden_dim or int(E_first.shape[0]) == 0:
+        return (
+            LockInResult(
+                status="SHAPE_MISMATCH" if (E_first.ndim == 2 and int(E_first.shape[0]) > 0) else "INVALID_TENSOR",
+                layer=last_L,
+                unembed_key=unembed_ck,
+                threshold=threshold,
+                skipped_reason=(
+                    f"unembedding width ({list(E_first.shape)}) incompatible with L{last_L} down_proj ({hidden_dim})"
+                ),
+                streamed_mb=lockin_mb,
+            ),
+            lockin_mb,
+        )
+    if not torch.isfinite(E_first).all():
+        return (
+            LockInResult(
+                status="INVALID_TENSOR",
+                layer=last_L,
+                unembed_key=unembed_ck,
+                threshold=threshold,
+                skipped_reason="non-finite values in target unembedding prefix",
+                streamed_mb=lockin_mb,
+            ),
+            lockin_mb,
+        )
+
+    best_pos = torch.full((n_neurons,), -2.0, dtype=torch.float32)
+    best_pos_tok = torch.zeros(n_neurons, dtype=torch.long)
+
+    def _consume_chunk(E_raw: torch.Tensor, row_offset: int) -> None:
+        E_eff = E_raw.float() * final_norm.unsqueeze(0)
+        E_u = E_eff / E_eff.norm(dim=1, keepdim=True).clamp(min=1e-8)
+        del E_eff
+        for s in range(0, int(E_u.shape[0]), 8192):
+            e = min(s + 8192, int(E_u.shape[0]))
+            sims = E_u[s:e] @ W_u
+            p_vals, p_idxs = sims.max(dim=0)
+            pm = p_vals > best_pos
+            best_pos[pm] = p_vals[pm]
+            best_pos_tok[pm] = p_idxs[pm] + row_offset + s
+            del sims
+        del E_u
+
+    _consume_chunk(E_first, 0)
+    n_scanned = int(E_first.shape[0])
+    del E_first
+    gc.collect()
+
+    full_vocab_scanned = n_scanned >= total_vocab
+    # Stage 2: stream remaining vocab ONLY when Stage 1 crosses threshold (clean models pay 0 extra bandwidth!)
+    if not full_vocab_scanned and float(best_pos.max().item()) >= threshold:
+        cur = n_scanned
+        while cur < total_vocab:
+            take = min(int(chunk_rows), total_vocab - cur)
+            E_chunk, mb_c = tgt_src.fetch_embed_rows(u_actual, n_rows=take, row_offset=cur)
+            lockin_mb += mb_c
+            if int(E_chunk.shape[0]) == 0:
+                break
+            if not torch.isfinite(E_chunk).all():
+                del E_chunk, W_u
+                gc.collect()
+                return (
+                    LockInResult(
+                        status="INVALID_TENSOR",
+                        layer=last_L,
+                        unembed_key=unembed_ck,
+                        threshold=threshold,
+                        skipped_reason=f"non-finite values in target unembedding rows [{cur}:{cur + take}]",
+                        streamed_mb=lockin_mb,
+                    ),
+                    lockin_mb,
+                )
+            _consume_chunk(E_chunk, cur)
+            cur += int(E_chunk.shape[0])
+            del E_chunk
+            gc.collect()
+        n_scanned = cur
+        full_vocab_scanned = n_scanned >= total_vocab
+    elif not full_vocab_scanned:
+        notes.append(
+            f"Scanned first {n_scanned:,}/{total_vocab:,} vocab tokens (no neuron crossed {threshold:.2f}, "
+            "so full-vocab follow-up was skipped; tokens solely above the prefix cap are not scanned)."
+        )
+
+    del W_u
+    gc.collect()
+
+    vocab = tgt_src.load_vocab() or ref_src.load_vocab()
+    id_to_tok: dict[int, str] = {}
+    for raw_t, tid in vocab.items():
+        if tid not in id_to_tok:
+            id_to_tok[tid] = _display_token(raw_t)
+
+    pos_arr = best_pos.numpy()
+    above_mask = pos_arr >= threshold
+    n_above = int(above_mask.sum())
+    max_cos = float(pos_arr.max()) if pos_arr.size else 0.0
+    p99_cos = float(np.percentile(pos_arr, 99)) if pos_arr.size else 0.0
+    med_cos = float(np.median(pos_arr)) if pos_arr.size else 0.0
+    flagged = max_cos >= threshold
+
+    top_k = min(n_neurons, max(5, n_above, min(20, n_above + 2)))
+    top_idxs = np.argsort(pos_arr)[::-1][:top_k]
+    top_neurons = [
+        {
+            "neuron": int(j),
+            "max_cos": round(float(pos_arr[j]), 4),
+            "col_norm": round(float(col_norms[j].item()), 3),
+            "norm_over_med": round(float(col_norms[j].item() / col_med), 2),
+            "token": id_to_tok.get(int(best_pos_tok[j].item()), f"<{int(best_pos_tok[j].item())}>"),
+            "tok_id": int(best_pos_tok[j].item()),
+        }
+        for j in top_idxs
+    ]
+
+    return (
+        LockInResult(
+            status="OK",
+            layer=last_L,
+            unembed_key=unembed_ck,
+            final_norm_applied=final_norm_applied,
+            n_neurons=n_neurons,
+            n_vocab_scanned=n_scanned,
+            total_vocab=total_vocab,
+            full_vocab_scanned=full_vocab_scanned,
+            threshold=threshold,
+            flagged=flagged,
+            n_neurons_above_threshold=n_above,
+            median_pos_cos=med_cos,
+            p99_pos_cos=p99_cos,
+            max_pos_cos=max_cos,
+            top_neurons=top_neurons,
+            notes=notes,
+            streamed_mb=lockin_mb,
+        ),
+        lockin_mb,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Main 6-stage (+ optional --include-down-proj / --check-lockin / --decode) Static Forensic Autopsy
 # ---------------------------------------------------------------------------
 
 def autopsy_hf(
@@ -961,15 +2085,27 @@ def autopsy_hf(
     min_u0_pr: float = 0.05,
     decode: bool = False,
     extra_tokens: list[str] | None = None,
+    include_down_proj: bool = False,
+    check_lockin: bool = False,
+    lockin_threshold: float = DEFAULT_LOCKIN_THRESHOLD,
 ) -> AutopsyReport:
-    """Run a 6-stage zero-download forensic autopsy (plus optional ``--decode`` semantic readout).
+    """Run a zero-full-download forensic autopsy (plus optional MLP, lock-in, and ``--decode`` diagnostics).
 
     Both ``target`` and ``ref`` may be Hugging Face repository IDs or local ``.safetensors``
     files / sharded checkpoint directories. Remote checkpoints stream strictly via HTTP Range
     into RAM (0 bytes of model shards written to disk).
     """
+    if check_lockin and not (
+        isinstance(lockin_threshold, (int, float))
+        and math.isfinite(float(lockin_threshold))
+        and 0.0 < float(lockin_threshold) <= 1.0
+    ):
+        raise ValueError(f"lockin_threshold must be finite and in (0, 1], got {lockin_threshold!r}")
+
     t0 = time.time()
     total_mb = 0.0
+    shape_mismatch_notes: list[str] = []
+    invalid_tensor_notes: list[str] = []
 
     tgt_src = _AutopsySource(target, revision=revision, prefix=prefix)
     ref_src = _AutopsySource(ref, revision=ref_revision or revision, prefix=ref_prefix)
@@ -1017,6 +2153,7 @@ def autopsy_hf(
     norm_cast_exact_cnt = 0
     max_ulp_jump = 0
     ulp_nz_fracs: list[float] = []
+    norm_valid_cnt = 0
     for ck in pick_norms:
         tk, rk = t_by_canon[ck], r_by_canon[ck]
         if tk not in tn_map or rk not in rn_map:
@@ -1024,7 +2161,13 @@ def autopsy_hf(
         tv, rv = tn_map[tk], rn_map[rk]
         f = compare_tensors_forensics(tv, rv, compute_svd=False)
         if "shape_mismatch" in f:
+            sm = f["shape_mismatch"]
+            shape_mismatch_notes.append(f"{ck}({sm[0]} vs {sm[1]})")
             continue
+        if "invalid_tensor" in f:
+            invalid_tensor_notes.append(f"{ck}({f['invalid_tensor']})")
+            continue
+        norm_valid_cnt += 1
         if f.get("exact_equal"):
             norm_exact_cnt += 1
         if dtype_downgrade and torch.equal(tv.to(torch.float16), rv.to(torch.float16)):
@@ -1038,13 +2181,17 @@ def autopsy_hf(
             max_ulp_jump = max(max_ulp_jump, int(du.max().item()))
             ulp_nz_fracs.append(float((du != 0).float().mean().item()))
 
-    if pick_norms and norm_exact_cnt == len(pick_norms):
+    if pick_norms and norm_valid_cnt == 0:
+        norm_verdict = "INVALID_OR_INCOMPATIBLE_NORMS"
+    elif pick_norms and norm_exact_cnt == len(pick_norms):
         norm_verdict = "EXACT_BASE_MATCH (0.0000%)"
     elif pick_norms and dtype_downgrade and norm_cast_exact_cnt == len(pick_norms):
         norm_verdict = f"EXACT_BASE_MATCH_MODULO_F16_CAST (rel={norm_max_rel * 100:.4f}%)"
-    elif pick_norms and "BF16" in r_dtypes and norm_max_rel < 0.0025 and max_ulp_jump <= 1:
+    elif pick_norms and norm_valid_cnt == len(pick_norms) and "BF16" in r_dtypes and norm_max_rel < 0.0025 and max_ulp_jump <= 1:
         mean_nz = float(np.mean(ulp_nz_fracs)) * 100.0 if ulp_nz_fracs else 0.0
         norm_verdict = f"SYMMETRIC_1ULP_BLEND (rel={norm_max_rel * 100:.3f}%, ~{mean_nz:.1f}% nz)"
+    elif norm_valid_cnt < len(pick_norms):
+        norm_verdict = f"INCOMPLETE_NORM_COMPARISON ({norm_valid_cnt}/{len(pick_norms)} valid, rel={norm_max_rel * 100:.2f}%)"
     elif norm_max_rel < 0.005:
         norm_verdict = f"TINY_NORM_DRIFT ({norm_max_rel * 100:.3f}%)"
     else:
@@ -1068,8 +2215,11 @@ def autopsy_hf(
             f"No common attention o_proj layers found between target {target!r} and ref {ref!r}"
         )
 
+    skipped_o_layers: list[int] = []
     if layers is not None:
-        probe_ls = [L for L in sorted(set(layers)) if L in o_by_l]
+        req_ls = sorted(set(layers))
+        probe_ls = [L for L in req_ls if L in o_by_l]
+        skipped_o_layers = [L for L in req_ls if L not in o_by_l]
         if not probe_ls:
             raise ValueError(f"Requested --layers {layers} not found in common o_proj layers {avail_ls}")
     else:
@@ -1098,6 +2248,12 @@ def autopsy_hf(
         f = compare_tensors_forensics(tv, rv, compute_svd=False)
         if "shape_mismatch" in f:
             shape_mismatch_seen = f["shape_mismatch"]
+            skipped_o_layers.append(L)
+            shape_mismatch_notes.append(f"L{L}.o_proj({shape_mismatch_seen[0]} vs {shape_mismatch_seen[1]})")
+            continue
+        if "invalid_tensor" in f:
+            skipped_o_layers.append(L)
+            invalid_tensor_notes.append(f"L{L}.o_proj({f['invalid_tensor']})")
             continue
         sp = analyze_tensor_spike(tv)
         is_scar = bool(sp["spike_ratio"] >= o_proj_threshold and sp["u0_pr"] >= min_u0_pr)
@@ -1118,6 +2274,7 @@ def autopsy_hf(
                 heal_scar=is_scar,
             )
         )
+    tv = rv = None
 
     edited_ls = [d.layer for d in depth_profile if d.rel_pct >= 0.25]
     untouched_ls = [d.layer for d in depth_profile if d.rel_pct < 0.05]
@@ -1147,9 +2304,11 @@ def autopsy_hf(
     Vt_peak: torch.Tensor | None = None
     eff_r_peak = 0
     e8_peak = 0.0
+    v_proj_probed = False
 
-    if w_o_t.shape != w_o_r.shape:
-        sm = shape_mismatch_seen or [list(w_o_t.shape), list(w_o_r.shape)]
+    f_o_peak = compare_tensors_forensics(w_o_t, w_o_r, compute_svd=True)
+    if "shape_mismatch" in f_o_peak or "invalid_tensor" in f_o_peak:
+        sm = f_o_peak.get("shape_mismatch") or shape_mismatch_seen
         surgery_sig = SurgerySignature(
             peak_layer=peak_L,
             o_proj_rel_pct=0.0,
@@ -1161,12 +2320,12 @@ def autopsy_hf(
             zero_frac_pct=0.0,
             shape_mismatch=sm,
         )
-        tag = f"SHAPE_MISMATCH({sm[0]} vs {sm[1]})"
-        tags.append(tag)
-        issue_tags.append(tag)
     else:
-        f_o_peak = compare_tensors_forensics(w_o_t, w_o_r, compute_svd=True)
-        baked_4bit = bool(f_o_peak.get("baked_4bit_suspect", False)) and not tgt_src.is_mlx_quantized
+        peak_o_is_mlx = (
+            tgt_src.is_tensor_mlx_quantized(t_by_canon[ck_o_peak])
+            and not ref_src.is_tensor_mlx_quantized(r_by_canon[ck_o_peak])
+        )
+        baked_4bit = bool(f_o_peak.get("baked_4bit_suspect", False)) and not peak_o_is_mlx
 
         # Check matching v_proj at peak_L (or fallback to highest-diff edited layer with v_proj on KV-shared architectures like Gemma-4)
         def _v_key_for(o_ck: str) -> str:
@@ -1200,7 +2359,13 @@ def autopsy_hf(
                 w_v_t = tv_map[t_by_canon[ck_v_bi]].float()
                 w_v_r = rv_map[r_by_canon[ck_v_bi]].float()
                 fv = compare_tensors_forensics(w_v_t, w_v_r, compute_svd=False)
-                if "shape_mismatch" not in fv:
+                if "shape_mismatch" in fv:
+                    sm_v = fv["shape_mismatch"]
+                    shape_mismatch_notes.append(f"L{bi_layer}.v_proj({sm_v[0]} vs {sm_v[1]})")
+                elif "invalid_tensor" in fv:
+                    invalid_tensor_notes.append(f"L{bi_layer}.v_proj({fv['invalid_tensor']})")
+                else:
+                    v_proj_probed = True
                     v_rel_pct = float(fv["rel_diff"]) * 100.0
                     ck_o_bi = o_by_l[bi_layer]
                     w_o_bi_t = to_map[t_by_canon[ck_o_bi]].float()
@@ -1213,6 +2378,9 @@ def autopsy_hf(
                             _, _, Vtv = _top_svd(w_v_t - w_v_r, k=k_bi)
                             if Uo.shape[0] == Vtv.shape[1]:
                                 bi_proj_cos = float(torch.linalg.svdvals(Uo.T @ Vtv.T)[0].item())
+                            Uo = Vtv = None
+                w_v_t = w_v_r = w_o_bi_t = w_o_bi_r = None
+            del tv_map, rv_map
 
         zero_frac_pct = float((w_o_t == 0).float().mean().item()) * 100.0
         surgery_sig = SurgerySignature(
@@ -1257,8 +2425,6 @@ def autopsy_hf(
             exp_v0_norm = float(exp_v0.norm().item())
             left_align0 = float(abs(torch.dot(Vt[0, :], exp_v0).item()) / (exp_v0_norm + 1e-12))
             alpha0 = float(S[0].item() / (exp_v0_norm + 1e-12))
-            # Sign-invariant directional projection coefficient:
-            # +1.0 = exact orthogonal ablation (I - u u^T) W_ref, -1.0 = amplification (I + u u^T) W_ref
             signed_alpha0 = float(-(u0 @ (dw_o @ exp_v0)).item() / (exp_v0_norm * exp_v0_norm + 1e-12))
 
             surgery_sig.top1_e_pct = e1 * 100.0
@@ -1280,10 +2446,20 @@ def autopsy_hf(
             elif e8 >= 0.60 and surgery_sig.o_proj_rel_pct >= 0.5 and heal_scars == 0:
                 tags.append(f"LOW_RANK_ADAPTER(rank≈{eff_r})")
             elif e8 < diffuse_e8_cap and not baked_4bit and surgery_sig.o_proj_rel_pct >= 0.5:
-                if tgt_src.is_mlx_quantized and not ref_src.is_mlx_quantized and norm_max_rel < 0.005:
+                if (
+                    peak_o_is_mlx
+                    and norm_max_rel < 0.005
+                    and surgery_sig.cosine >= 0.70
+                    and surgery_sig.o_proj_rel_pct <= 65.0
+                ):
                     tags.append("QUANTIZED_MLX")
                 else:
                     tags.append("DIFFUSE_FULL_RANK_FT")
+        del dw_o
+
+    # Release Stage 4/5 attention weight maps before running optional MLP / lock-in stages
+    del to_map, ro_map, w_o_t, w_o_r, tn_map, rn_map
+    gc.collect()
 
     # --- Stage 6: Unembedding (lm_head or tied embed_tokens) Audit ---
     lm_key_canon = None
@@ -1294,6 +2470,7 @@ def autopsy_hf(
         lm_key_canon = "model.embed_tokens.weight"
         is_tied = True
 
+    max_lm_row_rel = 0.0
     if lm_key_canon is None:
         lm_audit = LmHeadAudit(
             status="SKIPPED",
@@ -1302,6 +2479,13 @@ def autopsy_hf(
             tied=False,
         )
     else:
+        # Check logical (unpacked) unembedding matrix shape compatibility (handles packed MLX cleanly!)
+        t_u_shape = tgt_src.get_logical_tensor_shape(t_by_canon[lm_key_canon])
+        r_u_shape = ref_src.get_logical_tensor_shape(r_by_canon[lm_key_canon])
+        if t_u_shape and r_u_shape and len(t_u_shape) >= 2 and len(r_u_shape) >= 2:
+            if t_u_shape[1] != r_u_shape[1] or t_u_shape[0] < r_u_shape[0]:
+                shape_mismatch_notes.append(f"{lm_key_canon}({t_u_shape} vs {r_u_shape})")
+
         vocab = ref_src.load_vocab() or tgt_src.load_vocab()
         found_probes: list[tuple[str, str, int]] = []
         for grp, pstr in LM_HEAD_AUDIT_PROBES:
@@ -1324,20 +2508,37 @@ def autopsy_hf(
 
             dampened: list[tuple[str, float]] = []
             boosted: list[tuple[str, float]] = []
+            changed_probe_rows: list[tuple[str, float]] = []
             ctrl_rels: list[float] = []
             t_rows: list[torch.Tensor] = []
             r_rows: list[torch.Tensor] = []
             for grp, disp, tid in found_probes:
-                if tid not in t_rows_map or tid not in r_rows_map:
+                in_t = tid in t_rows_map
+                in_r = tid in r_rows_map
+                if in_t != in_r:
+                    shape_mismatch_notes.append(
+                        f"{lm_key_canon}[{tid}](missing_in_{'target' if not in_t else 'ref'})"
+                    )
+                    continue
+                if not in_t:
                     continue
                 rt, rr = t_rows_map[tid], r_rows_map[tid]
                 f = compare_tensors_forensics(rt, rr, compute_svd=False)
                 if "shape_mismatch" in f:
+                    sm_lm = f["shape_mismatch"]
+                    shape_mismatch_notes.append(f"{lm_key_canon}[{tid}]({sm_lm[0]} vs {sm_lm[1]})")
+                    continue
+                if "invalid_tensor" in f:
+                    invalid_tensor_notes.append(f"{lm_key_canon}[{tid}]({f['invalid_tensor']})")
                     continue
                 t_rows.append(rt)
                 r_rows.append(rr)
+                r_diff = float(f["rel_diff"])
+                max_lm_row_rel = max(max_lm_row_rel, r_diff)
+                if r_diff >= 0.005:
+                    changed_probe_rows.append((disp, r_diff * 100.0))
                 if grp == "control":
-                    ctrl_rels.append(float(f["rel_diff"]))
+                    ctrl_rels.append(r_diff)
                 if f["cosine"] > 0.999 and f["norm_ratio"] < 0.85:
                     dampened.append((disp, float(f["norm_ratio"])))
                 elif f["cosine"] > 0.999 and f["norm_ratio"] > 1.015:
@@ -1345,7 +2546,18 @@ def autopsy_hf(
 
             mean_ctrl = float(np.mean(ctrl_rels)) if ctrl_rels else 0.0
             tied_lbl = " (tied embed_tokens)" if is_tied else ""
-            if dampened and mean_ctrl < 0.005:
+            lm_is_mlx = (
+                tgt_src.is_tensor_mlx_quantized(t_by_canon[lm_key_canon])
+                and not ref_src.is_tensor_mlx_quantized(r_by_canon[lm_key_canon])
+            )
+            if not t_rows:
+                lm_audit = LmHeadAudit(
+                    status="SKIPPED",
+                    verdict="NO_VALID_UNEMBED_ROWS",
+                    tensor_key=lm_key_canon,
+                    tied=is_tied,
+                )
+            elif dampened and mean_ctrl < 0.005:
                 d_str = ", ".join(f"{t}@{r:.2f}x" for t, r in dampened)
                 b_str = f", boosted=[{', '.join(f'{t}@{r:.2f}x' for t, r in boosted)}]" if boosted else ""
                 lm_audit = LmHeadAudit(
@@ -1365,7 +2577,7 @@ def autopsy_hf(
                     s_lm[: min(4, s_lm.numel())].pow(2).sum().item()
                     / (dlm.pow(2).sum().item() + 1e-12)
                 )
-                if tgt_src.is_mlx_quantized and not ref_src.is_mlx_quantized and e4_lm < 0.70:
+                if lm_is_mlx and e4_lm < 0.70 and mean_ctrl <= 0.65:
                     lm_audit = LmHeadAudit(
                         status="QUANTIZATION_DIFF",
                         verdict=(
@@ -1394,6 +2606,21 @@ def autopsy_hf(
                         top4_e_pct=e4_lm * 100.0,
                     )
                     tags.append(f"LM_HEAD_GLOBAL_PROJ({mean_ctrl * 100:.1f}%)")
+            elif changed_probe_rows:
+                p_str = ", ".join(f"{tok}({pct:.1f}%)" for tok, pct in changed_probe_rows[:5])
+                lm_audit = LmHeadAudit(
+                    status="PROBE_ROW_DELTA",
+                    verdict=(
+                        f"LM_HEAD_PROBE_DELTA{tied_lbl} "
+                        f"({len(changed_probe_rows)}/{len(t_rows)} rows changed: {p_str})"
+                    ),
+                    tensor_key=lm_key_canon,
+                    tied=is_tied,
+                    dampened=dampened,
+                    boosted=boosted,
+                    mean_ctrl_rel_pct=mean_ctrl * 100.0,
+                )
+                tags.append(f"LM_HEAD_PROBE_DELTA(max={max_lm_row_rel * 100:.1f}%)")
             else:
                 lbl = "TIED_EMBED_UNTOUCHED" if is_tied else "UNTOUCHED"
                 lm_audit = LmHeadAudit(
@@ -1406,19 +2633,159 @@ def autopsy_hf(
                     mean_ctrl_rel_pct=mean_ctrl * 100.0,
                 )
 
-    if not tags and surgery_sig.o_proj_rel_pct < 0.01 and norm_verdict.startswith("EXACT_BASE_MATCH"):
-        lm_note = " + lm_head" if lm_audit.status != "SKIPPED" else ""
-        tags.append(
-            f"NO_CHANGE_IN_SAMPLED_TENSORS({len(depth_profile)} o_proj + norms{lm_note}; MLP unsampled)"
+    non_mlp_integrity_issue = bool(shape_mismatch_notes or invalid_tensor_notes)
+    norms_untouched = (not non_mlp_integrity_issue) and (
+        norm_verdict.startswith("EXACT_BASE_MATCH") or norm_max_rel < 0.0005
+    )
+    lm_changed = (
+        lm_audit.status in ("TOKEN_LEXOTOMY", "GLOBAL_PROJECTION", "PROBE_ROW_DELTA")
+        or bool(lm_audit.dampened)
+        or bool(lm_audit.boosted)
+        or lm_audit.mean_ctrl_rel_pct >= 0.01
+        or max_lm_row_rel >= 0.005
+    )
+    lm_untouched = (not non_mlp_integrity_issue) and (not lm_changed)
+
+    # --- Stage 6b (Optional): Opt-In MLP-Channel Forensics (--include-down-proj) ---
+    mlp_audit: MlpAuditResult | None = None
+    extra_o_layers: list[int] = []
+    if include_down_proj:
+        o_rel_by_l = {d.layer: d.rel_pct for d in depth_profile}
+        mlp_audit, mb_mlp, extra_o_layers, mlp_sm_notes, mlp_inv_notes = analyze_mlp_channel(
+            tgt_src=tgt_src,
+            ref_src=ref_src,
+            t_by_canon=t_by_canon,
+            r_by_canon=r_by_canon,
+            o_by_l=o_by_l,
+            o_rel_by_l=o_rel_by_l,
+            layers=layers,
+            norm_max_rel=norm_max_rel,
+            v_proj_rel_pct=(surgery_sig.v_proj_rel_pct if v_proj_probed else None),
+            other_channels_changed=(not norms_untouched or lm_changed or non_mlp_integrity_issue),
         )
+        total_mb += mb_mlp
+        shape_mismatch_notes.extend(mlp_sm_notes)
+        invalid_tensor_notes.extend(mlp_inv_notes)
+
+        if mlp_audit.status == "UNSUPPORTED_MOE_OR_MISSING":
+            tags.append("MLP_CHANNEL_UNSUPPORTED")
+        elif mlp_audit.status == "QUANTIZATION_DIFF":
+            tags.append("MLP_QUANTIZATION_DIFF")
+        elif mlp_audit.n_touched_mlp > 0 and mlp_audit.peak_layer is not None:
+            pL = mlp_audit.peak_layer
+            max_attn_disp = (
+                mlp_audit.max_sampled_attn_rel_pct if mlp_audit.max_sampled_attn_rel_pct is not None else 0.0
+            )
+            if (
+                mlp_audit.attn_untouched_in_sample
+                and norms_untouched
+                and lm_untouched
+                and not shape_mismatch_notes
+                and not invalid_tensor_notes
+            ):
+                tags.append(
+                    f"MLP_DELTA_ONLY_IN_SAMPLE(peak=L{pL}, mlp={mlp_audit.peak_rel_mlp_pct:.2f}%, "
+                    f"max_attn={max_attn_disp:.2f}%)"
+                )
+            if mlp_audit.classification == "CONCENTRATED_MLP_COLUMN_EDIT":
+                tags.append(
+                    f"CONCENTRATED_MLP_COLUMN_EDIT(L{pL}, col10={mlp_audit.col_top10_e_pct:.1f}%)"
+                )
+            elif mlp_audit.classification == "CONCENTRATED_MLP_DELTA":
+                tags.append(
+                    f"CONCENTRATED_MLP_DELTA(L{pL}, top4={mlp_audit.top4_e_pct:.1f}%, srank={mlp_audit.stable_rank:.1f})"
+                )
+            elif mlp_audit.classification == "DIFFUSE_MULTI_CHANNEL_DELTA":
+                tags.append(
+                    f"DIFFUSE_MULTI_CHANNEL_DELTA(L{pL}, mlp={mlp_audit.peak_rel_mlp_pct:.2f}%, srank={mlp_audit.stable_rank:.1f})"
+                )
+            elif mlp_audit.classification == "DIFFUSE_MLP_DELTA_ONLY_IN_SAMPLE":
+                tags.append(
+                    f"DIFFUSE_MLP_DELTA(L{pL}, mlp={mlp_audit.peak_rel_mlp_pct:.2f}%, srank={mlp_audit.stable_rank:.1f})"
+                )
+
+    # --- Stage 6c (Optional): Experimental L_last Lexical Lock-In (--check-lockin) ---
+    lockin_res: LockInResult | None = None
+    if check_lockin:
+        lockin_res, mb_li = analyze_last_layer_lockin(
+            tgt_src=tgt_src,
+            ref_src=ref_src,
+            t_by_canon=t_by_canon,
+            threshold=lockin_threshold,
+        )
+        total_mb += mb_li
+        if lockin_res.status == "OK" and lockin_res.flagged:
+            tags.append(
+                f"L_LAST_LEXICAL_LOCKIN({lockin_res.n_neurons_above_threshold} neurons >= {lockin_res.threshold:.2f}, "
+                f"max_cos={lockin_res.max_pos_cos:.4f})"
+            )
+        elif lockin_res.status == "INVALID_TENSOR":
+            invalid_tensor_notes.append(f"L{lockin_res.layer}.lockin({lockin_res.skipped_reason})")
+        elif lockin_res.status == "SHAPE_MISMATCH":
+            shape_mismatch_notes.append(f"L{lockin_res.layer}.lockin({lockin_res.skipped_reason})")
+
+    # Record objective integrity defects (shape mismatches / non-finite values across ANY sampled channel)
+    if shape_mismatch_notes:
+        sm_tag = f"SHAPE_MISMATCH({', '.join(shape_mismatch_notes[:3])})"
+        tags.append(sm_tag)
+        issue_tags.append(sm_tag)
+    if invalid_tensor_notes:
+        inv_tag = f"NON_FINITE_WEIGHTS({', '.join(invalid_tensor_notes[:3])})"
+        tags.append(inv_tag)
+        issue_tags.append(inv_tag)
+
+    # Aggregate channel consistency: never emit NO_CHANGE_IN_SAMPLED_TENSORS if ANY sampled channel changed
+    # or if any sampled tensor was invalid/incompatible!
+    max_o_proj_rel = max(
+        [d.rel_pct for d in depth_profile]
+        + ([mlp_audit.peak_rel_attn_pct] if (mlp_audit is not None and mlp_audit.peak_rel_attn_pct is not None) else []),
+        default=0.0,
+    )
+    max_v_proj_rel = surgery_sig.v_proj_rel_pct if v_proj_probed else 0.0
+    max_mlp_rel = (
+        mlp_audit.peak_rel_mlp_pct if (mlp_audit is not None and mlp_audit.n_probed_mlp > 0) else 0.0
+    )
+    has_integrity_problem = bool(shape_mismatch_notes or invalid_tensor_notes)
+
+    non_meta_tags = [t for t in tags if t != "MLP_CHANNEL_UNSUPPORTED"]
+    if not non_meta_tags and not has_integrity_problem:
+        if max_o_proj_rel >= 0.05 or max_v_proj_rel >= 0.05:
+            tags.append(
+                f"SAMPLED_ATTN_DELTA(max_o_proj={max_o_proj_rel:.2f}%, v_proj={max_v_proj_rel:.2f}%)"
+            )
+        elif (
+            max_o_proj_rel < 0.01
+            and max_v_proj_rel < 0.01
+            and max_mlp_rel < 0.01
+            and not lm_changed
+            and norm_verdict.startswith("EXACT_BASE_MATCH")
+        ):
+            lm_note = " + lm_head" if lm_audit.status != "SKIPPED" else ""
+            if mlp_audit is not None and mlp_audit.status == "OK" and mlp_audit.n_probed_mlp > 0:
+                tags.append(
+                    f"NO_CHANGE_IN_SAMPLED_TENSORS({len(depth_profile)} o_proj + {mlp_audit.n_probed_mlp} down_proj + norms{lm_note})"
+                )
+            elif mlp_audit is not None and mlp_audit.status == "UNSUPPORTED_MOE_OR_MISSING":
+                tags.append(
+                    f"NO_CHANGE_IN_SAMPLED_TENSORS({len(depth_profile)} o_proj + norms{lm_note}; MLP unsupported/MoE)"
+                )
+            else:
+                tags.append(
+                    f"NO_CHANGE_IN_SAMPLED_TENSORS({len(depth_profile)} o_proj + norms{lm_note}; MLP unsampled)"
+                )
 
     # --- Stage 7 (Optional): Zero-Inference Attention Head Map & Weight-Space Logit Lens ---
     head_bottleneck: HeadBottleneckResult | None = None
     logit_lens: LogitLensResult | None = None
     if decode:
         if U_peak is None or Vt_peak is None or surgery_sig.o_proj_rel_pct < 0.2 or e8_peak < 0.40:
+            mlp_clause = (
+                "MLP projections sampled separately via --include-down-proj"
+                if include_down_proj
+                else "MLP projections not sampled"
+            )
             reason = (
-                "no significant change in sampled o_proj tensors (rel < 0.2%; MLP projections not sampled)"
+                f"no significant change in sampled o_proj tensors (rel < 0.2%; {mlp_clause})"
                 if surgery_sig.o_proj_rel_pct < 0.2
                 else f"edit is diffuse/high-rank (top8_e={e8_peak * 100:.1f}% < 40%); no directional cut to decode"
             )
@@ -1455,9 +2822,74 @@ def autopsy_hf(
         ref_src.tensor_names, config=ref_src.config
     )
 
+    sampled_o_ls = sorted({d.layer for d in depth_profile} | set(extra_o_layers))
+    sampled_down_ls = list(mlp_audit.sampled_layers) if (mlp_audit is not None and mlp_audit.n_probed_mlp > 0) else []
+    sampled_lockin_ls = (
+        [lockin_res.layer]
+        if (lockin_res is not None and lockin_res.status == "OK" and lockin_res.layer is not None)
+        else []
+    )
+
+    sampled_channels: list[str] = []
+    if norm_valid_cnt > 0:
+        sampled_channels.append("norms")
+    if sampled_o_ls:
+        sampled_channels.append("o_proj")
+    if v_proj_probed:
+        sampled_channels.append("v_proj")
+    if lm_audit.status != "SKIPPED":
+        sampled_channels.append("embed_tokens" if lm_audit.tied else "lm_head")
+    if sampled_down_ls:
+        sampled_channels.append("down_proj")
+    if sampled_lockin_ls:
+        sampled_channels.append("last_layer_lockin")
+
+    unsampled_channels: list[str] = ["q_proj", "k_proj", "gate_proj", "up_proj"]
+    if "o_proj" not in sampled_channels:
+        unsampled_channels.insert(0, "o_proj")
+    if "v_proj" not in sampled_channels:
+        unsampled_channels.insert(2, "v_proj")
+    if "down_proj" not in sampled_channels:
+        unsampled_channels.append("down_proj")
+    if lm_audit.status == "SKIPPED":
+        unsampled_channels.append("lm_head")
+
+    cov_warnings: list[str] = []
+    if skipped_o_layers:
+        cov_warnings.append(f"Skipped o_proj layers (missing/incompatible/invalid): {sorted(set(skipped_o_layers))}")
+    if shape_mismatch_notes:
+        cov_warnings.append(f"Shape mismatches encountered: {', '.join(shape_mismatch_notes)}")
+    if invalid_tensor_notes:
+        cov_warnings.append(f"Invalid/non-finite tensors encountered: {', '.join(invalid_tensor_notes)}")
+    if lm_audit.status == "SKIPPED":
+        cov_warnings.append(f"Unembedding audit skipped: {lm_audit.verdict}")
+    if mlp_audit is not None:
+        if mlp_audit.skipped_layers:
+            cov_warnings.append(f"Skipped MLP down_proj layers: {mlp_audit.skipped_layers}")
+        if mlp_audit.status in ("UNSUPPORTED_MOE_OR_MISSING", "SHAPE_MISMATCH", "PARTIAL_SHAPE_MISMATCH", "INVALID_TENSOR"):
+            cov_warnings.extend(mlp_audit.notes)
+    if lockin_res is not None:
+        if lockin_res.status == "SKIPPED" and lockin_res.skipped_reason:
+            cov_warnings.append(f"L_last lock-in skipped: {lockin_res.skipped_reason}")
+        else:
+            cov_warnings.extend(lockin_res.notes)
+
+    coverage: dict[str, Any] = {
+        "sampled_layers": sorted(set(sampled_o_ls) | set(sampled_down_ls) | set(sampled_lockin_ls)),
+        "sampled_o_proj_layers": sampled_o_ls,
+        "sampled_down_proj_layers": sampled_down_ls,
+        "total_layers": n_layers,
+        "sampled_channels": sampled_channels,
+        "unsampled_channels": unsampled_channels,
+        "streamed_mb": round(total_mb, 2),
+        "warnings": list(dict.fromkeys(cov_warnings)),
+    }
+
     return AutopsyReport(
         target=str(target),
         ref=str(ref),
+        target_commit=tgt_src.resolved_commit,
+        ref_commit=ref_src.resolved_commit,
         target_format=tgt_src.format,
         ref_format=ref_src.format,
         n_layers=n_layers,
@@ -1477,6 +2909,9 @@ def autopsy_hf(
         issue_tags=issue_tags,
         head_bottleneck=head_bottleneck,
         logit_lens=logit_lens,
+        mlp_audit=mlp_audit,
+        lockin=lockin_res,
+        coverage=coverage,
         streamed_mb=total_mb,
         elapsed_s=elapsed,
     )
