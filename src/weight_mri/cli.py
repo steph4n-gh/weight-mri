@@ -973,7 +973,7 @@ def _package_version() -> str:
     try:
         return importlib.metadata.version("weight-mri")
     except importlib.metadata.PackageNotFoundError:
-        return "0.5.0-dev"
+        return "0.6.0-dev"
 
 
 def _resolve_signing_key(args: argparse.Namespace) -> str:
@@ -1705,6 +1705,272 @@ def _cmd_dna_hf(args: argparse.Namespace, console: Console) -> int:
     return exit_code
 
 
+def _cmd_anatomy_hf(args: argparse.Namespace, console: Console) -> int:
+    from .archaeology import anatomy_hf
+
+    quiet = bool(getattr(args, "json_output", False))
+    p_rev = args.parent_revision or args.revision
+    if not quiet:
+        vs_txt = f" vs [white]{args.parent}[/white]" if args.parent else " (blind, zero parent)"
+        console.print(f"[bold cyan]Weight MRI Layer-Assembly Tomography[/bold cyan] streaming [white]{args.target}[/white]{vs_txt}...")
+
+    rep = anatomy_hf(
+        args.target,
+        parent=args.parent,
+        revision=args.revision,
+        parent_revision=p_rev,
+        gguf_file=args.gguf_file,
+        parent_gguf_file=args.parent_gguf_file,
+    )
+    exit_code = 2 if (args.fail_on_issue and rep.issue_tags) else 0
+    if quiet:
+        print(json.dumps(rep.to_dict(), indent=2, allow_nan=False))
+        return exit_code
+
+    v_col = "bold red" if rep.issue_tags else "bold green"
+    console.print(f"\n[bold]Target[/bold]: [white]{rep.target}[/white] ({rep.n_layers}L, dim={rep.hidden_dim}, mode={rep.norm_keys_mode})")
+    med_adj_str = f"{rep.median_adj_centered_cos:+.4f}" if rep.median_adj_centered_cos is not None else "n/a"
+    console.print(
+        f"[bold]Continuity[/bold]: median adj cos=[cyan]{med_adj_str}[/cyan] | "
+        f"min interior=[cyan]{rep.min_interior_adj_centered_cos if rep.min_interior_adj_centered_cos is not None else 'n/a'}[/cyan]"
+        f"{f' @ L{rep.min_interior_seam_layer}' if rep.min_interior_seam_layer is not None else ''} | "
+        f"non-local clone pairs=[cyan]{rep.n_nonlocal_clone_pairs}[/cyan]"
+    )
+
+    if rep.sharp_interior_seams:
+        stbl = Table(title="Detected Interior Suture Seams")
+        stbl.add_column("Layer Transition", style="red")
+        stbl.add_column("Centered Cos", justify="right")
+        stbl.add_column("Vec Cos", justify="right")
+        stbl.add_column("Drop z", justify="right")
+        for s in rep.sharp_interior_seams[:10]:
+            stbl.add_row(f"L{s.layer - 1} -> L{s.layer}", f"{s.adj_centered_cos:+.4f}", f"{s.adj_vec_cos:+.4f}", f"{s.drop_z:.2f}")
+        console.print(stbl)
+
+    if rep.cloned_bands:
+        btbl = Table(title="Blind Cloned Layer Bands (Zero Parent)")
+        btbl.add_column("Band A", style="yellow")
+        btbl.add_column("Band B", style="yellow")
+        btbl.add_column("Offset", justify="right")
+        btbl.add_column("Len", justify="right")
+        btbl.add_column("Centered Cos", justify="right")
+        btbl.add_column("Vec Cos", justify="right")
+        for b in rep.cloned_bands[:8]:
+            btbl.add_row(
+                f"L{b.start_a}..L{b.end_a}",
+                f"L{b.start_b}..L{b.end_b}",
+                f"+{b.offset}",
+                str(b.length),
+                f"{b.mean_centered_cos:+.4f}",
+                f"{b.mean_vec_cos:+.4f}",
+            )
+        console.print(btbl)
+
+    if rep.recovered_recipe:
+        console.print(
+            f"\n[bold]Parent Recipe ({rep.parent})[/bold]: [yellow]{rep.recovered_recipe}[/yellow] "
+            f"(mean cos={rep.parent_mean_best_cos:+.4f}, spliced={rep.is_parent_recipe_spliced})"
+        )
+
+    console.print(f"\n[bold]Verdict[/bold]: [{v_col}]{rep.verdict}[/{v_col}]")
+    c_bits = []
+    if rep.target_commit:
+        c_bits.append(f"target={rep.target_commit[:12]}")
+    if rep.parent_commit:
+        c_bits.append(f"parent={rep.parent_commit[:12]}")
+    c_note = f" | Commits: {', '.join(c_bits)}" if c_bits else ""
+    console.print(
+        f"[dim]Done in {rep.elapsed_sec:.1f}s{c_note} | Streamed: {rep.coverage.get('streamed_mb', 0.0):.2f} MB[/dim]"
+    )
+    return exit_code
+
+
+def _cmd_crystal_hf(args: argparse.Namespace, console: Console) -> int:
+    from .archaeology import crystal_hf
+
+    quiet = bool(getattr(args, "json_output", False))
+    if not quiet:
+        console.print(f"[bold cyan]Weight MRI Crystallography[/bold cyan] streaming [white]{args.target}[/white] (blind, ~1–3 MB)...")
+
+    rep = crystal_hf(
+        args.target,
+        layers=args.layers,
+        revision=args.revision,
+        gguf_file=args.gguf_file,
+        max_rows=args.max_rows,
+    )
+    exit_code = 2 if (args.fail_on_issue and rep.issue_tags) else 0
+    if quiet:
+        print(json.dumps(rep.to_dict(), indent=2, allow_nan=False))
+        return exit_code
+
+    if rep.tensors:
+        tbl = Table(title=f"Weight-Space Crystallography: {rep.target}")
+        tbl.add_column("Tensor", style="cyan")
+        tbl.add_column("Dtype")
+        tbl.add_column("u32", justify="right")
+        tbl.add_column("u64", justify="right")
+        tbl.add_column("Zero%", justify="right")
+        tbl.add_column("LSB0%", justify="right")
+        tbl.add_column("Status")
+        for r in rep.tensors:
+            tbl.add_row(
+                r.key,
+                r.native_dtype,
+                f"{r.med_u32:.1f}" if r.med_u32 is not None else "-",
+                f"{r.med_u64:.1f}" if r.med_u64 is not None else "-",
+                f"{100.0 * r.zero_frac:.1f}%",
+                f"{r.lsb0_pct:.2f}%" if r.lsb0_pct is not None else "-",
+                r.tensor_verdict,
+            )
+        console.print(tbl)
+
+    for n in rep.notes:
+        console.print(f"[dim]Note:[/dim] {n}")
+    v_col = "bold red" if rep.issue_tags else ("bold yellow" if "COARSENED" in rep.verdict else "bold green")
+    console.print(f"\n[bold]Verdict[/bold]: [{v_col}]{rep.verdict}[/{v_col}] (declared: {rep.declared_storage})")
+    c_note = f" | Commit: {rep.target_commit[:12]}" if rep.target_commit else ""
+    console.print(
+        f"[dim]Done in {rep.elapsed_sec:.1f}s{c_note} | Streamed: {rep.coverage.get('streamed_mb', 0.0):.2f} MB[/dim]"
+    )
+    return exit_code
+
+
+def _cmd_awq_hf(args: argparse.Namespace, console: Console) -> int:
+    from .archaeology import awq_audit_hf
+
+    quiet = bool(getattr(args, "json_output", False))
+    r_rev = args.ref_revision or args.revision
+    if not quiet:
+        console.print(
+            f"[bold cyan]Weight MRI AWQ Gauge Audit[/bold cyan] streaming [white]{args.target}[/white] "
+            f"vs [white]{args.reference}[/white]..."
+        )
+
+    rep = awq_audit_hf(
+        args.target,
+        args.reference,
+        layers=args.layers,
+        imatrix=args.imatrix,
+        revision=args.revision,
+        reference_revision=r_rev,
+    )
+    exit_code = 2 if (args.fail_on_issue and rep.issue_tags) else 0
+    if quiet:
+        print(json.dumps(rep.to_dict(), indent=2, allow_nan=False))
+        return exit_code
+
+    if rep.mode == "awq_vs_awq" and rep.pair_layers:
+        tbl = Table(title=f"Rival AWQ Calibration Fingerprint: {rep.target} vs {rep.reference}")
+        tbl.add_column("Layer", justify="right", style="cyan")
+        tbl.add_column("Valid Ch", justify="right")
+        tbl.add_column("std(log ratio)", justify="right")
+        tbl.add_column("Max Rel Diff", justify="right")
+        tbl.add_column("Norm Cos", justify="right")
+        for pl in rep.pair_layers:
+            tbl.add_row(
+                f"L{pl.layer}",
+                str(pl.n_valid_channels),
+                f"{pl.log_ratio_std:.5f}" if pl.log_ratio_std is not None else "-",
+                f"{pl.rel_max_diff:.5f}" if pl.rel_max_diff is not None else "-",
+                f"{pl.norm_cosine:.6f}" if pl.norm_cosine is not None else "-",
+            )
+        console.print(tbl)
+    elif rep.layers:
+        tbl = Table(title=f"AWQ Calibration-Scale Recovery & Gauge De-Folding ({rep.target})")
+        tbl.add_column("Layer/Proj", style="cyan")
+        tbl.add_column("s_hat std", justify="right")
+        tbl.add_column("r(s_hat, s_tilde)", justify="right")
+        tbl.add_column("Raw Drift", justify="right")
+        tbl.add_column("Undone Drift", justify="right")
+        tbl.add_column("Reduction", justify="right")
+        tbl.add_column("imatrix log-r", justify="right")
+        for lr in rep.layers:
+            im_s = f"{lr.r_log_shat_vs_imatrix_rms:+.4f}" if lr.r_log_shat_vs_imatrix_rms is not None else "-"
+            for idx_p, pr in enumerate(lr.projections):
+                tbl.add_row(
+                    f"L{lr.layer}.{pr.projection}",
+                    f"{lr.s_hat_std:.4f}" if idx_p == 0 and lr.s_hat_std is not None else "",
+                    f"{pr.r_shat_vs_stilde:+.4f}" if pr.r_shat_vs_stilde is not None else "-",
+                    f"{pr.raw_rel_diff_pct:.2f}%",
+                    f"{pr.undone_rel_diff_pct:.2f}%",
+                    f"{pr.drift_reduction_x:.2f}x",
+                    im_s if idx_p == 0 else "",
+                )
+        console.print(tbl)
+
+    for n in rep.notes:
+        console.print(f"[dim]Note:[/dim] {n}")
+    v_col = "bold red" if rep.issue_tags else "bold green"
+    console.print(f"\n[bold]Verdict[/bold]: [{v_col}]{rep.verdict}[/{v_col}]")
+    c_bits = []
+    if rep.target_commit:
+        c_bits.append(f"target={rep.target_commit[:12]}")
+    if rep.reference_commit:
+        c_bits.append(f"ref={rep.reference_commit[:12]}")
+    c_note = f" | Commits: {', '.join(c_bits)}" if c_bits else ""
+    console.print(
+        f"[dim]Done in {rep.elapsed_sec:.1f}s{c_note} | Streamed: {rep.coverage.get('streamed_mb', 0.0):.3f} MB[/dim]"
+    )
+    return exit_code
+
+
+def _cmd_chronometer_hf(args: argparse.Namespace, console: Console) -> int:
+    from .archaeology import chronometer_hf
+
+    quiet = bool(getattr(args, "json_output", False))
+    p_rev = args.parent_revision or args.revision
+    if not quiet:
+        console.print(
+            f"[bold cyan]Weight MRI Dead-Row Chronometer[/bold cyan] streaming tail embeddings of "
+            f"[white]{args.target}[/white] vs [white]{args.parent}[/white]..."
+        )
+
+    rep = chronometer_hf(
+        args.target,
+        args.parent,
+        tail_rows=args.tail_rows,
+        row_offset=args.row_offset,
+        embed_key=args.embed_key,
+        revision=args.revision,
+        parent_revision=p_rev,
+    )
+    exit_code = 2 if (args.fail_on_issue and rep.issue_tags) else 0
+    if quiet:
+        print(json.dumps(rep.to_dict(), indent=2, allow_nan=False))
+        return exit_code
+
+    console.print(
+        f"\n[bold]Window[/bold]: rows [{rep.row_offset}..{rep.row_offset + rep.rows_sampled - 1}] "
+        f"(zero-padded={rep.n_zero_padded_rows}, exact-frozen={rep.n_exact_bit_identical_rows}, "
+        f"attenuated={rep.n_attenuated_candidate_rows})"
+    )
+    if rep.g_fit is not None:
+        di_str = f" | -ln(g)={rep.decay_integral:.5f}" if rep.decay_integral is not None else ""
+        console.print(
+            f"[bold]Scalar Decay[/bold]: g=[cyan]{rep.g_fit:.6f}[/cyan] "
+            f"(rel IQR={rep.g_rel_iqr_pct:.4f}%{di_str}) | "
+            f"held-out BF16: 0-ULP=[green]{rep.heldout_0ulp_pct:.1f}%[/green], "
+            f"<=1-ULP=[green]{rep.heldout_le1ulp_pct:.1f}%[/green], "
+            f"<=2-ULP=[green]{rep.heldout_le2ulp_pct:.1f}%[/green] "
+            f"(unscaled parent 0-ULP={rep.unscaled_parent_0ulp_pct:.1f}%)"
+        )
+    for n in rep.notes:
+        console.print(f"[dim]Note:[/dim] {n}")
+    v_col = "bold red" if rep.issue_tags else ("bold green" if rep.verdict.startswith("SHARED_INIT") else "bold yellow")
+    console.print(f"\n[bold]Verdict[/bold]: [{v_col}]{rep.verdict}[/{v_col}]")
+    c_bits = []
+    if rep.target_commit:
+        c_bits.append(f"target={rep.target_commit[:12]}")
+    if rep.parent_commit:
+        c_bits.append(f"parent={rep.parent_commit[:12]}")
+    c_note = f" | Commits: {', '.join(c_bits)}" if c_bits else ""
+    console.print(
+        f"[dim]Done in {rep.elapsed_sec:.1f}s{c_note} | Streamed: {rep.coverage.get('streamed_mb', 0.0):.2f} MB[/dim]"
+    )
+    return exit_code
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="weight-mri",
@@ -1952,6 +2218,78 @@ def main() -> None:
     p_dna.add_argument("--fail-on-bottleneck", action="store_true", help="Exit with code 2 if final_norm collapses effective dimensionality >= 3x")
     p_dna.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
 
+    p_anat = sub.add_parser(
+        "anatomy-hf",
+        help="Zero-download Layer-Assembly Tomography: detect Frankenmerges, depth-upscaling seams, and parent layer recipes (~0.5–4 MB)",
+    )
+    p_anat.add_argument("target", help="Target HF repo ID (Safetensors/GGUF) or local checkpoint path")
+    p_anat.add_argument("--vs", "--parent", "--ref", dest="parent", default=None, help="Optional parent HF repo/path to recover exact layer recipe")
+    p_anat.add_argument("--revision", default="main")
+    p_anat.add_argument("--parent-revision", default=None, help="Optional revision for --vs parent (defaults to --revision)")
+    p_anat.add_argument("--gguf-file", default=None, help="Specific .gguf filename for target repo")
+    p_anat.add_argument("--parent-gguf-file", default=None, help="Specific .gguf filename for parent repo")
+    p_anat.add_argument(
+        "--fail-on-issue",
+        "--fail-on-frankenmerge",
+        dest="fail_on_issue",
+        action="store_true",
+        help="Exit with code 2 if depth-upscaling/Frankenmerge, interior seam, shape mismatch, or non-finite weights are detected",
+    )
+    p_anat.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
+
+    p_crys = sub.add_parser(
+        "crystal-hf",
+        help="Zero-download Weight-Space Crystallography: catch 4-bit/FP8 precision laundering and BF16 grid-coarsening (~1–3 MB)",
+    )
+    p_crys.add_argument("target", help="Target HF repo ID (Safetensors/GGUF) or local checkpoint path")
+    p_crys.add_argument("--layers", nargs="+", type=int, default=None, help="Optional explicit layer indices to sample")
+    p_crys.add_argument("--max-rows", type=int, default=256, help="Max rows per sampled 2D projection (default 256)")
+    p_crys.add_argument("--revision", default="main")
+    p_crys.add_argument("--gguf-file", default=None, help="Specific .gguf filename for target repo")
+    p_crys.add_argument(
+        "--fail-on-laundered",
+        "--fail-on-issue",
+        dest="fail_on_issue",
+        action="store_true",
+        help="Exit with code 2 if 4-bit/FP8 precision laundering or non-finite weights are detected",
+    )
+    p_crys.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
+
+    p_awq = sub.add_parser(
+        "awq-hf",
+        help="Zero-download AWQ Calibration-Scale Recovery, Gauge De-Folding, and Rival Uploader Fingerprinting",
+    )
+    p_awq.add_argument("target", help="Target AWQ HF repo ID or local path")
+    p_awq.add_argument("--vs", "--ref", dest="reference", required=True, help="Floating-point parent OR second AWQ repo to compare against")
+    p_awq.add_argument("--layers", nargs="+", type=int, default=None, help="Optional explicit layer indices to sample (default: 3 evenly spaced)")
+    p_awq.add_argument("--imatrix", default=None, help="Optional URL or local path to a llama.cpp .imatrix binary to correlate recovered scales against")
+    p_awq.add_argument("--revision", default="main")
+    p_awq.add_argument("--ref-revision", default=None, help="Optional revision for --vs reference (defaults to --revision)")
+    p_awq.add_argument(
+        "--fail-on-issue",
+        action="store_true",
+        help="Exit with code 2 on gauge mismatch/tampering, shape mismatch, or non-finite weights",
+    )
+    p_awq.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
+
+    p_chr = sub.add_parser(
+        "chronometer-hf",
+        help="Zero-download Dead-Row Attenuation Chronometer: prove shared init & measure AdamW weight-decay fossils via held-out BF16 ULPs",
+    )
+    p_chr.add_argument("target", help="Target HF repo ID or local safetensors path")
+    p_chr.add_argument("--vs", "--parent", "--ref", dest="parent", required=True, help="Suspected ancestor HF repo ID or local safetensors path")
+    p_chr.add_argument("--tail-rows", type=int, default=1500, help="Number of tail vocabulary rows to inspect (default 1500)")
+    p_chr.add_argument("--row-offset", type=int, default=None, help="Optional explicit starting token row offset")
+    p_chr.add_argument("--embed-key", default="model.embed_tokens.weight", help="Embedding tensor key (default model.embed_tokens.weight)")
+    p_chr.add_argument("--revision", default="main")
+    p_chr.add_argument("--parent-revision", default=None, help="Optional revision for --vs parent (defaults to --revision)")
+    p_chr.add_argument(
+        "--fail-on-issue",
+        action="store_true",
+        help="Exit with code 2 on shape mismatch or non-finite weights",
+    )
+    p_chr.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
+
     args = parser.parse_args()
     console = Console()
     code = 0
@@ -1966,6 +2304,14 @@ def main() -> None:
             code = _cmd_autopsy_hf(args, console)
         elif args.command == "dna-hf":
             code = _cmd_dna_hf(args, console)
+        elif args.command == "anatomy-hf":
+            code = _cmd_anatomy_hf(args, console)
+        elif args.command == "crystal-hf":
+            code = _cmd_crystal_hf(args, console)
+        elif args.command == "awq-hf":
+            code = _cmd_awq_hf(args, console)
+        elif args.command == "chronometer-hf":
+            code = _cmd_chronometer_hf(args, console)
         elif args.command == "fit-atlas":
             code = _cmd_fit_atlas(args, console)
         elif args.command == "pasteurize":
@@ -1980,17 +2326,23 @@ def main() -> None:
             code = _cmd_verify(args, console)
         elif args.command == "verify-hf":
             code = _cmd_verify_hf(args, console)
-    except (
-        ValueError,
-        RuntimeError,
-        FileNotFoundError,
-        KeyError,
-        urllib.error.URLError,
-        OSError,
-        struct.error,
-        BufferError,
-    ) as exc:
-        if getattr(args, "json_output", False):
+    except Exception as exc:
+        try:
+            from safetensors import SafetensorError
+        except Exception:
+            SafetensorError = ()  # type: ignore[assignment]
+        handled = (
+            ValueError,
+            RuntimeError,
+            FileNotFoundError,
+            KeyError,
+            urllib.error.URLError,
+            OSError,
+            struct.error,
+            BufferError,
+            SafetensorError,
+        )
+        if isinstance(exc, handled) and getattr(args, "json_output", False):
             print(
                 json.dumps(
                     {

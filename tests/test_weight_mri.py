@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import math
 import struct
+import sys
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from weight_mri.detector import (
@@ -2888,3 +2891,1680 @@ def test_v05_signoff_round2_regressions(tmp_path, monkeypatch, capsys) -> None:
     assert any("error" in r and "out of range" in r["error"] for r in loc_cmp["embed_probe"])
     assert any("norm" in r for r in loc_cmp["embed_probe"])
     assert any("Embedding row probe failed" in w for w in loc_cmp["coverage"]["warnings"])
+
+
+def _pack_awq_gemm_4bit_fixture(
+    w_out_in: torch.Tensor,
+    group_size: int = 32,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack float weight [out_f, in_f] into genuine AutoAWQ GEMM int32 (qweight, qzeros, scales)."""
+    w_io = w_out_in.detach().cpu().float().numpy().T  # [in_f, out_f]
+    in_f, out_f = w_io.shape
+    assert in_f % group_size == 0 and out_f % 8 == 0
+    n_groups = in_f // group_size
+    wg = w_io.reshape(n_groups, group_size, out_f)
+    w_min = wg.min(axis=1)
+    w_max = wg.max(axis=1)
+    scales = np.maximum((w_max - w_min) / 15.0, 1e-6).astype(np.float16)
+    sc_f32 = scales.astype(np.float32)
+    zeros_u4 = np.clip(np.round(-w_min / sc_f32), 0, 15).astype(np.uint32)
+    q_u4 = np.clip(np.round(wg / sc_f32[:, None, :]) + zeros_u4[:, None, :], 0, 15).astype(np.uint32)
+    q_u4 = q_u4.reshape(in_f, out_f)
+
+    # AutoAWQ GEMM forward pack order: nibble at shift 4*i stores column order_map[i]
+    order_map = [0, 2, 4, 6, 1, 3, 5, 7]
+    qw = np.zeros((in_f, out_f // 8), dtype=np.uint32)
+    qz = np.zeros((n_groups, out_f // 8), dtype=np.uint32)
+    for i, col_off in enumerate(order_map):
+        qw |= (q_u4[:, col_off::8] & np.uint32(0xF)) << np.uint32(4 * i)
+        qz |= (zeros_u4[:, col_off::8] & np.uint32(0xF)) << np.uint32(4 * i)
+    return (
+        torch.from_numpy(qw.view(np.int32).copy()),
+        torch.from_numpy(qz.view(np.int32).copy()),
+        torch.from_numpy(scales.copy()),
+    )
+
+
+def test_v06_awq_gemm_pack_unpack_roundtrip_and_transparent_loader(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+    from weight_mri.remote import (
+        dequantize_awq_gemm,
+        is_awq_quantized_keys,
+        open_local_safetensors,
+    )
+
+    g = torch.Generator().manual_seed(601)
+    w_orig = torch.randn((64, 128), generator=g) * 0.5
+    qw, qz, sc = _pack_awq_gemm_4bit_fixture(w_orig, group_size=32)
+    w_deq = dequantize_awq_gemm(qw, qz, sc, group_size=32)
+    assert w_deq.shape == (64, 128)
+    rel_err = float((w_deq - w_orig).norm() / w_orig.norm())
+    assert rel_err < 0.08
+
+    # Confirm exact bit-level identity against re-quantized grid
+    qw2, qz2, sc2 = _pack_awq_gemm_4bit_fixture(w_deq, group_size=32)
+    assert float((dequantize_awq_gemm(qw2, qz2, sc2, group_size=32) - w_deq).abs().max()) < 1e-4
+
+    # Transparent LocalSafetensorsStore unpacking & logical shape
+    awq_dir = tmp_path / "awq_model"
+    awq_dir.mkdir()
+    (awq_dir / "config.json").write_text(
+        json.dumps({"quantization_config": {"quant_method": "awq", "bits": 4, "group_size": 32, "version": "gemm"}})
+    )
+    save_file(
+        {
+            "model.layers.0.self_attn.q_proj.qweight": qw,
+            "model.layers.0.self_attn.q_proj.qzeros": qz,
+            "model.layers.0.self_attn.q_proj.scales": sc,
+        },
+        str(awq_dir / "model.safetensors"),
+    )
+    store = open_local_safetensors(awq_dir)
+    assert store.is_awq_quantized is True
+    assert is_awq_quantized_keys(store.tensor_names, store.config) is True
+    assert store.get_tensor_shape("model.layers.0.self_attn.q_proj.weight") == [64, 128]
+    loaded = store.load_tensors(["model.layers.0.self_attn.q_proj.weight"])
+    assert torch.allclose(loaded["model.layers.0.self_attn.q_proj.weight"], w_deq, atol=1e-6)
+
+
+def test_v06_layer_anatomy_blind_parent_hybrid_and_integrity(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+    from weight_mri.archaeology import anatomy_hf, analyze_layer_anatomy
+
+    g = torch.Generator().manual_seed(602)
+    d = 128
+    # Smoothly evolving 16-layer parent norm trajectory
+    base_dir = torch.randn((3, d), generator=g)
+    parent_in = []
+    parent_post = []
+    for l in range(16):
+        t = l / 15.0
+        v_in = 1.0 + 0.3 * math.cos(math.pi * t) * base_dir[0] + 0.3 * math.sin(math.pi * t) * base_dir[1] + 0.02 * torch.randn(d, generator=g)
+        v_post = 1.0 + 0.25 * math.cos(math.pi * t) * base_dir[2] - 0.25 * math.sin(math.pi * t) * base_dir[0] + 0.02 * torch.randn(d, generator=g)
+        parent_in.append(v_in.to(torch.bfloat16))
+        parent_post.append(v_post.to(torch.bfloat16))
+
+    parent_path = tmp_path / "parent.safetensors"
+    parent_sd = {}
+    for l in range(16):
+        parent_sd[f"model.layers.{l}.input_layernorm.weight"] = parent_in[l]
+        parent_sd[f"model.layers.{l}.post_attention_layernorm.weight"] = parent_post[l]
+    save_file(parent_sd, str(parent_path))
+
+    # SOLAR-style 24-layer depth-upscaled child: parent[0..11] + parent[4..15] (+ tiny SFT noise!)
+    recipe = list(range(0, 12)) + list(range(4, 16))
+    child_path = tmp_path / "solar_child.safetensors"
+    child_sd = {}
+    for idx_l, src_l in enumerate(recipe):
+        child_sd[f"model.layers.{idx_l}.input_layernorm.weight"] = (
+            parent_in[src_l].float() + 0.005 * torch.randn(d, generator=g)
+        ).to(torch.bfloat16)
+        child_sd[f"model.layers.{idx_l}.post_attention_layernorm.weight"] = (
+            parent_post[src_l].float() + 0.005 * torch.randn(d, generator=g)
+        ).to(torch.bfloat16)
+    save_file(child_sd, str(child_path))
+
+    # 1. Monolithic parent -> clean
+    rep_mono = anatomy_hf(str(parent_path))
+    assert rep_mono.verdict == "MONOLITHIC_IN_SAMPLE"
+    assert rep_mono.issue_tags == []
+    assert rep_mono.cloned_bands == []
+
+    # 2. Blind child (zero parent!) -> catches depth-upscaling, L12 seam, offset +8 band!
+    rep_blind = anatomy_hf(str(child_path))
+    assert rep_blind.verdict == "DEPTH_UPSCALED_OR_FRANKENMERGE"
+    assert "DEPTH_UPSCALED_OR_FRANKENMERGE" in rep_blind.issue_tags
+    assert any(s.layer == 12 for s in rep_blind.sharp_interior_seams)
+    assert any(b.offset == 8 and b.start_a == 4 and b.start_b == 12 and b.length == 8 for b in rep_blind.cloned_bands)
+
+    # 3. Parent-aligned child -> exact 24/24 recipe reconstruction!
+    rep_vs = anatomy_hf(str(child_path), parent=str(parent_path))
+    assert rep_vs.predicted_parent_layers == recipe
+    assert rep_vs.recovered_recipe == "parent[0..11] + parent[4..15]"
+    assert rep_vs.is_parent_recipe_spliced is True
+
+    # 4. Hybrid Mamba/Nemotron-H layout (backbone.layers.{i}.norm.weight) + alternating block types (no false seam!)
+    hyb_path = tmp_path / "hybrid.safetensors"
+    alt_dir = torch.randn(d, generator=g)
+    hyb_sd = {}
+    for l in range(16):
+        # Alternate between two distinct layer types (e.g. Mamba vs MoE/Attention) like Nemotron-3
+        sign = 1.0 if (l % 2 == 0) else -1.0
+        v_alt = (1.0 + 0.4 * sign * alt_dir + 0.05 * torch.randn(d, generator=g)).to(torch.bfloat16)
+        hyb_sd[f"backbone.layers.{l}.norm.weight"] = v_alt
+    save_file(hyb_sd, str(hyb_path))
+    rep_hyb = anatomy_hf(str(hyb_path))
+    assert rep_hyb.norm_keys_mode == "backbone_layer_norm"
+    assert rep_hyb.verdict == "HETEROGENEOUS_HYBRID_SKIPPED"
+    assert rep_hyb.sharp_interior_seams == []
+    assert rep_hyb.cloned_bands == []
+    assert rep_hyb.coverage["heterogeneous_layer_types_suspected"] is True
+
+    # 5. Integrity: NaN norm -> NON_FINITE_WEIGHTS; shape mismatch -> SHAPE_MISMATCH
+    bad_mat = torch.stack([v.float() for v in parent_in], dim=0)
+    bad_mat[5, 0] = float("nan")
+    rep_nan = analyze_layer_anatomy(list(range(16)), bad_mat)
+    assert rep_nan.verdict == "NON_FINITE_WEIGHTS"
+    assert "NON_FINITE_WEIGHTS" in rep_nan.issue_tags
+
+    rep_mm = analyze_layer_anatomy(
+        list(range(16)),
+        torch.stack([v.float() for v in parent_in], dim=0),
+        parent_indices=list(range(16)),
+        parent_vectors=torch.randn((16, d // 2), generator=g),
+    )
+    assert rep_mm.verdict == "SHAPE_MISMATCH"
+    assert any(t.startswith("SHAPE_MISMATCH") for t in rep_mm.issue_tags)
+
+
+def test_v06_crystallography_laundered_4bit_fp8_sparse_coarsened_and_native(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+    from weight_mri.archaeology import crystal_hf
+
+    g = torch.Generator().manual_seed(603)
+    shape = (128, 256)
+
+    # 1. Genuine BF16
+    gen_p = tmp_path / "genuine_bf16.safetensors"
+    save_file(
+        {
+            f"model.layers.{l}.self_attn.o_proj.weight": (torch.randn(shape, generator=g) * 0.05).to(torch.bfloat16)
+            for l in (0, 1, 2)
+        },
+        str(gen_p),
+    )
+    r_gen = crystal_hf(str(gen_p))
+    assert r_gen.verdict == "GENUINE_FLOATING_POINT"
+    assert r_gen.issue_tags == []
+    assert r_gen.agg_med_u32 is not None and r_gen.agg_med_u32 >= 31.0
+
+    # 2. Laundered 4-bit re-saved as BF16
+    w_q4 = []
+    for _ in range(3):
+        w = torch.randn(shape, generator=g) * 0.05
+        wb = w.reshape(-1, 64)
+        sc = wb.abs().max(dim=1, keepdim=True).values.clamp(min=1e-6) / 7.0
+        q = (torch.round(wb / sc).clamp(-8, 7) * sc).reshape(shape).to(torch.bfloat16)
+        w_q4.append(q)
+    q4_p = tmp_path / "laundered_4bit.safetensors"
+    save_file({f"model.layers.{l}.self_attn.o_proj.weight": w_q4[l] for l in range(3)}, str(q4_p))
+    r_q4 = crystal_hf(str(q4_p))
+    assert r_q4.verdict == "LAUNDERED_4BIT"
+    assert "LAUNDERED_4BIT" in r_q4.issue_tags
+
+    # 3. Laundered blockwise-128 FP8 (float8_e4m3fn) re-saved as BF16
+    if hasattr(torch, "float8_e4m3fn"):
+        fp8_sd = {}
+        nat_fp8_sd = {}
+        for l in range(3):
+            w = torch.randn(shape, generator=g) * 0.05
+            # 128x128 block scaling like DeepSeek-V3
+            rb, cb = shape[0] // 128, shape[1] // 128
+            wb = w.reshape(rb, 128, cb, 128)
+            sc = wb.abs().amax(dim=(1, 3), keepdim=True).clamp(min=1e-6) / 448.0
+            q_fp8 = (wb / sc).to(torch.float8_e4m3fn)
+            w_deq_bf16 = (q_fp8.float() * sc).reshape(shape).to(torch.bfloat16)
+            fp8_sd[f"model.layers.{l}.self_attn.o_proj.weight"] = w_deq_bf16
+            nat_fp8_sd[f"model.layers.{l}.self_attn.o_proj.weight"] = q_fp8.reshape(shape)
+        fp8_laundered_p = tmp_path / "laundered_fp8.safetensors"
+        save_file(fp8_sd, str(fp8_laundered_p))
+        r_fp8 = crystal_hf(str(fp8_laundered_p))
+        assert r_fp8.verdict == "LAUNDERED_FP8_BLOCKWISE"
+        assert "LAUNDERED_FP8_BLOCKWISE" in r_fp8.issue_tags
+
+        # Native FP8 is NOT laundered
+        fp8_nat_p = tmp_path / "native_fp8.safetensors"
+        save_file(nat_fp8_sd, str(fp8_nat_p))
+        r_nat = crystal_hf(str(fp8_nat_p))
+        assert r_nat.verdict == "NATIVE_QUANTIZED"
+        assert r_nat.issue_tags == []
+
+    # 4. Sparse/pruned BF16 (50% zeros) MUST NOT false-alarm as LAUNDERED_4BIT
+    sp_p = tmp_path / "sparse_bf16.safetensors"
+    sp_sd = {}
+    for l in range(3):
+        w = (torch.randn(shape, generator=g) * 0.05).to(torch.bfloat16)
+        w[torch.rand(shape, generator=g) < 0.55] = 0.0
+        sp_sd[f"model.layers.{l}.self_attn.o_proj.weight"] = w
+    save_file(sp_sd, str(sp_p))
+    r_sp = crystal_hf(str(sp_p))
+    assert r_sp.verdict == "SPARSE_OR_PRUNED_WEIGHTS"
+    assert r_sp.issue_tags == []
+
+    # 5. Native FP16 -> BF16 cast -> BF16_GRID_COARSENED_OR_AVERAGED (exit 0, not laundered!)
+    coarsened_p = tmp_path / "fp16_to_bf16.safetensors"
+    save_file(
+        {
+            f"model.layers.{l}.self_attn.o_proj.weight": (torch.randn((256, 256), generator=g) * 0.05)
+            .to(torch.float16)
+            .to(torch.bfloat16)
+            for l in range(3)
+        },
+        str(coarsened_p),
+    )
+    r_c = crystal_hf(str(coarsened_p))
+    assert r_c.verdict == "BF16_GRID_COARSENED_OR_AVERAGED"
+    assert r_c.issue_tags == []
+    assert r_c.agg_lsb0_pct is not None and r_c.agg_lsb0_pct >= 54.0
+
+    # 6. NaN tensor -> NON_FINITE_WEIGHTS
+    nan_p = tmp_path / "nan_bf16.safetensors"
+    w_nan = (torch.randn(shape, generator=g) * 0.05).to(torch.bfloat16)
+    w_nan[0, 0] = float("nan")
+    save_file({"model.layers.0.self_attn.o_proj.weight": w_nan}, str(nan_p))
+    r_nan = crystal_hf(str(nan_p))
+    assert r_nan.verdict == "NON_FINITE_WEIGHTS"
+    assert "NON_FINITE_WEIGHTS" in r_nan.issue_tags
+
+
+def test_v06_awq_scale_recovery_tamper_rival_and_imatrix(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+    from weight_mri.archaeology import awq_audit_hf
+
+    g = torch.Generator().manual_seed(604)
+    in_f, out_f, gs = 128, 64, 32
+
+    # Build FP16 parent with BOTH positive and negative input_layernorm weights!
+    ref_dir = tmp_path / "ref_fp16"
+    ref_dir.mkdir()
+    ln = (torch.rand(in_f, generator=g) * 1.5 + 0.3) * torch.where(torch.rand(in_f, generator=g) < 0.2, -1.0, 1.0)
+    wq = torch.randn((out_f, in_f), generator=g) * 0.2
+    wk = torch.randn((out_f, in_f), generator=g) * 0.2
+    wv = torch.randn((out_f, in_f), generator=g) * 0.2
+    save_file(
+        {
+            "model.layers.0.input_layernorm.weight": ln.to(torch.float16),
+            "model.layers.0.self_attn.q_proj.weight": wq.to(torch.float16),
+            "model.layers.0.self_attn.k_proj.weight": wk.to(torch.float16),
+            "model.layers.0.self_attn.v_proj.weight": wv.to(torch.float16),
+        },
+        str(ref_dir / "model.safetensors"),
+    )
+
+    # Genuine AWQ child: gamma' = gamma / s_true, W' = quantize(W * diag(s_true))
+    s_true = torch.exp(torch.randn(in_f, generator=g) * 0.45).clamp(0.4, 3.0)
+    awq_dir = tmp_path / "awq_clean"
+    awq_dir.mkdir()
+    qcfg = {"quantization_config": {"quant_method": "awq", "bits": 4, "group_size": gs, "version": "gemm"}}
+    (awq_dir / "config.json").write_text(json.dumps(qcfg))
+    awq_sd: dict[str, torch.Tensor] = {"model.layers.0.input_layernorm.weight": (ln / s_true).to(torch.float16)}
+    for pname, wmat in (("q_proj", wq), ("k_proj", wk), ("v_proj", wv)):
+        qw, qz, sc = _pack_awq_gemm_4bit_fixture(wmat * s_true.unsqueeze(0), group_size=gs)
+        awq_sd[f"model.layers.0.self_attn.{pname}.qweight"] = qw
+        awq_sd[f"model.layers.0.self_attn.{pname}.qzeros"] = qz
+        awq_sd[f"model.layers.0.self_attn.{pname}.scales"] = sc
+    save_file(awq_sd, str(awq_dir / "model.safetensors"))
+
+    # Synthetic llama.cpp .imatrix binary with activation variance proportional to s_true^2
+    im_path = tmp_path / "test.imatrix"
+    name_b = b"blk.0.attn_q.weight"
+    s2 = (s_true.numpy().astype(np.float32) ** 2) * 10.0
+    im_raw = struct.pack("<ii", 1, len(name_b)) + name_b + struct.pack("<ii", 10, len(s2)) + s2.tobytes()
+    im_path.write_bytes(im_raw)
+
+    rep = awq_audit_hf(str(awq_dir), str(ref_dir), layers=[0], imatrix=str(im_path))
+    assert rep.verdict == "AWQ_GAUGE_VERIFIED"
+    assert rep.issue_tags == []
+    assert rep.mean_scale_r is not None and rep.mean_scale_r > 0.98
+    assert rep.mean_drift_reduction_x is not None and rep.mean_drift_reduction_x > 3.0
+    assert rep.layers[0].n_valid_channels == in_f
+    assert rep.layers[0].r_log_shat_vs_imatrix_rms is not None and rep.layers[0].r_log_shat_vs_imatrix_rms > 0.99
+
+    # Swapped argument order (float --vs awq) still works cleanly!
+    rep_swap = awq_audit_hf(str(ref_dir), str(awq_dir), layers=[0])
+    assert rep_swap.verdict == "AWQ_GAUGE_VERIFIED"
+    assert rep_swap.coverage["awq_side"] == "reference"
+
+    # Tampered AWQ (norms scaled by s_true, but q/k/v scrambled) -> AWQ_GAUGE_MISMATCH_OR_EDITED
+    tamp_dir = tmp_path / "awq_tampered"
+    tamp_dir.mkdir()
+    (tamp_dir / "config.json").write_text(json.dumps(qcfg))
+    tamp_sd = dict(awq_sd)
+    for pname in ("q_proj", "k_proj", "v_proj"):
+        qw, qz, sc = _pack_awq_gemm_4bit_fixture(torch.randn((out_f, in_f), generator=g) * 0.2, group_size=gs)
+        tamp_sd[f"model.layers.0.self_attn.{pname}.qweight"] = qw
+        tamp_sd[f"model.layers.0.self_attn.{pname}.qzeros"] = qz
+        tamp_sd[f"model.layers.0.self_attn.{pname}.scales"] = sc
+    save_file(tamp_sd, str(tamp_dir / "model.safetensors"))
+    rep_tamp = awq_audit_hf(str(tamp_dir), str(ref_dir), layers=[0])
+    assert rep_tamp.verdict == "AWQ_GAUGE_MISMATCH_OR_EDITED"
+    assert "AWQ_GAUGE_MISMATCH_OR_EDITED" in rep_tamp.issue_tags
+
+    # Rival AWQ vs AWQ: identical vs divergent calibration scales
+    awq_div = tmp_path / "awq_divergent"
+    awq_div.mkdir()
+    (awq_div / "config.json").write_text(json.dumps(qcfg))
+    s_other = torch.exp(torch.randn(in_f, generator=g) * 0.5).clamp(0.4, 3.0)
+    div_sd = dict(awq_sd)
+    div_sd["model.layers.0.input_layernorm.weight"] = (ln / s_other).to(torch.float16)
+    save_file(div_sd, str(awq_div / "model.safetensors"))
+
+    rep_same = awq_audit_hf(str(awq_dir), str(tamp_dir), layers=[0])
+    assert rep_same.mode == "awq_vs_awq"
+    assert rep_same.verdict == "IDENTICAL_CALIBRATION_SCALES"
+
+    rep_diff = awq_audit_hf(str(awq_dir), str(awq_div), layers=[0])
+    assert rep_diff.mode == "awq_vs_awq"
+    assert rep_diff.verdict == "DIVERGENT_CALIBRATION_SCALES"
+
+
+def test_v06_dead_row_chronometer_exact_decayed_independent_and_zero_pad(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+    from weight_mri.archaeology import chronometer_hf
+
+    g = torch.Generator().manual_seed(605)
+    vocab, d = 300, 128
+    base_emb = (torch.randn((vocab, d), generator=g) * 0.04).to(torch.bfloat16)
+    # Zero-pad the final 50 rows like Qwen2.5!
+    base_emb[250:] = 0.0
+    p_base = tmp_path / "base_emb.safetensors"
+    save_file({"model.embed_tokens.weight": base_emb}, str(p_base))
+
+    # 1. Exact frozen dead rows (e.g. DeepSeek-R1-Distill / OpenThinker)
+    exact_emb = base_emb.clone()
+    exact_emb[:180] = (torch.randn((180, d), generator=g) * 0.04).to(torch.bfloat16)
+    p_exact = tmp_path / "exact_emb.safetensors"
+    save_file({"model.embed_tokens.weight": exact_emb}, str(p_exact))
+    r_ex = chronometer_hf(str(p_exact), str(p_base), tail_rows=150)
+    assert r_ex.verdict == "SHARED_INIT_EXACT_FROZEN_ROWS"
+    assert r_ex.n_zero_padded_rows == 50
+    assert r_ex.n_exact_bit_identical_rows == 70
+
+    # 2. Scalar AdamW decayed dead rows (g = 0.0005, like Qwen2.5-Math!)
+    g_true = 0.0005
+    dec_emb = (torch.randn((vocab, d), generator=g) * 0.04).to(torch.bfloat16)
+    dec_emb[190:250] = (base_emb[190:250].float() * g_true).to(torch.bfloat16)
+    dec_emb[250:] = 0.0
+    p_dec = tmp_path / "decayed_emb.safetensors"
+    save_file({"model.embed_tokens.weight": dec_emb}, str(p_dec))
+    r_dec = chronometer_hf(str(p_dec), str(p_base), tail_rows=150)
+    assert r_dec.verdict == "SHARED_INIT_SCALAR_DECAY_CONFIRMED"
+    assert r_dec.n_attenuated_candidate_rows == 60
+    assert r_dec.g_fit is not None and abs(r_dec.g_fit - g_true) / g_true < 0.01
+    assert r_dec.g_rel_iqr_pct is not None and r_dec.g_rel_iqr_pct < 0.2
+    assert r_dec.heldout_le2ulp_pct is not None and r_dec.heldout_le2ulp_pct >= 98.0
+    assert r_dec.decay_integral is not None and abs(r_dec.decay_integral - (-math.log(g_true))) < 0.02
+
+    # 3. Auto step-back when final tail window is 100% zero-padded
+    r_step = chronometer_hf(str(p_dec), str(p_base), tail_rows=40)
+    assert r_step.row_offset == 220
+    assert r_step.verdict == "SHARED_INIT_SCALAR_DECAY_CONFIRMED"
+
+    # 4. Independent init -> NO_SHARED_DEAD_ROW_FOSSIL
+    ind_emb = (torch.randn((vocab, d), generator=g) * 0.04).to(torch.bfloat16)
+    ind_emb[250:] = 0.0
+    p_ind = tmp_path / "indep_emb.safetensors"
+    save_file({"model.embed_tokens.weight": ind_emb}, str(p_ind))
+    r_ind = chronometer_hf(str(p_ind), str(p_base), tail_rows=150)
+    assert r_ind.verdict == "NO_SHARED_DEAD_ROW_FOSSIL"
+
+
+def test_v06_cli_json_commit_pinning_and_error_boundaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from safetensors.torch import save_file
+    import weight_mri.cli as cli_mod
+    import weight_mri.remote as remote_mod
+
+    g = torch.Generator().manual_seed(606)
+    # Build a 4-bit laundered BF16 local checkpoint for CLI JSON + exit 2 check
+    w = torch.randn((128, 256), generator=g) * 0.05
+    wb = w.reshape(-1, 64)
+    sc = wb.abs().max(dim=1, keepdim=True).values.clamp(min=1e-6) / 7.0
+    q4_bf16 = (torch.round(wb / sc).clamp(-8, 7) * sc).reshape(128, 256).to(torch.bfloat16)
+    p_laund = tmp_path / "laundered.safetensors"
+    save_file({f"model.layers.{l}.self_attn.o_proj.weight": q4_bf16.clone() for l in range(3)}, str(p_laund))
+
+    monkeypatch.setattr(sys, "argv", ["weight-mri", "crystal-hf", str(p_laund), "--fail-on-laundered", "--json"])
+    with pytest.raises(SystemExit) as exc:
+        cli_mod.main()
+    assert exc.value.code == 2
+    out_c = json.loads(capsys.readouterr().out)
+    assert out_c["verdict"] == "LAUNDERED_4BIT"
+    assert "LAUNDERED_4BIT" in out_c["issue_tags"]
+    assert out_c["coverage"]["tensors_sampled"] == 3
+
+    # Structured JSON error boundary (exit 1) on missing local path across all 4 commands
+    for cmd in (
+        ["weight-mri", "anatomy-hf", str(tmp_path / "missing.safetensors"), "--json"],
+        ["weight-mri", "crystal-hf", str(tmp_path / "missing.safetensors"), "--json"],
+        ["weight-mri", "awq-hf", str(tmp_path / "missing.safetensors"), "--vs", str(p_laund), "--json"],
+        ["weight-mri", "chronometer-hf", str(tmp_path / "missing.safetensors"), "--vs", str(p_laund), "--json"],
+    ):
+        monkeypatch.setattr(sys, "argv", cmd)
+        with pytest.raises(SystemExit) as err_exc:
+            cli_mod.main()
+        assert err_exc.value.code == 1
+        err_json = json.loads(capsys.readouterr().out)
+        assert "error" in err_json and err_json["command"] == cmd[1]
+
+    # Commit-conflict rejection on stream_hf_tensor_slice_raw
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    idx = remote_mod.RemoteSafetensorsIndex(
+        repo_id="org/test",
+        revision="main",
+        prefix="",
+        is_sharded=False,
+        weight_map={"model.layers.0.self_attn.o_proj.weight": "model.safetensors"},
+        single_header={
+            "model.layers.0.self_attn.o_proj.weight": {
+                "dtype": "BF16",
+                "shape": [4, 4],
+                "data_offsets": [0, 32],
+            }
+        },
+        single_data_start=64,
+        resolved_commit=sha_a,
+    )
+    monkeypatch.setattr(remote_mod, "_http_range_with_commit", lambda *a, **kw: (b"\x00" * 32, sha_b))
+    with pytest.raises(RuntimeError, match="Conflicting HF repo commit"):
+        remote_mod.stream_hf_tensor_slice_raw("org/test", "model.layers.0.self_attn.o_proj.weight", max_rows=4, index=idx)
+
+
+def test_v06_astra_audit_p0_p1_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Comprehensive offline regression coverage for all 8 P0 groups and P1 polish items from v0.6.0 audit."""
+    from safetensors.torch import save, save_file
+    import weight_mri.archaeology as arch_mod
+    import weight_mri.cli as cli_mod
+    import weight_mri.remote as remote_mod
+
+    g = torch.Generator().manual_seed(607)
+
+    def _make_st(name: str, tensors: dict[str, torch.Tensor], cfg: dict | None = None) -> str:
+        d = tmp_path / name
+        d.mkdir(exist_ok=True)
+        save_file({k: v.clone().contiguous() for k, v in tensors.items()}, str(d / "model.safetensors"))
+        if cfg is not None:
+            (d / "config.json").write_text(json.dumps(cfg))
+        return str(d)
+
+    def _make_gguf(items: list[tuple[str, list[int], int, bytes]]) -> bytes:
+        h = struct.pack("<4sIQQ", b"GGUF", 3, len(items), 0)
+        payload = b""
+        for k, dims, typ, raw in items:
+            h += struct.pack("<Q", len(k)) + k.encode() + struct.pack("<I" + "Q" * len(dims) + "IQ", len(dims), *dims, typ, len(payload))
+            payload += raw + bytes(-len(payload) % 32)
+        return h + bytes(-len(h) % 32) + payload
+
+    def _run_cli(args: list[str]) -> tuple[int, dict]:
+        monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+        code = 0
+        try:
+            cli_mod.main()
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+        out = capsys.readouterr().out
+        return code, json.loads(out, parse_constant=lambda _: 1 / 0) if out.strip() else {}
+
+    # --- P0 #2 (G1, G2, E1): Local GGUF loading & SafetensorError JSON exit-1 boundary ---
+    gguf_p = tmp_path / "local_ok.gguf"
+    gguf_p.write_bytes(
+        _make_gguf(
+            [(f"blk.{i}.attn_norm.weight", [8], 0, torch.randn(8, generator=g).numpy().tobytes()) for i in range(8)]
+            + [("blk.0.attn_output.weight", [64, 64], 0, torch.randn(64, 64, generator=g).numpy().tobytes())]
+        )
+    )
+    c_g1, d_g1 = _run_cli(["anatomy-hf", str(gguf_p), "--json"])
+    assert c_g1 == 0 and d_g1["n_layers"] == 8
+    c_g2, d_g2 = _run_cli(["crystal-hf", str(gguf_p), "--json"])
+    assert c_g2 == 0 and d_g2["verdict"] == "GENUINE_FLOATING_POINT"
+
+    trunc_st = tmp_path / "truncated.safetensors"
+    trunc_st.write_bytes(save({"model.layers.0.self_attn.o_proj.weight": torch.randn((8, 8), generator=g)})[:-1])
+    for cmd in (
+        ["anatomy-hf", str(trunc_st), "--json"],
+        ["crystal-hf", str(trunc_st), "--json"],
+        ["awq-hf", str(trunc_st), "--vs", str(trunc_st), "--json"],
+        ["chronometer-hf", str(trunc_st), "--vs", str(trunc_st), "--json"],
+    ):
+        ec, ej = _run_cli(cmd)
+        assert ec == 1 and "error" in ej
+
+    # --- P0 #1 (H3): Commit conflict MUST NOT fall back to GGUF ---
+    sha_a, sha_b = "a" * 40, "b" * 40
+    monkeypatch.setattr(arch_mod, "open_hf_safetensors", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("Conflicting HF repo commit")))
+    monkeypatch.setattr(arch_mod, "pick_default_gguf_file", lambda *a, **kw: "fallback.gguf")
+    ec_h3, ej_h3 = _run_cli(["crystal-hf", "org/conflict-test", "--json"])
+    assert ec_h3 == 1 and "Conflicting HF repo commit" in ej_h3["error"]
+    monkeypatch.undo()
+
+    # --- P0 #3 (H1, H2, H4, H5): Truncated slice/GGUF & data_offsets overrun rejected ---
+    x_mat = torch.randn((128, 128), generator=g)
+    if hasattr(torch, "float8_e4m3fn"):
+        fp8_bytes = save({"model.layers.0.self_attn.o_proj.weight": x_mat.to(torch.float8_e4m3fn)})[:-125]
+        hl = struct.unpack("<Q", fp8_bytes[:8])[0]
+        hdr = json.loads(fp8_bytes[8 : 8 + hl])
+        idx_h1 = remote_mod.RemoteSafetensorsIndex("org/t", "main", "", False, {"model.layers.0.self_attn.o_proj.weight": "x"}, hdr, 8 + hl)
+        monkeypatch.setattr(remote_mod, "_http_range_with_commit", lambda url, s, e, **kw: (fp8_bytes[s : e + 1], sha_a))
+        with pytest.raises(OSError, match="Truncated safetensors slice"):
+            remote_mod.stream_hf_tensor_slice_raw("org/t", "model.layers.0.self_attn.o_proj.weight", index=idx_h1)
+
+    emb_bytes = save({"model.embed_tokens.weight": x_mat})
+    hl2 = struct.unpack("<Q", emb_bytes[:8])[0]
+    hdr2 = json.loads(emb_bytes[8 : 8 + hl2])
+    hdr2["model.embed_tokens.weight"]["data_offsets"][1] = 64
+    idx_h2 = remote_mod.RemoteSafetensorsIndex("org/t", "main", "", False, {"model.embed_tokens.weight": "x"}, hdr2, 8 + hl2)
+    with pytest.raises(RuntimeError, match="exceeds declared data_offsets"):
+        remote_mod.stream_hf_embed_rows("org/t", 128, key="model.embed_tokens.weight", index=idx_h2)
+
+    g_raw = _make_gguf([("blk.0.attn_output.weight", [128, 128], 0, x_mat.numpy().tobytes())])
+    g_trunc = tmp_path / "trunc.gguf"
+    g_trunc.write_bytes(g_raw[:-4])
+    parsed_gt = remote_mod.parse_gguf_local(g_trunc)
+    with pytest.raises(OSError, match="Truncated GGUF tensor slice"):
+        remote_mod.fetch_gguf_float_slice_raw(parsed_gt, "blk.0.attn_output.weight", max_rows=128)
+    # H4: max_rows=1 only reads 1 row (128 * 4 = 512 bytes)
+    raw_1r, dt_1r, sh_1r, _ = remote_mod.fetch_gguf_float_slice_raw(parsed_gt, "blk.0.attn_output.weight", max_rows=1)
+    assert sh_1r == [1, 128] and len(raw_1r) == 512 and dt_1r == "F32"
+
+    # --- P0 #4 & #5 (A1–A10): Anatomy integrity & incomplete/jitter/hybrid guards ---
+    norm_k = lambda i: f"model.layers.{i}.input_layernorm.weight"
+    m = torch.randn((20, 128), generator=g) + 1.0
+    m_nan = m.clone()
+    m_nan[2, 0] = float("nan")
+    p_dir = _make_st("anat_parent", {norm_k(i): m[i] for i in range(20)})
+    # A1: 5 layers with NaN -> NON_FINITE_WEIGHTS exit 2
+    assert _run_cli(["anatomy-hf", _make_st("a1", {norm_k(i): m_nan[i] for i in range(5)}), "--fail-on-issue", "--json"])[0] == 2
+    # A2: constant target vs NaN parent -> NON_FINITE_WEIGHTS exit 2
+    assert _run_cli(["anatomy-hf", _make_st("a2", {norm_k(i): torch.ones(128) for i in range(20)}), "--vs", _make_st("a2p", {norm_k(i): m_nan[i] for i in range(20)}), "--fail-on-issue", "--json"])[0] == 2
+    # A3/A4: single-norm 2x width -> SHAPE_MISMATCH / NON_FINITE_WEIGHTS exit 2 (never silently truncated!)
+    assert _run_cli(["anatomy-hf", _make_st("a4", {norm_k(i): torch.cat([m[i], m[i]]) for i in range(20)}), "--vs", p_dir, "--fail-on-issue", "--json"])[1]["verdict"] == "SHAPE_MISMATCH"
+    # A10: paired target w/ NaN in post_attention vs single parent -> NON_FINITE_WEIGHTS exit 2
+    a10_sd = {**{norm_k(i): m[i] for i in range(20)}, **{f"model.layers.{i}.post_attention_layernorm.weight": m_nan[i] for i in range(20)}}
+    assert _run_cli(["anatomy-hf", _make_st("a10", a10_sd), "--vs", p_dir, "--fail-on-issue", "--json"])[1]["verdict"] == "NON_FINITE_WEIGHTS"
+    # A9: heterogeneous norm widths inside one checkpoint -> SHAPE_MISMATCH exit 2
+    a9_sd = {norm_k(i): m[i] for i in range(20)}
+    a9_sd[norm_k(2)] = torch.ones(127)
+    ec_a9, d_a9 = _run_cli(["anatomy-hf", _make_st("a9", a9_sd), "--fail-on-issue", "--json"])
+    assert ec_a9 == 2 and d_a9["verdict"] == "SHAPE_MISMATCH"
+    # A5/A6/A7: missing input norm, missing post norm, isolated single-layer jitter -> NOT Frankenmerge!
+    a5_sd = {norm_k(i): m[i] for i in range(20) if i != 9}
+    assert _run_cli(["anatomy-hf", _make_st("a5", a5_sd), "--vs", p_dir, "--fail-on-issue", "--json"])[0] == 0
+    a6_sd = {**{norm_k(i): m[i] for i in range(20)}, **{f"model.layers.{i}.post_attention_layernorm.weight": m[i] for i in range(20) if i != 9}}
+    assert _run_cli(["anatomy-hf", _make_st("a6", a6_sd), "--vs", p_dir, "--fail-on-issue", "--json"])[0] == 0
+    a7_sd = {norm_k(i): (m[3] + 0.01 * torch.randn(128, generator=g) if i == 9 else m[i]) for i in range(20)}
+    assert _run_cli(["anatomy-hf", _make_st("a7", a7_sd), "--vs", p_dir, "--fail-on-issue", "--json"])[0] == 0
+    # A8: 3-family periodic alternating hybrid -> HETEROGENEOUS_HYBRID_SKIPPED exit 0; while [m, m] clone -> exit 2!
+    hyb3 = 1.0 + torch.randn((3, 128), generator=g)[torch.arange(24) % 3] * 0.3 + torch.randn((24, 128), generator=g) * 0.01
+    ec_a8, d_a8 = _run_cli(["anatomy-hf", _make_st("a8", {f"backbone.layers.{i}.norm.weight": hyb3[i] for i in range(24)}), "--fail-on-issue", "--json"])
+    assert ec_a8 == 0 and d_a8["verdict"] == "HETEROGENEOUS_HYBRID_SKIPPED" and d_a8["cloned_bands"] == []
+    m_clone = torch.cat([m, m], dim=0)
+    ec_cl, d_cl = _run_cli(["anatomy-hf", _make_st("aclone", {norm_k(i): m_clone[i] for i in range(40)}), "--fail-on-issue", "--json"])
+    assert ec_cl == 2 and d_cl["verdict"] == "DEPTH_UPSCALED_OR_FRANKENMERGE"
+
+    # --- P0 #7 + P1 (C1–C8, H6): Crystallography integrity, mixed storage, pruning & max_rows ---
+    if hasattr(torch, "float8_e4m3fn"):
+        c1_d = _make_st("c1", {"model.layers.0.self_attn.o_proj.weight": torch.full((128, 128), float("nan")).to(torch.float8_e4m3fn)})
+        assert _run_cli(["crystal-hf", c1_d, "--fail-on-laundered", "--json"])[0] == 2
+    assert _run_cli(["crystal-hf", _make_st("c2e", {"model.layers.0.self_attn.o_proj.weight": torch.empty((0, 16))}), "--fail-on-laundered", "--json"])[0] == 2
+    assert _run_cli(["crystal-hf", _make_st("c2s", {"model.layers.0.self_attn.o_proj.weight": torch.ones((2, 2))}), "--fail-on-laundered", "--json"])[1]["verdict"] == "INSUFFICIENT_SAMPLES"
+    # C3: 1 laundered + 2 clean -> LAUNDERED_4BIT exit 2
+    q4_fake = (torch.arange(128 * 128) % 16).view(128, 128).bfloat16()
+    c3_d = _make_st("c3", {"model.layers.0.self_attn.o_proj.weight": q4_fake, "model.layers.1.self_attn.o_proj.weight": x_mat, "model.layers.2.self_attn.o_proj.weight": x_mat.half()})
+    assert _run_cli(["crystal-hf", c3_d, "--fail-on-laundered", "--json"])[0] == 2
+    # C4: --max-rows 1 strictly honored
+    assert _run_cli(["crystal-hf", _make_st("c4", {"model.layers.0.self_attn.o_proj.weight": x_mat}), "--max-rows", "1", "--json"])[1]["tensors"][0]["slice_shape"] == [1, 128]
+    # C5: constant F32 -> CONSTANT_OR_DEGENERATE exit 0; C8: 19.53% structured pruning -> GENUINE_FLOATING_POINT exit 0
+    assert _run_cli(["crystal-hf", _make_st("c5", {"model.layers.0.self_attn.o_proj.weight": torch.ones((128, 128))}), "--fail-on-laundered", "--json"])[1]["verdict"] == "CONSTANT_OR_DEGENERATE"
+    sp19 = x_mat.clone()
+    sp19.reshape(-1, 32)[:320, :10] = 0.0
+    assert _run_cli(["crystal-hf", _make_st("c8", {"model.layers.0.self_attn.o_proj.weight": sp19}), "--fail-on-laundered", "--json"])[1]["verdict"] == "GENUINE_FLOATING_POINT"
+    # C7 & H6: mixed MLX / GGUF with NaN floating layer -> NON_FINITE_WEIGHTS exit 2
+    c7_d = _make_st("c7", {"model.layers.0.self_attn.o_proj.weight": x_mat * float("nan"), "z.weight": torch.zeros((4, 4), dtype=torch.int32), "z.scales": torch.ones((4, 1)), "z.biases": torch.ones((4, 1))})
+    assert _run_cli(["crystal-hf", c7_d, "--layers", "0", "--fail-on-laundered", "--json"])[0] == 2
+    h6_g = tmp_path / "h6_mixed.gguf"
+    h6_g.write_bytes(_make_gguf([("blk.0.attn_output.weight", [128, 128], 0, (x_mat * float("nan")).numpy().tobytes()), ("blk.1.attn_output.weight", [32, 1], 8, bytes(34))]))
+    assert _run_cli(["crystal-hf", str(h6_g), "--fail-on-laundered", "--json"])[0] == 2
+
+    # --- P0 #6 + P1 (W1–W13): AWQ format/sign/missing/rival/imatrix checks ---
+    qw = torch.full((128, 1), 0x11111111, dtype=torch.int32)
+    qz = torch.zeros((1, 1), dtype=torch.int32)
+    sc = torch.ones((1, 8))
+    awq_cfg = {"quantization_config": {"quant_method": "awq", "bits": 4, "version": "gemm", "group_size": 128}}
+    ones_v = torch.ones(128)
+    scale_v = torch.linspace(1.0, 1.5, 128)
+    w_ref = (1.0 / scale_v).expand(8, -1)
+
+    def _awq_sd(ln_v: torch.Tensor, projs: str = "qkv", layer: int = 0) -> dict[str, torch.Tensor]:
+        out = {f"model.layers.{layer}.input_layernorm.weight": ln_v}
+        for p_ch in projs:
+            b = f"model.layers.{layer}.self_attn.{p_ch}_proj."
+            out.update({b + "qweight": qw, b + "qzeros": qz, b + "scales": sc})
+        return out
+
+    def _flt_sd(ln_v: torch.Tensor, w_v: torch.Tensor, layer: int = 0) -> dict[str, torch.Tensor]:
+        return {f"model.layers.{layer}.input_layernorm.weight": ln_v, **{f"model.layers.{layer}.self_attn.{p_ch}_proj.weight": w_v for p_ch in "qkv"}}
+
+    flt_p = _make_st("w_flt", _flt_sd(ones_v, w_ref))
+    awq_ok = _make_st("w_ok", _awq_sd(1.0 / scale_v), awq_cfg)
+    # W1: flat norms + 200% drift -> exit 2
+    assert _run_cli(["awq-hf", _make_st("w1", _awq_sd(ones_v), awq_cfg), "--vs", _make_st("w1p", _flt_sd(ones_v, -torch.ones_like(w_ref))), "--fail-on-issue", "--json"])[0] == 2
+    # W2: missing k/v -> INCOMPLETE_AWQ_PROJECTIONS exit 2
+    assert _run_cli(["awq-hf", _make_st("w2", _awq_sd(1.0 / scale_v, "q"), awq_cfg), "--vs", flt_p, "--fail-on-issue", "--json"])[0] == 2
+    # W3/W4: sign flips (half or full second layer) -> exit 2
+    s_half = (1.0 / scale_v).clone()
+    s_half[:64] *= -1.0
+    assert _run_cli(["awq-hf", _make_st("w3", _awq_sd(s_half), awq_cfg), "--vs", flt_p, "--fail-on-issue", "--json"])[0] == 2
+    assert _run_cli(["awq-hf", _make_st("w4", {**_awq_sd(1.0 / scale_v, layer=0), **_awq_sd(-ones_v, layer=1)}, awq_cfg), "--vs", _make_st("w4p", {**_flt_sd(ones_v, w_ref, 0), **_flt_sd(ones_v, -w_ref, 1)}), "--fail-on-issue", "--json"])[0] == 2
+    # W5/W6/W7: float-vs-float, explicit GPTQ, unsupported 8-bit/GEMV -> exit 1
+    assert _run_cli(["awq-hf", _make_st("w5", _flt_sd(1.0 / scale_v, torch.ones_like(w_ref))), "--vs", flt_p, "--json"])[0] == 1
+    assert _run_cli(["awq-hf", _make_st("w6", _awq_sd(1.0 / scale_v), {"quantization_config": {"quant_method": "gptq"}}), "--vs", flt_p, "--json"])[0] == 1
+    assert _run_cli(["awq-hf", _make_st("w7", _awq_sd(1.0 / scale_v), {"quantization_config": {**awq_cfg["quantization_config"], "version": "gemv"}}), "--vs", awq_ok, "--json"])[0] == 1
+    # W9: rival AWQ with 100/128 zeroed channels -> DIVERGENT_CALIBRATION_SCALES
+    s_zero = (1.0 / scale_v).clone()
+    s_zero[:100] = 0.0
+    assert _run_cli(["awq-hf", awq_ok, "--vs", _make_st("w9", _awq_sd(s_zero), awq_cfg), "--json"])[1]["verdict"] == "DIVERGENT_CALIBRATION_SCALES"
+    # W11: float or 0-dim packed AWQ rejected
+    with pytest.raises(ValueError):
+        remote_mod.dequantize_awq_gemm(torch.zeros((16, 1)), torch.zeros((1, 1)), torch.ones((1, 8)))
+    with pytest.raises(ValueError):
+        remote_mod.dequantize_awq_gemm(torch.zeros((0, 1), dtype=torch.int32), torch.zeros((1, 1), dtype=torch.int32), torch.ones((1, 8)))
+    # W12/W13: bad imatrix rejected; valid remote imatrix records imatrix_commit & streamed_mb
+    name_b = b"blk.0.attn_q.weight"
+    bad_im = struct.pack("<ii", 1, len(name_b)) + name_b + struct.pack("<ii", -1, 128) + struct.pack("<128f", *([1.0] * 128))
+    with pytest.raises(ValueError, match="ncall"):
+        arch_mod.parse_imatrix_bytes(bad_im)
+    good_im = struct.pack("<ii", 1, len(name_b)) + name_b + struct.pack("<ii", 10, 128) + (scale_v.numpy().astype(np.float32) ** 2).tobytes()
+    monkeypatch.setattr(remote_mod, "_http_get_with_commit", lambda *a, **kw: (good_im, "c" * 40))
+    ec_w13, d_w13 = _run_cli(["awq-hf", awq_ok, "--vs", flt_p, "--imatrix", "https://huggingface.co/org/im/resolve/main/t.imatrix", "--json"])
+    assert ec_w13 == 0 and d_w13["imatrix_commit"] == "c" * 40 and d_w13["coverage"]["imatrix_loaded"] is True
+
+    # --- P0 #8 + P1 (D1–D6, V1): Chronometer growth, bit-equality, NaN step-back, GGUF, subnormals, version ---
+    emb_k = "model.embed_tokens.weight"
+    p_emb = _make_st("d_p", {emb_k: x_mat})
+    assert _run_cli(["chronometer-hf", _make_st("d1", {emb_k: x_mat * 2.0}), "--vs", p_emb, "--json"])[1]["verdict"] == "SHARED_INIT_SCALAR_SCALED"
+    assert _run_cli(["chronometer-hf", _make_st("d2", {emb_k: x_mat * 1.00001}), "--vs", p_emb, "--json"])[1]["verdict"] == "SHARED_INIT_SCALAR_SCALED"
+    xt_nan = x_mat.clone()
+    xt_nan[90, 0] = float("nan")
+    p_z = _make_st("d3p", {emb_k: torch.cat([x_mat[:64], torch.zeros_like(x_mat[:64])])})
+    assert _run_cli(["chronometer-hf", _make_st("d3", {emb_k: xt_nan}), "--vs", p_z, "--tail-rows", "64", "--fail-on-issue", "--json"])[0] == 2
+    xa, xb = x_mat.bfloat16(), x_mat.bfloat16()
+    xa[:, 0], xb[:, 0] = 0.0, -0.0
+    assert _run_cli(["chronometer-hf", _make_st("d4a", {emb_k: xa}), "--vs", _make_st("d4b", {emb_k: xb}), "--json"])[1]["verdict"] != "SHARED_INIT_EXACT_FROZEN_ROWS"
+    assert _run_cli(["chronometer-hf", str(gguf_p), "--vs", str(gguf_p), "--json"])[0] == 1
+    sub_d = _make_st("d6", {emb_k: torch.full((32, 16), 2.0**-133)})
+    assert _run_cli(["chronometer-hf", sub_d, "--vs", sub_d, "--json"])[1]["n_zero_padded_rows"] == 0
+    monkeypatch.setattr(cli_mod.importlib.metadata, "version", lambda _: (_ for _ in ()).throw(cli_mod.importlib.metadata.PackageNotFoundError))
+    assert cli_mod._package_version() == "0.6.0-dev"
+
+
+def test_v06_astra_round2_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline regression tests for every Round 2 finding (A11-A14, W14-W16, C9-C10, D7)."""
+    from safetensors.torch import save_file
+    import weight_mri.cli as cli_mod
+
+    g = torch.Generator().manual_seed(608)
+
+    def _make_st(name: str, tensors: dict[str, torch.Tensor], cfg: dict | None = None) -> str:
+        d = tmp_path / name
+        d.mkdir(exist_ok=True)
+        save_file({k: v.clone().contiguous() for k, v in tensors.items()}, str(d / "model.safetensors"))
+        if cfg is not None:
+            (d / "config.json").write_text(json.dumps(cfg))
+        return str(d)
+
+    def _make_gguf(items: list[tuple[str, list[int], int, bytes]]) -> bytes:
+        h = struct.pack("<4sIQQ", b"GGUF", 3, len(items), 0)
+        payload = b""
+        for k, dims, typ, raw in items:
+            h += struct.pack("<Q", len(k)) + k.encode() + struct.pack("<I" + "Q" * len(dims) + "IQ", len(dims), *dims, typ, len(payload))
+            payload += raw + bytes(-len(payload) % 32)
+        return h + bytes(-len(h) % 32) + payload
+
+    def _run_cli(args: list[str]) -> tuple[int, dict]:
+        monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+        code = 0
+        try:
+            cli_mod.main()
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+        out = capsys.readouterr().out
+        return code, json.loads(out, parse_constant=lambda _: 1 / 0) if out.strip() else {}
+
+    norm_k = lambda i: f"model.layers.{i}.input_layernorm.weight"
+    post_k = lambda i: f"model.layers.{i}.post_attention_layernorm.weight"
+    m = torch.randn((20, 128), generator=g) + 1.0
+    m_nan = m.clone()
+    m_nan[9, 0] = float("nan")
+    full_dir = _make_st("r2_full", {norm_k(i): m[i] for i in range(20)})
+
+    # A11: missing layer 9 in PARENT of identical 20-layer target -> MONOLITHIC_IN_SAMPLE exit 0 (symmetric!)
+    parent_gap = _make_st("r2_pgap", {norm_k(i): m[i] for i in range(20) if i != 9})
+    ec_a11, d_a11 = _run_cli(["anatomy-hf", full_dir, "--vs", parent_gap, "--fail-on-issue", "--json"])
+    assert ec_a11 == 0 and d_a11["verdict"] == "MONOLITHIC_IN_SAMPLE"
+
+    # A12: missing input_layernorm at layer 9 with orphaned NaN post_attention_layernorm at layer 9 -> NON_FINITE_WEIGHTS exit 2
+    orphan_sd = {**{norm_k(i): m[i] for i in range(20) if i != 9}, **{post_k(i): m_nan[i] for i in range(20)}}
+    ec_a12, d_a12 = _run_cli(["anatomy-hf", _make_st("r2_orphan", orphan_sd), "--vs", full_dir, "--fail-on-issue", "--json"])
+    assert ec_a12 == 2 and d_a12["verdict"] == "NON_FINITE_WEIGHTS"
+
+    # A13a: uneven paired norms (127 + 129 = 256) -> SHAPE_MISMATCH exit 2
+    uneven_sd = {**{norm_k(i): m[i] for i in range(20)}, **{post_k(i): m[i] for i in range(20)}}
+    uneven_sd[norm_k(3)] = torch.ones(127)
+    uneven_sd[post_k(3)] = torch.ones(129)
+    ec_a13a, d_a13a = _run_cli(["anatomy-hf", _make_st("r2_uneven", uneven_sd), "--vs", full_dir, "--fail-on-issue", "--json"])
+    assert ec_a13a == 2 and d_a13a["verdict"] == "SHAPE_MISMATCH"
+
+    # A13b: paired 64+64 target vs single 128 parent -> SHAPE_MISMATCH exit 2
+    half_sd = {**{norm_k(i): m[i, :64] for i in range(20)}, **{post_k(i): m[i, 64:] for i in range(20)}}
+    ec_a13b, d_a13b = _run_cli(["anatomy-hf", _make_st("r2_halfpair", half_sd), "--vs", full_dir, "--fail-on-issue", "--json"])
+    assert ec_a13b == 2 and d_a13b["verdict"] == "SHAPE_MISMATCH"
+
+    # A14: exact 4-layer block repeated twice ([B4, B4], 8L) -> DEPTH_UPSCALED_OR_FRANKENMERGE exit 2
+    b4 = torch.randn((4, 128), generator=g) + 1.0
+    b8 = torch.cat([b4, b4], dim=0)
+    ec_a14, d_a14 = _run_cli(["anatomy-hf", _make_st("r2_b4x2", {norm_k(i): b8[i] for i in range(8)}), "--fail-on-issue", "--json"])
+    assert ec_a14 == 2 and d_a14["verdict"] == "DEPTH_UPSCALED_OR_FRANKENMERGE"
+
+    # W14: purely floating-point checkpoint carrying stale AWQ config -> rejected (exit 1) against float AND rival AWQ
+    qw = torch.full((128, 1), 0x11111111, dtype=torch.int32)
+    qz = torch.zeros((1, 1), dtype=torch.int32)
+    sc = torch.ones((1, 8))
+    awq_cfg = {"quantization_config": {"quant_method": "awq", "bits": 4, "version": "gemm", "group_size": 128}}
+    ones_v = torch.ones(128)
+    scale_v = torch.linspace(1.0, 1.5, 128)
+    w_ref = (1.0 / scale_v).expand(8, -1)
+    flt_parent = _make_st("r2_flt_p", {norm_k(0): ones_v, **{f"model.layers.0.self_attn.{c}_proj.weight": w_ref for c in "qkv"}})
+    stale_awq = _make_st("r2_stale_awq", {norm_k(0): 1.0 / scale_v, **{f"model.layers.0.self_attn.{c}_proj.weight": torch.ones_like(w_ref) for c in "qkv"}}, awq_cfg)
+    real_awq_sd = {norm_k(0): 1.0 / scale_v}
+    for c in "qkv":
+        b = f"model.layers.0.self_attn.{c}_proj."
+        real_awq_sd.update({b + "qweight": qw, b + "qzeros": qz, b + "scales": sc})
+    real_awq = _make_st("r2_real_awq", real_awq_sd, awq_cfg)
+    assert _run_cli(["awq-hf", stale_awq, "--vs", flt_parent, "--fail-on-issue", "--json"])[0] == 1
+    ec_w14r, d_w14r = _run_cli(["awq-hf", stale_awq, "--vs", real_awq, "--fail-on-issue", "--json"])
+    assert ec_w14r == 0 and d_w14r["mode"] == "awq_vs_float" and d_w14r["coverage"]["target_is_awq"] is False and d_w14r["verdict"] == "NO_AWQ_GAUGE_SCALING"
+
+    # W15: all 3 projections missing on parent OR AWQ side -> INCOMPLETE_AWQ_PROJECTIONS exit 2; GPTQ vs AWQ -> exit 1
+    noproj_parent = _make_st("r2_noproj_p", {norm_k(0): ones_v})
+    ec_w15, d_w15 = _run_cli(["awq-hf", real_awq, "--vs", noproj_parent, "--fail-on-issue", "--json"])
+    assert ec_w15 == 2 and d_w15["verdict"] == "INCOMPLETE_AWQ_PROJECTIONS"
+    noproj_awq = _make_st("r2_noproj_a", {norm_k(0): 1.0 / scale_v, "model.layers.1.mlp.down_proj.qweight": qw, "model.layers.1.mlp.down_proj.qzeros": qz, "model.layers.1.mlp.down_proj.scales": sc}, awq_cfg)
+    ec_w15b, d_w15b = _run_cli(["awq-hf", noproj_awq, "--vs", flt_parent, "--fail-on-issue", "--json"])
+    assert ec_w15b == 2 and d_w15b["verdict"] == "INCOMPLETE_AWQ_PROJECTIONS"
+    gptq_dir = _make_st("r2_gptq", real_awq_sd, {"quantization_config": {"quant_method": "gptq"}})
+    assert _run_cli(["awq-hf", gptq_dir, "--vs", real_awq, "--fail-on-issue", "--json"])[0] == 1
+
+    # W16: single tiny (1e-5) opposite-sign channel -> AWQ_GAUGE_MISMATCH_OR_EDITED exit 2
+    tiny_ref_ln = ones_v.clone()
+    tiny_ref_ln[0] = 1e-5
+    tiny_awq_ln = (1.0 / scale_v).clone()
+    tiny_awq_ln[0] = -1e-5
+    tiny_p = _make_st("r2_tiny_p", {norm_k(0): tiny_ref_ln, **{f"model.layers.0.self_attn.{c}_proj.weight": w_ref for c in "qkv"}})
+    tiny_awq_sd = dict(real_awq_sd)
+    tiny_awq_sd[norm_k(0)] = tiny_awq_ln
+    ec_w16, d_w16 = _run_cli(["awq-hf", _make_st("r2_tiny_a", tiny_awq_sd, awq_cfg), "--vs", tiny_p, "--fail-on-issue", "--json"])
+    assert ec_w16 == 2 and d_w16["verdict"] == "AWQ_GAUGE_MISMATCH_OR_EDITED"
+
+    # C9: 12.5% leading zeros (4096 zeros) followed by 16-value BF16 lattice -> LAUNDERED_4BIT exit 2
+    lat16 = (torch.arange(256 * 128) % 16 + 1).view(256, 128).bfloat16()
+    lat16[:32, :] = 0.0
+    ec_c9, d_c9 = _run_cli(["crystal-hf", _make_st("r2_c9", {"model.layers.0.self_attn.o_proj.weight": lat16}), "--fail-on-laundered", "--json"])
+    assert ec_c9 == 2 and d_c9["verdict"] == "LAUNDERED_4BIT"
+
+    # C10: zero-row AND zero-col floating GGUF both return EMPTY_TENSOR exit 2
+    for tag, dims in (("zr", [16, 0]), ("zc", [0, 16])):
+        gp = tmp_path / f"r2_{tag}.gguf"
+        gp.write_bytes(_make_gguf([("blk.0.attn_output.weight", dims, 0, b"")]))
+        ec_c10, d_c10 = _run_cli(["crystal-hf", str(gp), "--fail-on-laundered", "--json"])
+        assert ec_c10 == 2 and d_c10["verdict"] == "EMPTY_TENSOR"
+
+    # D7: distinct float64 rows (1.0 vs 1.0 + 2^-40) MUST NOT report SHARED_INIT_EXACT_FROZEN_ROWS
+    emb_k = "model.embed_tokens.weight"
+    f64_a = torch.ones((32, 16), dtype=torch.float64)
+    f64_b = torch.full((32, 16), 1.0 + 2.0**-40, dtype=torch.float64)
+    ec_d7, d_d7 = _run_cli(["chronometer-hf", _make_st("r2_f64a", {emb_k: f64_a}), "--vs", _make_st("r2_f64b", {emb_k: f64_b}), "--json"])
+    assert ec_d7 == 0 and d_d7["verdict"] != "SHARED_INIT_EXACT_FROZEN_ROWS" and d_d7["n_exact_bit_identical_rows"] == 0
+
+
+def test_v06_astra_round3_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline regression tests for every Round 3 finding (A15-A16, C11, W17-W20, D8)."""
+    from safetensors.torch import save_file
+    import weight_mri.cli as cli_mod
+
+    g = torch.Generator().manual_seed(608)
+
+    def _make_st(name: str, tensors: dict[str, torch.Tensor], cfg: dict | None = None) -> str:
+        d = tmp_path / name
+        d.mkdir(exist_ok=True)
+        save_file({k: v.clone().contiguous() for k, v in tensors.items()}, str(d / "model.safetensors"))
+        if cfg is not None:
+            (d / "config.json").write_text(json.dumps(cfg))
+        return str(d)
+
+    def _run_cli(args: list[str]) -> tuple[int, dict]:
+        monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+        code = 0
+        try:
+            cli_mod.main()
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+        out = capsys.readouterr().out
+        return code, json.loads(out, parse_constant=lambda _: 1 / 0) if out.strip() else {}
+
+    norm_k = lambda i: f"model.layers.{i}.input_layernorm.weight"
+
+    # A15: 32x128 norms with 4 interior layers omitted from parent (4, 10, 15, 24) -> symmetric MONOLITHIC_IN_SAMPLE exit 0
+    m32 = torch.randn((32, 128), generator=g) + 1.0
+    full32 = _make_st("r3_full32", {norm_k(i): m32[i] for i in range(32)})
+    gap4 = _make_st("r3_gap4", {norm_k(i): m32[i] for i in range(32) if i not in (4, 10, 15, 24)})
+    ec_a15f, d_a15f = _run_cli(["anatomy-hf", full32, "--vs", gap4, "--fail-on-issue", "--json"])
+    ec_a15r, d_a15r = _run_cli(["anatomy-hf", gap4, "--vs", full32, "--fail-on-issue", "--json"])
+    assert ec_a15f == 0 and d_a15f["verdict"] == "MONOLITHIC_IN_SAMPLE"
+    assert ec_a15r == 0 and d_a15r["verdict"] == "MONOLITHIC_IN_SAMPLE"
+
+    # A16: zero-width target norms against nonempty parent norms -> SHAPE_MISMATCH exit 2 symmetrically
+    zw = _make_st("r3_zw", {norm_k(i): torch.empty((0,), dtype=torch.float32) for i in range(20)})
+    ne = _make_st("r3_ne", {norm_k(i): m32[i] for i in range(20)})
+    ec_a16f, d_a16f = _run_cli(["anatomy-hf", zw, "--vs", ne, "--fail-on-issue", "--json"])
+    ec_a16r, d_a16r = _run_cli(["anatomy-hf", ne, "--vs", zw, "--fail-on-issue", "--json"])
+    assert ec_a16f == 2 and d_a16f["verdict"] == "SHAPE_MISMATCH"
+    assert ec_a16r == 2 and d_a16r["verdict"] == "SHAPE_MISMATCH"
+
+    # C11: realistic [256, 4096] BF16 with first 32 rows zero (12.5% = 131,072 zeros!) + 16-value lattice -> LAUNDERED_4BIT exit 2
+    lat_wide = (torch.arange(256 * 4096) % 16 + 1).view(256, 4096).bfloat16()
+    lat_wide[:32, :] = 0.0
+    ec_c11, d_c11 = _run_cli(["crystal-hf", _make_st("r3_c11", {"model.layers.0.self_attn.o_proj.weight": lat_wide}), "--fail-on-laundered", "--json"])
+    assert ec_c11 == 2 and d_c11["verdict"] == "LAUNDERED_4BIT"
+
+    # W17: undoing norm scales MUST affirmatively match & improve drift (identical weights AND correlated-worsening BOTH fail exit 2)
+    awq_cfg = {"quantization_config": {"quant_method": "awq", "bits": 4, "version": "gemm", "group_size": 128}}
+    qw = torch.full((128, 1), 0x11111111, dtype=torch.int32)
+    qz = torch.zeros((1, 1), dtype=torch.int32)
+    sc = torch.ones((1, 8))
+    ones_v = torch.ones(128)
+    scale_v = torch.linspace(1.0, 1.5, 128)
+    real_awq_sd = {norm_k(0): 1.0 / scale_v}
+    for c in "qkv":
+        b = f"model.layers.0.self_attn.{c}_proj."
+        real_awq_sd.update({b + "qweight": qw, b + "qzeros": qz, b + "scales": sc})
+    real_awq = _make_st("r3_real_awq", real_awq_sd, awq_cfg)
+    # W17a: identical Q/K/V weights (W_t == W_r == 1.0) while norm has ratios 1..1.5 -> drift worsens 0% -> 21.19%, r=None -> exit 2
+    ident_p = _make_st("r3_w17a_p", {norm_k(0): ones_v, **{f"model.layers.0.self_attn.{c}_proj.weight": torch.ones((8, 128)) for c in "qkv"}})
+    ec_w17a, d_w17a = _run_cli(["awq-hf", real_awq, "--vs", ident_p, "--fail-on-issue", "--json"])
+    assert ec_w17a == 2 and d_w17a["verdict"] == "AWQ_GAUGE_MISMATCH_OR_EDITED"
+    # W17b: correlated partial scale (s_tilde = 1 + 0.1*(s_hat - 1), r=1.0) -> drift worsens ~2.9% -> ~18.9% -> exit 2
+    w_corr = (1.0 / (1.0 + 0.1 * (scale_v - 1.0))).expand(8, -1)
+    corr_p = _make_st("r3_w17b_p", {norm_k(0): ones_v, **{f"model.layers.0.self_attn.{c}_proj.weight": w_corr for c in "qkv"}})
+    ec_w17b, d_w17b = _run_cli(["awq-hf", real_awq, "--vs", corr_p, "--fail-on-issue", "--json"])
+    assert ec_w17b == 2 and d_w17b["verdict"] == "AWQ_GAUGE_MISMATCH_OR_EDITED"
+
+    # W18: floating-point packed qweight/qzeros rejected in BOTH rival awq_vs_awq AND awq_vs_float (exit 1)
+    bad_awq_sd = {norm_k(0): 1.0 / scale_v}
+    for c in "qkv":
+        b = f"model.layers.0.self_attn.{c}_proj."
+        bad_awq_sd.update({b + "qweight": qw.float(), b + "qzeros": qz.float(), b + "scales": sc})
+    bad_awq = _make_st("r3_bad_awq", bad_awq_sd, awq_cfg)
+    assert _run_cli(["awq-hf", bad_awq, "--vs", real_awq, "--fail-on-issue", "--json"])[0] == 1
+    assert _run_cli(["awq-hf", bad_awq, "--vs", ident_p, "--fail-on-issue", "--json"])[0] == 1
+
+    # W19: GPTQ with disjoint layers OR empty --layers AND MLX affine rejected UP FRONT with exit 1 (never INSUFFICIENT_LAYERS exit 0)
+    gptq_disjoint = _make_st("r3_gptq_disj", {norm_k(5): ones_v, "model.layers.5.self_attn.q_proj.qweight": qw, "model.layers.5.self_attn.q_proj.qzeros": qz, "model.layers.5.self_attn.q_proj.scales": sc}, {"quantization_config": {"quant_method": "gptq"}})
+    assert _run_cli(["awq-hf", gptq_disjoint, "--vs", real_awq, "--json"])[0] == 1
+    gptq_same = _make_st("r3_gptq_same", real_awq_sd, {"quantization_config": {"quant_method": "gptq"}})
+    assert _run_cli(["awq-hf", gptq_same, "--vs", real_awq, "--layers", "99", "--json"])[0] == 1
+    mlx_dir = _make_st("r3_mlx", {norm_k(0): ones_v, "model.layers.0.self_attn.q_proj.weight": torch.zeros((8, 16), dtype=torch.int32), "model.layers.0.self_attn.q_proj.scales": torch.ones((8, 2)), "model.layers.0.self_attn.q_proj.biases": torch.zeros((8, 2))})
+    assert _run_cli(["awq-hf", real_awq, "--vs", mlx_dir, "--json"])[0] == 1
+
+    # W20: single zeroed norm channel in awq_vs_float -> AWQ_GAUGE_MISMATCH_OR_EDITED exit 2; rival 1e-5 vs 0.0 -> DIVERGENT_CALIBRATION_SCALES
+    w_ref = (1.0 / scale_v).expand(8, -1)
+    flt_parent = _make_st("r3_flt_p", {norm_k(0): ones_v, **{f"model.layers.0.self_attn.{c}_proj.weight": w_ref for c in "qkv"}})
+    z1_ln = (1.0 / scale_v).clone()
+    z1_ln[0] = 0.0
+    z1_awq = _make_st("r3_z1_awq", {**real_awq_sd, norm_k(0): z1_ln}, awq_cfg)
+    ec_w20a, d_w20a = _run_cli(["awq-hf", z1_awq, "--vs", flt_parent, "--fail-on-issue", "--json"])
+    assert ec_w20a == 2 and d_w20a["verdict"] == "AWQ_GAUGE_MISMATCH_OR_EDITED"
+    tiny_ln = (1.0 / scale_v).clone()
+    tiny_ln[0] = 1e-5
+    tiny_awq = _make_st("r3_tiny_awq", {**real_awq_sd, norm_k(0): tiny_ln}, awq_cfg)
+    ec_w20b, d_w20b = _run_cli(["awq-hf", tiny_awq, "--vs", z1_awq, "--json"])
+    assert ec_w20b == 0 and d_w20b["verdict"] == "DIVERGENT_CALIBRATION_SCALES"
+
+    # D8: numerically identical F32 vs F64 rows MUST NOT report SHARED_INIT_EXACT_FROZEN_ROWS or bit-identical rows
+    emb_k = "model.embed_tokens.weight"
+    f32_e = _make_st("r3_f32", {emb_k: torch.ones((32, 16), dtype=torch.float32)})
+    f64_e = _make_st("r3_f64", {emb_k: torch.ones((32, 16), dtype=torch.float64)})
+    ec_d8, d_d8 = _run_cli(["chronometer-hf", f32_e, "--vs", f64_e, "--json"])
+    assert ec_d8 == 0 and d_d8["verdict"] != "SHARED_INIT_EXACT_FROZEN_ROWS" and d_d8["n_exact_bit_identical_rows"] == 0
+    assert d_d8["coverage"]["target_dtype"] == "F32" and d_d8["coverage"]["parent_dtype"] == "F64"
+
+
+def test_v06_astra_round4_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline regression tests for every Round 4 finding (A17, W21, W22, D9, group_size=0, F64 1e-50 norms)."""
+    from pathlib import Path
+    from safetensors.torch import save_file
+    import weight_mri.cli as cli_mod
+    import weight_mri.remote as remote_mod
+
+    g = torch.Generator().manual_seed(608)
+
+    def _make_st(name: str, tensors: dict[str, torch.Tensor], cfg: dict | None = None) -> str:
+        d = tmp_path / name
+        d.mkdir(exist_ok=True)
+        save_file({k: v.clone().contiguous() for k, v in tensors.items()}, str(d / "model.safetensors"))
+        if cfg is not None:
+            (d / "config.json").write_text(json.dumps(cfg))
+        return str(d)
+
+    def _run_cli(args: list[str]) -> tuple[int, dict]:
+        monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+        code = 0
+        try:
+            cli_mod.main()
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+        out = capsys.readouterr().out
+        return code, json.loads(out, parse_constant=lambda _: 1 / 0) if out.strip() else {}
+
+    norm_k = lambda i: f"model.layers.{i}.input_layernorm.weight"
+
+    # A17: 3 consecutive missing interior parent norms AND missing terminal parent norm -> symmetric MONOLITHIC_IN_SAMPLE exit 0;
+    # genuine depth upscaling (24L from 20L) still catches DEPTH_UPSCALED_OR_FRANKENMERGE exit 2.
+    m32 = torch.randn((32, 128), generator=g) + 1.0
+    full32 = _make_st("r4_full32", {norm_k(i): m32[i] for i in range(32)})
+    gap3_consec = _make_st("r4_gap3c", {norm_k(i): m32[i] for i in range(32) if i not in (10, 11, 12)})
+    ec_a17a_f, d_a17a_f = _run_cli(["anatomy-hf", full32, "--vs", gap3_consec, "--fail-on-issue", "--json"])
+    ec_a17a_r, d_a17a_r = _run_cli(["anatomy-hf", gap3_consec, "--vs", full32, "--fail-on-issue", "--json"])
+    assert ec_a17a_f == 0 and d_a17a_f["verdict"] == "MONOLITHIC_IN_SAMPLE"
+    assert ec_a17a_r == 0 and d_a17a_r["verdict"] == "MONOLITHIC_IN_SAMPLE"
+
+    full20 = _make_st("r4_full20", {norm_k(i): m32[i] for i in range(20)})
+    miss_last = _make_st("r4_misslast", {norm_k(i): m32[i] for i in range(19)})
+    ec_a17b_f, d_a17b_f = _run_cli(["anatomy-hf", full20, "--vs", miss_last, "--fail-on-issue", "--json"])
+    ec_a17b_r, d_a17b_r = _run_cli(["anatomy-hf", miss_last, "--vs", full20, "--fail-on-issue", "--json"])
+    assert ec_a17b_f == 0 and d_a17b_f["verdict"] == "MONOLITHIC_IN_SAMPLE"
+    assert ec_a17b_r == 0 and d_a17b_r["verdict"] == "MONOLITHIC_IN_SAMPLE"
+
+    up24 = _make_st("r4_up24", {norm_k(i): m32[i] if i < 16 else m32[i - 4] for i in range(24)})
+    ec_a17c, d_a17c = _run_cli(["anatomy-hf", up24, "--vs", full20, "--fail-on-issue", "--json"])
+    assert ec_a17c == 2 and d_a17c["verdict"] == "DEPTH_UPSCALED_OR_FRANKENMERGE"
+
+    # W21: 2 valid scaled layers + 1 constant non-identity layer (s_hat=1.25 everywhere, W_t==W_r, drift 0%->20%) -> exit 2
+    awq_cfg = {"quantization_config": {"quant_method": "awq", "bits": 4, "version": "gemm", "group_size": 128}}
+    qw = torch.full((128, 1), 0x11111111, dtype=torch.int32)
+    qz = torch.zeros((1, 1), dtype=torch.int32)
+    sc = torch.ones((1, 8))
+    ones_v = torch.ones(128)
+    scale_v = torch.linspace(1.0, 1.5, 128)
+    w_ref = (1.0 / scale_v).expand(8, -1)
+
+    def _awq_layer(L: int, ln: torch.Tensor) -> dict[str, torch.Tensor]:
+        d_l = {norm_k(L): ln}
+        for c in "qkv":
+            b = f"model.layers.{L}.self_attn.{c}_proj."
+            d_l.update({b + "qweight": qw, b + "qzeros": qz, b + "scales": sc})
+        return d_l
+
+    def _flt_layer(L: int, ln: torch.Tensor, w: torch.Tensor) -> dict[str, torch.Tensor]:
+        return {norm_k(L): ln, **{f"model.layers.{L}.self_attn.{c}_proj.weight": w for c in "qkv"}}
+
+    w21_awq = _make_st("r4_w21_a", {**_awq_layer(0, 1.0 / scale_v), **_awq_layer(1, 1.0 / scale_v), **_awq_layer(2, ones_v / 1.25)}, awq_cfg)
+    w21_flt = _make_st("r4_w21_f", {**_flt_layer(0, ones_v, w_ref), **_flt_layer(1, ones_v, w_ref), **_flt_layer(2, ones_v, torch.ones_like(w_ref))})
+    ec_w21, d_w21 = _run_cli(["awq-hf", w21_awq, "--vs", w21_flt, "--fail-on-issue", "--json"])
+    assert ec_w21 == 2 and d_w21["verdict"] == "AWQ_GAUGE_MISMATCH_OR_EDITED"
+
+    # W22a: removing any one of Q's qweight, qzeros, or scales while retaining valid K/V -> rejected exit 1 in rival mode
+    real_awq_sd = _awq_layer(0, 1.0 / scale_v)
+    real_awq = _make_st("r4_real_awq", real_awq_sd, awq_cfg)
+    for drop_suffix in ("qweight", "qzeros", "scales"):
+        part_sd = {k: v for k, v in real_awq_sd.items() if k != f"model.layers.0.self_attn.q_proj.{drop_suffix}"}
+        part_dir = _make_st(f"r4_w22_drop_{drop_suffix}", part_sd, awq_cfg)
+        assert _run_cli(["awq-hf", part_dir, "--vs", real_awq, "--fail-on-issue", "--json"])[0] == 1
+
+    # Explicit invalid group_size=0 (and -128) rejected with exit 1 (never silently falls back to 128)
+    for bad_gs in (0, -128):
+        bad_gs_dir = _make_st(f"r4_badgs_{bad_gs}", real_awq_sd, {"quantization_config": {"quant_method": "awq", "bits": 4, "version": "gemm", "group_size": bad_gs}})
+        assert _run_cli(["awq-hf", bad_gs_dir, "--vs", real_awq, "--json"])[0] == 1
+
+    # F64 1e-50 norm value vs 0.0 (and vs -1e-50) MUST NOT underflow to 0.0 in float32!
+    f64_parent_ln = torch.ones(128, dtype=torch.float64)
+    f64_parent_ln[0] = 1e-50
+    f64_awq_ln = (1.0 / scale_v).double()
+    f64_awq_ln[0] = 0.0
+    f64_awq_neg = (1.0 / scale_v).double()
+    f64_awq_neg[0] = -1e-50
+    f64_flt = _make_st("r4_f64_flt", _flt_layer(0, f64_parent_ln, w_ref))
+    f64_awq_z = _make_st("r4_f64_awq_z", _awq_layer(0, f64_awq_ln), awq_cfg)
+    f64_awq_p = _make_st("r4_f64_awq_p", _awq_layer(0, f64_parent_ln / scale_v.double()), awq_cfg)
+    f64_awq_n = _make_st("r4_f64_awq_n", _awq_layer(0, f64_awq_neg), awq_cfg)
+    assert _run_cli(["awq-hf", f64_awq_z, "--vs", f64_flt, "--fail-on-issue", "--json"])[0] == 2
+    assert _run_cli(["awq-hf", f64_awq_n, "--vs", f64_flt, "--fail-on-issue", "--json"])[0] == 2
+    assert _run_cli(["awq-hf", f64_awq_p, "--vs", f64_awq_z, "--json"])[1]["verdict"] == "DIVERGENT_CALIBRATION_SCALES"
+    assert _run_cli(["awq-hf", f64_awq_p, "--vs", f64_awq_n, "--json"])[1]["verdict"] == "DIVERGENT_CALIBRATION_SCALES"
+
+    # W22b (mocked remote HTTP): alternate-prefix F32 packed triplet on sampled layer rejected with exit 1!
+    alt_bad_sd = {
+        norm_k(0): 1.0 / scale_v,
+        "model.layers.0.self_attn.k_proj.qweight": qw,
+        "model.layers.0.self_attn.k_proj.qzeros": qz,
+        "model.layers.0.self_attn.k_proj.scales": sc,
+        "model.layers.0.self_attn.v_proj.qweight": qw,
+        "model.layers.0.self_attn.v_proj.qzeros": qz,
+        "model.layers.0.self_attn.v_proj.scales": sc,
+        # Alternate prefix (missing 'model.') with malformed F32 qweight/qzeros!
+        "layers.0.self_attn.q_proj.qweight": qw.float(),
+        "layers.0.self_attn.q_proj.qzeros": qz.float(),
+        "layers.0.self_attn.q_proj.scales": sc,
+    }
+    alt_bad_p = Path(_make_st("r4_alt_bad_src", alt_bad_sd, awq_cfg)) / "model.safetensors"
+    alt_bad_bytes = alt_bad_p.read_bytes()
+    hdr_len = struct.unpack("<Q", alt_bad_bytes[:8])[0]
+    alt_hdr = json.loads(alt_bad_bytes[8 : 8 + hdr_len])
+    alt_wmap = {k: "model.safetensors" for k in alt_hdr if k != "__metadata__"}
+
+    # D9: MLX U32 quantized embeddings with DIFFERENT packed integers & compensating scales/biases that decode identically
+    # MUST NOT report SHARED_INIT_EXACT_FROZEN_ROWS or bit-identical rows (locally AND via mocked HTTP)!
+    emb_k = "model.embed_tokens.weight"
+    mlx_cfg = {"quantization": {"bits": 4, "group_size": 32}}
+    # Pack 1: all nibbles = 1 (0x11111111), scale = 2.0, bias = 0.0 -> decoded = 2.0 everywhere
+    # Pack 2: all nibbles = 2 (0x22222222), scale = 1.0, bias = 0.0 -> decoded = 2.0 everywhere (DIFFERENT U32 bits!)
+    mlx_sd_a = {
+        emb_k: torch.full((32, 4), 0x11111111, dtype=torch.uint32),
+        "model.embed_tokens.scales": torch.full((32, 1), 2.0, dtype=torch.float32),
+        "model.embed_tokens.biases": torch.zeros((32, 1), dtype=torch.float32),
+    }
+    mlx_sd_b = {
+        emb_k: torch.full((32, 4), 0x22222222, dtype=torch.uint32),
+        "model.embed_tokens.scales": torch.full((32, 1), 1.0, dtype=torch.float32),
+        "model.embed_tokens.biases": torch.zeros((32, 1), dtype=torch.float32),
+    }
+    mlx_a_dir = _make_st("r4_mlx_a", mlx_sd_a, mlx_cfg)
+    mlx_b_dir = _make_st("r4_mlx_b", mlx_sd_b, mlx_cfg)
+    ec_d9_loc, d_d9_loc = _run_cli(["chronometer-hf", mlx_a_dir, "--vs", mlx_b_dir, "--json"])
+    assert ec_d9_loc == 0 and d_d9_loc["verdict"] != "SHARED_INIT_EXACT_FROZEN_ROWS" and d_d9_loc["n_exact_bit_identical_rows"] == 0
+
+    # Mocked remote HTTP verification for BOTH W22b and D9!
+    mlx_a_bytes = (Path(mlx_a_dir) / "model.safetensors").read_bytes()
+    mlx_b_bytes = (Path(mlx_b_dir) / "model.safetensors").read_bytes()
+    remote_blobs = {
+        "org/alt-bad-awq": (alt_bad_bytes, awq_cfg, alt_wmap),
+        "org/mlx-a": (mlx_a_bytes, mlx_cfg, {k: "model.safetensors" for k in mlx_sd_a}),
+        "org/mlx-b": (mlx_b_bytes, mlx_cfg, {k: "model.safetensors" for k in mlx_sd_b}),
+    }
+
+    def _fake_open_hf(repo_id: str, revision: str = "main", prefix: str = ""):
+        blob, cfg, wmap = remote_blobs[repo_id]
+        return remote_mod.RemoteSafetensorsIndex(
+            repo_id=repo_id,
+            revision=revision,
+            prefix=prefix,
+            resolved_commit="a" * 40,
+            is_sharded=False,
+            weight_map=dict(wmap),
+            config=dict(cfg),
+        )
+
+    def _fake_range_with_commit(url: str, start: int, end: int, timeout: int = 120):
+        for rid, (blob, _, _) in remote_blobs.items():
+            if rid in url:
+                return blob[start : end + 1], "a" * 40
+        raise FileNotFoundError(url)
+
+    monkeypatch.setattr(remote_mod, "open_hf_safetensors", _fake_open_hf)
+    monkeypatch.setattr(remote_mod, "_http_range_with_commit", _fake_range_with_commit)
+    import weight_mri.archaeology as arch_mod
+    monkeypatch.setattr(arch_mod, "open_hf_safetensors", _fake_open_hf)
+
+    assert _run_cli(["awq-hf", "org/alt-bad-awq", "--vs", real_awq, "--fail-on-issue", "--json"])[0] == 1
+    ec_d9_rem, d_d9_rem = _run_cli(["chronometer-hf", "org/mlx-a", "--vs", "org/mlx-b", "--json"])
+    assert ec_d9_rem == 0 and d_d9_rem["verdict"] != "SHARED_INIT_EXACT_FROZEN_ROWS" and d_d9_rem["n_exact_bit_identical_rows"] == 0
+
+
+def test_v06_astra_round5_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline regression tests for every Round 5 finding (A18, W23, W24, D10, W25, W26)."""
+    from pathlib import Path
+    from safetensors.torch import save_file
+    import weight_mri.archaeology as arch_mod
+    import weight_mri.cli as cli_mod
+    import weight_mri.remote as remote_mod
+
+    def _make_st(name: str, tensors: dict[str, torch.Tensor], cfg: dict | None = None) -> str:
+        d = tmp_path / name
+        d.mkdir(exist_ok=True)
+        save_file({k: v.clone().contiguous() for k, v in tensors.items()}, str(d / "model.safetensors"))
+        if cfg is not None:
+            (d / "config.json").write_text(json.dumps(cfg))
+        return str(d)
+
+    def _run_cli(args: list[str]) -> tuple[int, dict]:
+        monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+        code = 0
+        try:
+            cli_mod.main()
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+        out = capsys.readouterr().out
+        return code, json.loads(out, parse_constant=lambda _: 1 / 0) if out.strip() else {}
+
+    nk = lambda i: f"model.layers.{i}.input_layernorm.weight"
+
+    # A18: smoothly varying 32L norms missing interior layers 10, 11, 12 MUST NOT treat L9->L13 as an adjacent seam!
+    t_idx = torch.arange(32).view(-1, 1).float()
+    freq = torch.linspace(0.35, 0.65, 64)
+    m_smooth = 1.0 + 0.1 * torch.cat([(t_idx * freq).cos(), (t_idx * freq).sin()], dim=1)
+    full_s = _make_st("r5_smooth_full", {nk(i): m_smooth[i] for i in range(32)})
+    gap_s = _make_st("r5_smooth_gap", {nk(i): m_smooth[i] for i in range(32) if i not in (10, 11, 12)})
+    ec_a18_f, d_a18_f = _run_cli(["anatomy-hf", full_s, "--vs", gap_s, "--fail-on-issue", "--json"])
+    ec_a18_r, d_a18_r = _run_cli(["anatomy-hf", gap_s, "--vs", full_s, "--fail-on-issue", "--json"])
+    assert ec_a18_f == 0 and d_a18_f["verdict"] == "MONOLITHIC_IN_SAMPLE" and d_a18_f["sharp_interior_seams"] == []
+    assert ec_a18_r == 0 and d_a18_r["verdict"] == "MONOLITHIC_IN_SAMPLE" and d_a18_r["sharp_interior_seams"] == []
+
+    # Shared AWQ fixtures for W23, W24, W25, W26
+    awq_cfg = {"quantization_config": {"quant_method": "awq", "bits": 4, "version": "gemm", "group_size": 128}}
+    qw = torch.full((128, 1), 0x11111111, dtype=torch.int32)
+    qz = torch.zeros((1, 1), dtype=torch.int32)
+    sc = torch.ones((1, 8))
+    ones_v = torch.ones(128)
+    scale_v = torch.linspace(1.0, 1.5, 128)
+    w_ref = (1.0 / scale_v).expand(8, -1)
+
+    def _awq_layer(L: int, ln: torch.Tensor) -> dict[str, torch.Tensor]:
+        d_l = {nk(L): ln}
+        for c in "qkv":
+            b = f"model.layers.{L}.self_attn.{c}_proj."
+            d_l.update({b + "qweight": qw, b + "qzeros": qz, b + "scales": sc})
+        return d_l
+
+    def _flt_layer(L: int, ln: torch.Tensor, w: torch.Tensor) -> dict[str, torch.Tensor]:
+        return {nk(L): ln, **{f"model.layers.{L}.self_attn.{c}_proj.weight": w for c in "qkv"}}
+
+    good_awq = _make_st("r5_good_awq", _awq_layer(0, 1.0 / scale_v), awq_cfg)
+    ref_flt = _make_st("r5_ref_flt", _flt_layer(0, ones_v, w_ref))
+
+    # W26: explicit JSON null for bits / group_size / version MUST be rejected (exit 1)
+    for bad_field in ("bits", "group_size", "version"):
+        null_cfg = {"quantization_config": {**awq_cfg["quantization_config"], bad_field: None}}
+        null_dir = _make_st(f"r5_null_{bad_field}", _awq_layer(0, 1.0 / scale_v), null_cfg)
+        assert _run_cli(["awq-hf", null_dir, "--vs", good_awq, "--json"])[0] == 1
+
+    # W25: 2 verified varying layers + 1 near-constant (1.25 +- 5e-5) layer achieving ~5000x reduction -> AWQ_GAUGE_VERIFIED exit 0
+    jitter = torch.linspace(-5e-5, 5e-5, 128)
+    s2 = 1.25 + jitter
+    w25_awq = _make_st("r5_w25_a", {**_awq_layer(0, 1.0 / scale_v), **_awq_layer(1, 1.0 / scale_v), **_awq_layer(2, 1.0 / s2)}, awq_cfg)
+    w25_flt = _make_st("r5_w25_f", {**_flt_layer(0, ones_v, w_ref), **_flt_layer(1, ones_v, w_ref), **_flt_layer(2, ones_v, (1.0 / (1.25 - jitter)).expand(8, -1))})
+    ec_w25, d_w25 = _run_cli(["awq-hf", w25_awq, "--vs", w25_flt, "--fail-on-issue", "--json"])
+    assert ec_w25 == 0 and d_w25["verdict"] == "AWQ_GAUGE_VERIFIED"
+
+    # W24 (local): zeroed packed Q projection shadowed by a matching float .weight MUST STILL unpack Q and fail exit 2!
+    badq_sd = {**_awq_layer(0, 1.0 / scale_v), "model.layers.0.self_attn.q_proj.qweight": torch.zeros((128, 1), dtype=torch.int32)}
+    shadow_sd = {**badq_sd, "model.layers.0.self_attn.q_proj.weight": torch.ones((8, 128))}
+    shadow_loc = _make_st("r5_shadow_loc", shadow_sd, awq_cfg)
+    ec_w24_loc, d_w24_loc = _run_cli(["awq-hf", shadow_loc, "--vs", ref_flt, "--fail-on-issue", "--json"])
+    assert ec_w24_loc == 2 and d_w24_loc["verdict"] == "AWQ_GAUGE_MISMATCH_OR_EDITED"
+
+    # W23 (local + mocked remote): multimodal suffix wrapper (model.language_model.layers.*) with F32 qweight OR int32 scales -> exit 1!
+    wrap_f32_sd = {
+        nk(0): 1.0 / scale_v,
+        "layers.0.self_attn.k_proj.qweight": qw,
+        "layers.0.self_attn.k_proj.qzeros": qz,
+        "layers.0.self_attn.k_proj.scales": sc,
+        "layers.0.self_attn.v_proj.qweight": qw,
+        "layers.0.self_attn.v_proj.qzeros": qz,
+        "layers.0.self_attn.v_proj.scales": sc,
+        "model.language_model.layers.0.self_attn.q_proj.qweight": qw.float(),
+        "model.language_model.layers.0.self_attn.q_proj.qzeros": qz.float(),
+        "model.language_model.layers.0.self_attn.q_proj.scales": sc,
+    }
+    wrap_intsc_sd = {
+        **wrap_f32_sd,
+        "model.language_model.layers.0.self_attn.q_proj.qweight": qw,
+        "model.language_model.layers.0.self_attn.q_proj.qzeros": qz,
+        "model.language_model.layers.0.self_attn.q_proj.scales": sc.int(),
+    }
+    wrap_f32_loc = _make_st("r5_wrap_f32", wrap_f32_sd, awq_cfg)
+    wrap_intsc_loc = _make_st("r5_wrap_intsc", wrap_intsc_sd, awq_cfg)
+    assert _run_cli(["awq-hf", wrap_f32_loc, "--vs", good_awq, "--json"])[0] == 1
+    assert _run_cli(["awq-hf", wrap_intsc_loc, "--vs", good_awq, "--json"])[0] == 1
+    assert _run_cli(["awq-hf", wrap_intsc_loc, "--vs", ref_flt, "--json"])[0] == 1
+
+    # D10: tiny-scale numerically identical MLX embeddings (2e-9 vs 1e-9) MUST NOT report SHARED_INIT_SCALAR_DECAY_CONFIRMED!
+    emb_k = "model.embed_tokens.weight"
+    mlx_cfg = {"quantization": {"bits": 4, "group_size": 32}}
+    tiny_mlx_a = _make_st("r5_d10_a", {
+        emb_k: torch.full((32, 4), 0x11111111, dtype=torch.uint32),
+        "model.embed_tokens.scales": torch.full((32, 1), 2e-9, dtype=torch.float32),
+        "model.embed_tokens.biases": torch.zeros((32, 1), dtype=torch.float32),
+    }, mlx_cfg)
+    tiny_mlx_b = _make_st("r5_d10_b", {
+        emb_k: torch.full((32, 4), 0x22222222, dtype=torch.uint32),
+        "model.embed_tokens.scales": torch.full((32, 1), 1e-9, dtype=torch.float32),
+        "model.embed_tokens.biases": torch.zeros((32, 1), dtype=torch.float32),
+    }, mlx_cfg)
+    ec_d10, d_d10 = _run_cli(["chronometer-hf", tiny_mlx_a, "--vs", tiny_mlx_b, "--json"])
+    assert ec_d10 == 0 and d_d10["verdict"] == "SHARED_INIT_SCALAR_SCALED" and d_d10["g_fit"] == 1.0 and d_d10["decay_integral"] is None
+
+    # Mocked remote HTTP verification for W23 (both F32 & int scales) AND W24 (packed shadowing)!
+    remote_blobs: dict[str, tuple[bytes, dict, dict[str, str]]] = {}
+    for rid, local_dir, cfg in (
+        ("org/r5-wrap-f32", wrap_f32_loc, awq_cfg),
+        ("org/r5-wrap-intsc", wrap_intsc_loc, awq_cfg),
+        ("org/r5-shadow", shadow_loc, awq_cfg),
+    ):
+        blob = (Path(local_dir) / "model.safetensors").read_bytes()
+        hlen = struct.unpack("<Q", blob[:8])[0]
+        hdr = json.loads(blob[8 : 8 + hlen])
+        wmap = {k: "model.safetensors" for k in hdr if k != "__metadata__"}
+        remote_blobs[rid] = (blob, cfg, wmap)
+
+    def _fake_open_hf(repo_id: str, revision: str = "main", prefix: str = ""):
+        blob, cfg, wmap = remote_blobs[repo_id]
+        return remote_mod.RemoteSafetensorsIndex(
+            repo_id=repo_id,
+            revision=revision,
+            prefix=prefix,
+            resolved_commit="c" * 40,
+            is_sharded=False,
+            weight_map=dict(wmap),
+            config=dict(cfg),
+        )
+
+    def _fake_range_with_commit(url: str, start: int, end: int, timeout: int = 120):
+        for rid, (blob, _, _) in remote_blobs.items():
+            if rid in url:
+                return blob[start : end + 1], "c" * 40
+        raise FileNotFoundError(url)
+
+    monkeypatch.setattr(remote_mod, "open_hf_safetensors", _fake_open_hf)
+    monkeypatch.setattr(remote_mod, "_http_range_with_commit", _fake_range_with_commit)
+    monkeypatch.setattr(arch_mod, "open_hf_safetensors", _fake_open_hf)
+
+    assert _run_cli(["awq-hf", "org/r5-wrap-f32", "--vs", good_awq, "--json"])[0] == 1
+    assert _run_cli(["awq-hf", "org/r5-wrap-intsc", "--vs", good_awq, "--json"])[0] == 1
+    assert _run_cli(["awq-hf", "org/r5-wrap-intsc", "--vs", ref_flt, "--json"])[0] == 1
+    ec_w24_rem, d_w24_rem = _run_cli(["awq-hf", "org/r5-shadow", "--vs", ref_flt, "--fail-on-issue", "--json"])
+    assert ec_w24_rem == 2 and d_w24_rem["verdict"] == "AWQ_GAUGE_MISMATCH_OR_EDITED"
+
+
+def test_v06_astra_round6_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline regression tests for both Round 6 blockers (W24 wrapped alias shadowing & A18 physical-index anatomy)."""
+    from pathlib import Path
+    from safetensors.torch import save_file
+    import weight_mri.archaeology as arch_mod
+    import weight_mri.cli as cli_mod
+    import weight_mri.remote as remote_mod
+
+    def _make_st(name: str, tensors: dict[str, torch.Tensor], cfg: dict | None = None) -> str:
+        d = tmp_path / name
+        d.mkdir(exist_ok=True)
+        save_file({k: v.clone().contiguous() for k, v in tensors.items()}, str(d / "model.safetensors"))
+        if cfg is not None:
+            (d / "config.json").write_text(json.dumps(cfg))
+        return str(d)
+
+    def _run_cli(args: list[str], *, expect_json: bool = True) -> tuple[int, dict | str]:
+        monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+        code = 0
+        try:
+            cli_mod.main()
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+        out = capsys.readouterr().out
+        if not expect_json:
+            return code, out
+        return code, json.loads(out, parse_constant=lambda _: 1 / 0) if out.strip() else {}
+
+    nk = lambda i: f"model.layers.{i}.input_layernorm.weight"
+    wrap = lambda k: k.replace("model.layers", "model.language_model.layers")
+
+    # --- W24: wrapped decoy float weights AND reverse-wrapped norm/KV with canonical packed Q (local + mocked remote) ---
+    awq_cfg = {"quantization_config": {"quant_method": "awq", "bits": 4, "version": "gemm", "group_size": 128}}
+    qw = torch.full((128, 1), 0x11111111, dtype=torch.int32)
+    qz = torch.zeros((1, 1), dtype=torch.int32)
+    sc = torch.ones((1, 8))
+    ones_v = torch.ones(128)
+    scale_v = torch.linspace(1.0, 1.5, 128)
+    w_ref = (1.0 / scale_v).expand(8, -1)
+
+    base_packed = {nk(0): 1.0 / scale_v}
+    for c in "qkv":
+        b = f"model.layers.0.self_attn.{c}_proj."
+        base_packed.update({b + "qweight": qw, b + "qzeros": qz, b + "scales": sc})
+    ref_flt = _make_st("r6_ref_flt", {nk(0): ones_v, **{f"model.layers.0.self_attn.{c}_proj.weight": w_ref for c in "qkv"}})
+
+    q_base = "model.layers.0.self_attn.q_proj."
+    wrap_shadow_sd = {
+        **base_packed,
+        q_base + "qweight": torch.zeros((128, 1), dtype=torch.int32),
+        wrap(q_base) + "weight": torch.ones((7, 128)),  # misshaped wrapped decoy!
+    }
+    rev_wrap_sd = {
+        **(
+            {wrap(k) if "q_proj" not in k else k: v for k, v in base_packed.items()}
+        ),
+        q_base + "qweight": torch.zeros((128, 1), dtype=torch.int32),
+        wrap(q_base) + "weight": torch.ones((8, 128)),
+    }
+    wrap_shadow_loc = _make_st("r6_wrap_shadow", wrap_shadow_sd, awq_cfg)
+    rev_wrap_loc = _make_st("r6_rev_wrap", rev_wrap_sd, awq_cfg)
+
+    # Local shape, loader, and bidirectional CLI verification
+    s_ws = arch_mod._ArchSource(wrap_shadow_loc)
+    assert s_ws.get_shape(q_base + "weight") == [8, 128]
+    assert s_ws.load_tensors([q_base + "weight"])[0][q_base + "weight"].sum().item() == 0.0
+    s_rw = arch_mod._ArchSource(rev_wrap_loc)
+    assert s_rw.get_shape(wrap(q_base) + "weight") == [8, 128]
+    assert s_rw.load_tensors([wrap(q_base) + "weight"])[0][wrap(q_base) + "weight"].sum().item() == 0.0
+
+    for dpath in (wrap_shadow_loc, rev_wrap_loc):
+        ec1, d1 = _run_cli(["awq-hf", dpath, "--vs", ref_flt, "--fail-on-issue", "--json"])
+        ec2, d2 = _run_cli(["awq-hf", ref_flt, "--vs", dpath, "--fail-on-issue", "--json"])
+        assert ec1 == 2 and d1["verdict"] == "AWQ_GAUGE_MISMATCH_OR_EDITED"
+        assert ec2 == 2 and d2["verdict"] == "AWQ_GAUGE_MISMATCH_OR_EDITED"
+
+    # --- A18: periodic hybrids with missing interior layer, sparse even-only norms, and true physical offsets ---
+    g = torch.Generator().manual_seed(649)
+    for period, n_layers, omit in ((4, 14, 6), (3, 11, 4), (2, 8, 2)):
+        phases = torch.randn((period, 128), generator=g)
+        mat = 1.0 + 0.1 * phases[torch.arange(n_layers) % period] + 0.001 * torch.randn((n_layers, 128), generator=g)
+        gap_dir = _make_st(f"r6_p{period}_gap", {nk(i): mat[i] for i in range(n_layers) if i != omit})
+        ec_p, d_p = _run_cli(["anatomy-hf", gap_dir, "--fail-on-issue", "--json"])
+        assert ec_p == 0 and d_p["verdict"] == "HETEROGENEOUS_HYBRID_SKIPPED" and d_p["cloned_bands"] == []
+
+    # Sparse even-only checkpoint (zero consecutive pairs!) -> no fictitious bands, median_adj_centered_cos=None, terminal ok
+    p_sp = 1.0 + 0.1 * torch.randn((32, 128), generator=g)
+    for dst, src_i in ((12, 2), (14, 4), (16, 6), (18, 8)):
+        p_sp[dst] = p_sp[src_i]
+    even_dir = _make_st("r6_even_only", {nk(i): p_sp[i] for i in range(0, 32, 2)})
+    ec_ev, d_ev = _run_cli(["anatomy-hf", even_dir, "--fail-on-issue", "--json"])
+    assert ec_ev == 0 and d_ev["verdict"] == "MONOLITHIC_IN_SAMPLE"
+    assert d_ev["cloned_bands"] == [] and d_ev["median_adj_centered_cos"] is None
+    assert d_ev["coverage"]["heterogeneous_layer_types_suspected"] is False
+    ec_ev_term, out_ev_term = _run_cli(["anatomy-hf", even_dir], expect_json=False)
+    assert ec_ev_term == 0 and "n/a" in out_ev_term
+
+    # Genuine contiguous cloned band [10..15] == [20..25] with missing L2 elsewhere -> true physical offset=10 (not 9!)
+    p_phys = 1.0 + 0.1 * torch.randn((28, 128), generator=g)
+    p_phys[20:26] = p_phys[10:16]
+    phys_dir = _make_st("r6_phys_off", {nk(i): p_phys[i] for i in range(28) if i != 2})
+    ec_po, d_po = _run_cli(["anatomy-hf", phys_dir, "--fail-on-issue", "--json"])
+    assert ec_po == 2 and d_po["verdict"] == "DEPTH_UPSCALED_OR_FRANKENMERGE"
+    assert d_po["cloned_bands"][0]["offset"] == 10 and d_po["cloned_bands"][0]["start_a"] == 10 and d_po["cloned_bands"][0]["start_b"] == 20
+
+    # Mocked remote HTTP verification for W24 reverse-wrapped decoy and A18 periodic hybrid with gap!
+    remote_blobs: dict[str, tuple[bytes, dict, dict[str, str]]] = {}
+    for rid, local_dir, cfg in (
+        ("org/r6-wrap-shadow", wrap_shadow_loc, awq_cfg),
+        ("org/r6-rev-wrap", rev_wrap_loc, awq_cfg),
+        ("org/r6-p4-gap", str(tmp_path / "r6_p4_gap"), {}),
+    ):
+        blob = (Path(local_dir) / "model.safetensors").read_bytes()
+        hlen = struct.unpack("<Q", blob[:8])[0]
+        hdr = json.loads(blob[8 : 8 + hlen])
+        wmap = {k: "model.safetensors" for k in hdr if k != "__metadata__"}
+        remote_blobs[rid] = (blob, cfg, wmap)
+
+    def _fake_open_hf(repo_id: str, revision: str = "main", prefix: str = ""):
+        blob, cfg, wmap = remote_blobs[repo_id]
+        return remote_mod.RemoteSafetensorsIndex(
+            repo_id=repo_id,
+            revision=revision,
+            prefix=prefix,
+            resolved_commit="d" * 40,
+            is_sharded=False,
+            weight_map=dict(wmap),
+            config=dict(cfg),
+        )
+
+    def _fake_range_with_commit(url: str, start: int, end: int, timeout: int = 120):
+        for rid, (blob, _, _) in remote_blobs.items():
+            if rid in url:
+                return blob[start : end + 1], "d" * 40
+        raise FileNotFoundError(url)
+
+    monkeypatch.setattr(remote_mod, "open_hf_safetensors", _fake_open_hf)
+    monkeypatch.setattr(remote_mod, "_http_range_with_commit", _fake_range_with_commit)
+    monkeypatch.setattr(arch_mod, "open_hf_safetensors", _fake_open_hf)
+
+    for rid in ("org/r6-wrap-shadow", "org/r6-rev-wrap"):
+        ec_r1, d_r1 = _run_cli(["awq-hf", rid, "--vs", ref_flt, "--fail-on-issue", "--json"])
+        ec_r2, d_r2 = _run_cli(["awq-hf", ref_flt, "--vs", rid, "--fail-on-issue", "--json"])
+        assert ec_r1 == 2 and d_r1["verdict"] == "AWQ_GAUGE_MISMATCH_OR_EDITED"
+        assert ec_r2 == 2 and d_r2["verdict"] == "AWQ_GAUGE_MISMATCH_OR_EDITED"
+    ec_rp4, d_rp4 = _run_cli(["anatomy-hf", "org/r6-p4-gap", "--fail-on-issue", "--json"])
+    assert ec_rp4 == 0 and d_rp4["verdict"] == "HETEROGENEOUS_HYBRID_SKIPPED"
+
+
+def test_v06_astra_round7_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline regression tests for all Round 7 findings (language_model.model. discovery, [B,B,U] gap clones, sparse constant adj)."""
+    from safetensors.torch import save_file
+    import weight_mri.cli as cli_mod
+
+    def _make_st(name: str, tensors: dict[str, torch.Tensor], cfg: dict | None = None) -> str:
+        d = tmp_path / name
+        d.mkdir(exist_ok=True)
+        save_file({k: v.clone().contiguous() for k, v in tensors.items()}, str(d / "model.safetensors"))
+        if cfg is not None:
+            (d / "config.json").write_text(json.dumps(cfg))
+        return str(d)
+
+    def _run_cli(args: list[str], *, expect_json: bool = True) -> tuple[int, dict | str]:
+        monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+        code = 0
+        try:
+            cli_mod.main()
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+        out = capsys.readouterr().out
+        if not expect_json:
+            return code, out
+        return code, json.loads(out, parse_constant=lambda _: 1 / 0) if out.strip() else {}
+
+    nk = lambda i: f"model.layers.{i}.input_layernorm.weight"
+    g = torch.Generator().manual_seed(713)
+
+    # 1. W24: language_model.model.layers.* norm discovery in BOTH awq-hf and anatomy-hf!
+    awq_cfg = {"quantization_config": {"quant_method": "awq", "bits": 4, "version": "gemm", "group_size": 128}}
+    qw = torch.full((128, 1), 0x11111111, dtype=torch.int32)
+    qz = torch.zeros((1, 1), dtype=torch.int32)
+    sc = torch.ones((1, 8))
+    ones_v = torch.ones(128)
+    scale_v = torch.linspace(1.0, 1.5, 128)
+    w_ref = (1.0 / scale_v).expand(8, -1)
+
+    def _packed(L: int) -> dict[str, torch.Tensor]:
+        d_l = {nk(L): 1.0 / scale_v}
+        for c in "qkv":
+            b = f"model.layers.{L}.self_attn.{c}_proj."
+            d_l.update({b + "qweight": qw, b + "qzeros": qz, b + "scales": sc})
+        return d_l
+
+    def _flt(L: int) -> dict[str, torch.Tensor]:
+        return {nk(L): ones_v, **{f"model.layers.{L}.self_attn.{c}_proj.weight": w_ref for c in "qkv"}}
+
+    ref_2l = _make_st("r7_ref2l", {**_flt(0), **_flt(1)})
+    bad_2l_sd = {**_packed(0), **_packed(1), "model.layers.1.self_attn.q_proj.qweight": torch.zeros((128, 1), dtype=torch.int32)}
+    bad_2l_sd["language_model.model.layers.1.input_layernorm.weight"] = bad_2l_sd.pop(nk(1))
+    bad_2l = _make_st("r7_bad2l_alt", bad_2l_sd, awq_cfg)
+    ec_f, d_f = _run_cli(["awq-hf", bad_2l, "--vs", ref_2l, "--fail-on-issue", "--json"])
+    ec_r, d_r = _run_cli(["awq-hf", ref_2l, "--vs", bad_2l, "--fail-on-issue", "--json"])
+    assert ec_f == 2 and d_f["verdict"] == "AWQ_GAUGE_MISMATCH_OR_EDITED" and d_f["coverage"]["layers_sampled"] == [0, 1]
+    assert ec_r == 2 and d_r["verdict"] == "AWQ_GAUGE_MISMATCH_OR_EDITED" and d_r["coverage"]["layers_sampled"] == [0, 1]
+
+    b4 = 1.0 + 0.1 * torch.randn((4, 128), generator=g)
+    alt_anat = _make_st("r7_alt_anat", {f"language_model.model.layers.{i + 10}.input_layernorm.weight": b4[i % 4] for i in range(8)})
+    ec_aa, d_aa = _run_cli(["anatomy-hf", alt_anat, "--fail-on-issue", "--json"])
+    assert ec_aa == 2 and d_aa["verdict"] == "DEPTH_UPSCALED_OR_FRANKENMERGE" and d_aa["n_layers"] == 8
+
+    # 2. A18: [B4, B4, unrelated4] omitting layer 9 AND [B3, B3, unrelated3] omitting layer 7 MUST NOT be suppressed as periodic!
+    for p in (3, 4):
+        m = 1.0 + 0.1 * torch.randn((3 * p, 128), generator=g)
+        m[p : 2 * p] = m[:p]
+        omit = 2 * p + 1
+        d_gap = _make_st(f"r7_bbu_p{p}", {nk(i): m[i] for i in range(3 * p) if i != omit})
+        ec_b, d_b = _run_cli(["anatomy-hf", d_gap, "--fail-on-issue", "--json"])
+        assert ec_b == 2 and d_b["verdict"] == "DEPTH_UPSCALED_OR_FRANKENMERGE" and d_b["n_nonlocal_clone_pairs"] >= p
+
+    # 3. A18 (P1): sparse constant norms with zero consecutive pairs MUST report None/None (and n/a in terminal)!
+    const_even = _make_st("r7_const_even", {nk(i): ones_v for i in range(0, 12, 2)})
+    ec_ce, d_ce = _run_cli(["anatomy-hf", const_even, "--fail-on-issue", "--json"])
+    assert ec_ce == 0 and d_ce["verdict"] == "MONOLITHIC_IN_SAMPLE"
+    assert d_ce["median_adj_centered_cos"] is None and d_ce["min_interior_adj_centered_cos"] is None
+    ec_ct, out_ct = _run_cli(["anatomy-hf", const_even], expect_json=False)
+    assert ec_ct == 0 and "median adj cos=n/a" in out_ct and "min interior=n/a" in out_ct
+
+
+def test_v06_astra_round8_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline regression tests for all Round 8 findings (duplicate norm/proj aliases, AABB/AAAB/AAB omissions, insufficient adj=None)."""
+    from pathlib import Path
+    from safetensors.torch import save_file
+    import weight_mri.archaeology as arch_mod
+    import weight_mri.cli as cli_mod
+    import weight_mri.remote as remote_mod
+
+    def _make_st(name: str, tensors: dict[str, torch.Tensor], cfg: dict | None = None) -> str:
+        d = tmp_path / name
+        d.mkdir(exist_ok=True)
+        save_file({k: v.clone().contiguous() for k, v in tensors.items()}, str(d / "model.safetensors"))
+        if cfg is not None:
+            (d / "config.json").write_text(json.dumps(cfg))
+        return str(d)
+
+    def _run_cli(args: list[str]) -> tuple[int, dict]:
+        monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+        code = 0
+        try:
+            cli_mod.main()
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+        out = capsys.readouterr().out
+        return code, json.loads(out, parse_constant=lambda _: 1 / 0) if out.strip() else {}
+
+    nk = lambda i: f"model.layers.{i}.input_layernorm.weight"
+    alt = "language_model.model."
+    awq_cfg = {"quantization_config": {"quant_method": "awq", "bits": 4, "version": "gemm", "group_size": 128}}
+    qw = torch.full((128, 1), 0x11111111, dtype=torch.int32)
+    qz = torch.zeros((1, 1), dtype=torch.int32)
+    sc = torch.ones((1, 8))
+    ones_v = torch.ones(128)
+    scale_v = torch.linspace(1.0, 1.5, 128)
+    w_ref = (1.0 / scale_v).expand(8, -1)
+
+    def _packed(ln: torch.Tensor) -> dict[str, torch.Tensor]:
+        d_l = {nk(0): ln}
+        for c in "qkv":
+            b = f"model.layers.0.self_attn.{c}_proj."
+            d_l.update({b + "qweight": qw, b + "qzeros": qz, b + "scales": sc})
+        return d_l
+
+    ref_flt = _make_st("r8_ref_flt", {nk(0): ones_v, **{f"model.layers.0.self_attn.{c}_proj.weight": w_ref for c in "qkv"}})
+
+    # 1. P0: duplicate norm aliases MUST fail deterministically (exit 1) regardless of index key ordering!
+    remote_blobs: dict[str, tuple[bytes, dict, dict[str, str]]] = {}
+
+    def _reg_remote(rid: str, local_dir: str, cfg: dict) -> None:
+        blob = (Path(local_dir) / "model.safetensors").read_bytes()
+        hlen = struct.unpack("<Q", blob[:8])[0]
+        hdr = json.loads(blob[8 : 8 + hlen])
+        wmap = {k: "model.safetensors" for k in hdr if k != "__metadata__"}
+        remote_blobs[rid] = (blob, cfg, wmap)
+
+    for tag, bad_ln in (("nan", (1.0 / scale_v).index_fill(0, torch.tensor([5]), float("nan"))), ("neg", -(1.0 / scale_v))):
+        sd = {alt + k.removeprefix("model."): v for k, v in _packed(bad_ln).items()}
+        sd[nk(0)] = 1.0 / scale_v
+        dpath = _make_st(f"r8_dup_awq_{tag}", sd, awq_cfg)
+        _reg_remote(f"org/r8-dup-awq-{tag}", dpath, awq_cfg)
+
+    for kind in ("input", "post_attention"):
+        sd_a = {alt + nk(i).removeprefix("model."): ones_v for i in range(6)}
+        sd_a.update({k.replace("input", "post_attention"): v for k, v in sd_a.items()})
+        sd_a[(alt + nk(0).removeprefix("model.")).replace("input", kind)] = ones_v * float("nan")
+        sd_a[nk(0).replace("input", kind)] = ones_v
+        dpath = _make_st(f"r8_dup_anat_{kind}", sd_a)
+        _reg_remote(f"org/r8-dup-anat-{kind}", dpath, {})
+
+    def _fake_open_hf(repo_id: str, revision: str = "main", prefix: str = ""):
+        blob, cfg, wmap = remote_blobs[repo_id]
+        return remote_mod.RemoteSafetensorsIndex(
+            repo_id=repo_id,
+            revision=revision,
+            prefix=prefix,
+            resolved_commit="e" * 40,
+            is_sharded=False,
+            weight_map=dict(wmap),
+            config=dict(cfg),
+        )
+
+    def _fake_range_with_commit(url: str, start: int, end: int, timeout: int = 120):
+        for rid, (blob, _, _) in remote_blobs.items():
+            if rid in url:
+                return blob[start : end + 1], "e" * 40
+        raise FileNotFoundError(url)
+
+    monkeypatch.setattr(remote_mod, "open_hf_safetensors", _fake_open_hf)
+    monkeypatch.setattr(remote_mod, "_http_range_with_commit", _fake_range_with_commit)
+    monkeypatch.setattr(arch_mod, "open_hf_safetensors", _fake_open_hf)
+
+    for tag in ("nan", "neg"):
+        rid = f"org/r8-dup-awq-{tag}"
+        for _ in range(2):
+            assert _run_cli(["awq-hf", rid, "--vs", ref_flt, "--fail-on-issue", "--json"])[0] == 1
+            assert _run_cli(["awq-hf", ref_flt, "--vs", rid, "--fail-on-issue", "--json"])[0] == 1
+            b, c, wm = remote_blobs[rid]
+            remote_blobs[rid] = (b, c, dict(reversed(list(wm.items()))))
+
+    for kind in ("input", "post_attention"):
+        rid = f"org/r8-dup-anat-{kind}"
+        for _ in range(2):
+            assert _run_cli(["anatomy-hf", rid, "--fail-on-issue", "--json"])[0] == 1
+            b, c, wm = remote_blobs[rid]
+            remote_blobs[rid] = (b, c, dict(reversed(list(wm.items()))))
+
+    # Also duplicate packed AWQ projection aliases AND duplicate float reference projection aliases -> exit 1!
+    dup_pack_sd = {**_packed(1.0 / scale_v), alt + "layers.0.self_attn.q_proj.qweight": torch.zeros((128, 1), dtype=torch.int32), alt + "layers.0.self_attn.q_proj.qzeros": qz, alt + "layers.0.self_attn.q_proj.scales": sc}
+    assert _run_cli(["awq-hf", _make_st("r8_dup_pack", dup_pack_sd, awq_cfg), "--vs", ref_flt, "--json"])[0] == 1
+    good_awq = _make_st("r8_good_awq", _packed(1.0 / scale_v), awq_cfg)
+    dup_flt_sd = {nk(0): ones_v, **{f"model.layers.0.self_attn.{c}_proj.weight": w_ref for c in "qkv"}, alt + "layers.0.self_attn.q_proj.weight": w_ref * 2.0}
+    assert _run_cli(["awq-hf", good_awq, "--vs", _make_st("r8_dup_flt", dup_flt_sd), "--json"])[0] == 1
+
+    # 2. P0: AABB (omit 1), AAAB (omit 3), AAB (omit 2) periodic hybrids MUST remain HETEROGENEOUS_HYBRID_SKIPPED (exit 0)!
+    g = torch.Generator().manual_seed(888)
+    ab = 1.0 + 0.1 * torch.randn((2, 128), generator=g)
+    for pat, miss in (([0, 0, 1, 1], 1), ([0, 0, 0, 1], 3), ([0, 0, 1], 2)):
+        n = 3 * len(pat)
+        mat = ab[pat * 3] + 0.001 * torch.randn((n, 128), generator=g)
+        for omit in (None, miss):
+            idx = [l for l in range(n) if l != omit]
+            d_cyc = _make_st(f"r8_cyc_{len(pat)}_{pat.count(0)}_{omit}", {nk(i): mat[i] for i in idx})
+            ec_c, out_c = _run_cli(["anatomy-hf", d_cyc, "--fail-on-issue", "--json"])
+            assert ec_c == 0 and out_c["verdict"] == "HETEROGENEOUS_HYBRID_SKIPPED" and out_c["cloned_bands"] == [] and out_c["sharp_interior_seams"] == []
+
+    # 3. P1: 5 sparse layers (INSUFFICIENT_LAYERS) MUST return median_adj_centered_cos=None (not 0.0)!
+    sparse5 = _make_st("r8_sparse5", {nk(i * 2): ones_v for i in range(5)})
+    ec_s5, d_s5 = _run_cli(["anatomy-hf", sparse5, "--fail-on-issue", "--json"])
+    assert ec_s5 == 0 and d_s5["verdict"] == "INSUFFICIENT_LAYERS"
+    assert d_s5["median_adj_centered_cos"] is None and d_s5["min_interior_adj_centered_cos"] is None

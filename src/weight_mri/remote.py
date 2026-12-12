@@ -32,6 +32,8 @@ _ST_DTYPES: dict[str, tuple[torch.dtype, int]] = {
     "F32": (torch.float32, 4),
     "F64": (torch.float64, 8),
 }
+if hasattr(torch, "float8_e4m3fn"):
+    _ST_DTYPES["F8_E4M3"] = (torch.float8_e4m3fn, 1)
 
 _GGUF_TYPE_FMTS: dict[int, str] = {
     0: "<B",
@@ -95,7 +97,7 @@ SUPPORTED_GGUF_TYPES: frozenset[int] = frozenset(_GGUF_BLOCK_SPEC.keys())
 
 
 def _hf_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
-    headers = {"User-Agent": "weight-mri/0.5"}
+    headers = {"User-Agent": "weight-mri/0.6"}
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -290,22 +292,40 @@ def parse_safetensors_header_bytes(header_bytes: bytes) -> dict[str, Any]:
     return json.loads(header_bytes.decode("utf-8"))
 
 
-def decode_safetensors_tensor(raw: bytes, dtype_name: str, shape: list[int]) -> torch.Tensor:
+def decode_safetensors_tensor(
+    raw: bytes,
+    dtype_name: str,
+    shape: list[int],
+    *,
+    preserve_f64: bool = False,
+) -> torch.Tensor:
     numel = 1
     for d in shape:
         numel *= int(d)
     if numel == 0:
         if len(raw) != 0:
             raise ValueError(f"Expected 0 bytes for empty shape {shape}, got {len(raw)}")
-        return torch.empty(shape, dtype=torch.int64 if dtype_name == "U32" else torch.float32)
+        if dtype_name == "U32":
+            return torch.empty(shape, dtype=torch.int64)
+        if dtype_name == "I32":
+            return torch.empty(shape, dtype=torch.int32)
+        if preserve_f64 and dtype_name == "F64":
+            return torch.empty(shape, dtype=torch.float64)
+        return torch.empty(shape, dtype=torch.float32)
     if dtype_name == "U32":
         arr = np.frombuffer(raw, dtype=np.uint32).reshape(shape).copy()
         return torch.from_numpy(arr.astype(np.int64))
+    if dtype_name == "I32":
+        arr = np.frombuffer(raw, dtype=np.int32).reshape(shape).copy()
+        return torch.from_numpy(arr)
     if dtype_name not in _ST_DTYPES:
         raise ValueError(f"Unsupported safetensors dtype: {dtype_name}")
     dt, _ = _ST_DTYPES[dtype_name]
     buf = bytearray(raw)
-    return torch.frombuffer(buf, dtype=dt).reshape(shape).float().clone()
+    t = torch.frombuffer(buf, dtype=dt).reshape(shape)
+    if preserve_f64 and dt == torch.float64:
+        return t.clone()
+    return t.float().clone()
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +350,15 @@ def dequantize_mlx_affine(
         w_u32 = weight_packed.detach().cpu().numpy().astype(np.uint32, copy=False)
     else:
         w_u32 = np.asarray(weight_packed, dtype=np.uint32)
-    sc = scales.detach().cpu().float().numpy() if isinstance(scales, torch.Tensor) else np.asarray(scales, dtype=np.float32)
+    if isinstance(scales, torch.Tensor):
+        if not scales.is_floating_point():
+            raise ValueError(f"AWQ GEMM scales must have floating-point dtype; got {scales.dtype}")
+        sc = scales.detach().cpu().float().numpy()
+    else:
+        sc_raw = np.asarray(scales)
+        if not np.issubdtype(sc_raw.dtype, np.floating):
+            raise ValueError(f"AWQ GEMM scales must have floating-point dtype; got {sc_raw.dtype}")
+        sc = sc_raw.astype(np.float32, copy=False)
     bi = biases.detach().cpu().float().numpy() if isinstance(biases, torch.Tensor) else np.asarray(biases, dtype=np.float32)
 
     n_groups = sc.shape[-1]
@@ -419,6 +447,133 @@ def dequantize_mlx_state_dict(
     for k in consumed:
         out.pop(k, None)
     return out
+
+
+# ---------------------------------------------------------------------------
+# AutoAWQ GEMM 4-bit unpacking (pure NumPy/PyTorch, zero autoawq dependency)
+# ---------------------------------------------------------------------------
+
+_AWQ_GEMM_INV_ORDER = (0, 4, 1, 5, 2, 6, 3, 7)
+
+
+def is_awq_quantized_keys(tensor_names: list[str], config: dict[str, Any] | None = None) -> bool:
+    """Return True if keys contain AutoAWQ packed ``(qweight, qzeros, scales)`` triplets and config does not declare a non-AWQ method.
+
+    Rejects both explicit non-AWQ ``quantization_config.quant_method`` (e.g. ``gptq``) and stale AWQ configs
+    on purely floating-point checkpoints that contain no packed triplets.
+    """
+    if config and isinstance(config.get("quantization_config"), dict):
+        qm_raw = config["quantization_config"].get("quant_method")
+        if qm_raw is not None and str(qm_raw).strip() and str(qm_raw).strip().lower() != "awq":
+            return False
+    name_set = set(tensor_names)
+    if any(k.endswith(".g_idx") for k in name_set):
+        return False
+    for k in tensor_names:
+        if k.endswith(".qweight"):
+            base = k[:-8]
+            if f"{base}.qzeros" in name_set and f"{base}.scales" in name_set:
+                return True
+    return False
+
+
+def awq_quant_params(config: dict[str, Any] | None) -> tuple[int, int, str]:
+    """Return ``(bits, group_size, version)`` from an AWQ ``config.json`` (defaults 4, 128, 'gemm').
+
+    Rejects explicitly configured null, non-positive, boolean, or non-integer ``bits`` / ``group_size`` values
+    (and null/non-string ``version``) rather than silently falling back to defaults.
+    """
+    bits, gs, ver = 4, 128, "gemm"
+    if config and isinstance(config.get("quantization_config"), dict):
+        qcfg = config["quantization_config"]
+        if "bits" in qcfg:
+            raw_bits = qcfg["bits"]
+            if isinstance(raw_bits, bool) or not isinstance(raw_bits, int) or raw_bits <= 0:
+                raise ValueError(f"Invalid AWQ quantization_config.bits={raw_bits!r}; expected a positive integer")
+            bits = int(raw_bits)
+        if "group_size" in qcfg:
+            raw_gs = qcfg["group_size"]
+            if isinstance(raw_gs, bool) or not isinstance(raw_gs, int) or raw_gs <= 0:
+                raise ValueError(f"Invalid AWQ quantization_config.group_size={raw_gs!r}; expected a positive integer")
+            gs = int(raw_gs)
+        if "version" in qcfg:
+            raw_ver = qcfg["version"]
+            if not isinstance(raw_ver, str) or not raw_ver.strip():
+                raise ValueError(f"Invalid AWQ quantization_config.version={raw_ver!r}; expected a non-empty string")
+            ver = raw_ver.strip().lower()
+    return bits, gs, ver
+
+
+def dequantize_awq_gemm(
+    qweight: torch.Tensor | np.ndarray,
+    qzeros: torch.Tensor | np.ndarray,
+    scales: torch.Tensor | np.ndarray,
+    group_size: int | None = None,
+) -> torch.Tensor:
+    """Unpack AutoAWQ GEMM 4-bit ``(qweight, qzeros, scales)`` to PyTorch ``[out_features, in_features]`` float32.
+
+    AutoAWQ GEMM packs 8 4-bit output columns per int32 in bit order ``[0, 2, 4, 6, 1, 3, 5, 7]``;
+    unpacking sequential columns ``0..7`` applies the inverse shift order ``[0, 4, 1, 5, 2, 6, 3, 7]``.
+    """
+    if isinstance(qweight, torch.Tensor):
+        qw_arr = qweight.detach().cpu().numpy()
+    else:
+        qw_arr = np.asarray(qweight)
+    if isinstance(qzeros, torch.Tensor):
+        qz_arr = qzeros.detach().cpu().numpy()
+    else:
+        qz_arr = np.asarray(qzeros)
+    if isinstance(scales, torch.Tensor):
+        if not scales.is_floating_point():
+            raise ValueError(f"AWQ GEMM scales must have floating-point dtype; got {scales.dtype}")
+        sc = scales.detach().cpu().float().numpy()
+    else:
+        sc_raw = np.asarray(scales)
+        if not np.issubdtype(sc_raw.dtype, np.floating):
+            raise ValueError(f"AWQ GEMM scales must have floating-point dtype; got {sc_raw.dtype}")
+        sc = sc_raw.astype(np.float32, copy=False)
+
+    if qw_arr.ndim != 2 or qz_arr.ndim != 2 or sc.ndim != 2:
+        raise ValueError(
+            f"AWQ GEMM tensors must be 2D; got qweight={qw_arr.shape}, qzeros={qz_arr.shape}, scales={sc.shape}"
+        )
+    if not (np.issubdtype(qw_arr.dtype, np.integer) and np.issubdtype(qz_arr.dtype, np.integer)):
+        raise ValueError(
+            f"AWQ GEMM qweight/qzeros must have integer dtype; got qweight={qw_arr.dtype}, qzeros={qz_arr.dtype}"
+        )
+
+    qw_u32 = qw_arr.astype(np.int32, copy=False).view(np.uint32) if qw_arr.dtype != np.uint32 else qw_arr
+    qz_u32 = qz_arr.astype(np.int32, copy=False).view(np.uint32) if qz_arr.dtype != np.uint32 else qz_arr
+
+    in_features, packed_out = qw_u32.shape
+    if in_features <= 0 or packed_out <= 0:
+        raise ValueError(f"AWQ GEMM qweight dimensions must be > 0; got {qw_u32.shape}")
+    out_features = packed_out * 8
+    n_groups = sc.shape[0]
+    if n_groups <= 0 or sc.shape[1] != out_features:
+        raise ValueError(
+            f"Incompatible AWQ GEMM scales shape {sc.shape} for qweight {qw_u32.shape} (expected [n_groups, {out_features}])"
+        )
+    if qz_u32.shape != (n_groups, packed_out):
+        raise ValueError(
+            f"Incompatible AWQ GEMM qzeros shape {qz_u32.shape} (expected {(n_groups, packed_out)})"
+        )
+    if group_size is None:
+        if in_features % n_groups != 0:
+            raise ValueError(f"Cannot infer AWQ group_size for in_features={in_features}, n_groups={n_groups}")
+        group_size = in_features // n_groups
+    elif group_size <= 0 or group_size * n_groups != in_features:
+        raise ValueError(
+            f"AWQ group_size={group_size} * n_groups={n_groups} != in_features={in_features}"
+        )
+
+    shifts = np.array([4 * o for o in _AWQ_GEMM_INV_ORDER], dtype=np.uint32)
+    w_u4 = ((qw_u32[:, :, None] >> shifts[None, None, :]) & np.uint32(0xF)).reshape(in_features, out_features).astype(np.float32)
+    z_u4 = ((qz_u32[:, :, None] >> shifts[None, None, :]) & np.uint32(0xF)).reshape(n_groups, out_features).astype(np.float32)
+    sc_exp = np.repeat(sc, group_size, axis=0)
+    z_exp = np.repeat(z_u4, group_size, axis=0)
+    w_in_out = (w_u4 - z_exp) * sc_exp
+    return torch.from_numpy(np.ascontiguousarray(w_in_out.T))
 
 
 # ---------------------------------------------------------------------------
@@ -716,8 +871,59 @@ def read_gguf_tensor_local(
     with open(parsed["local_path"], "rb") as f:
         f.seek(start)
         raw = f.read(nbytes)
+    if len(raw) != nbytes:
+        raise OSError(f"Truncated local GGUF tensor payload for {name}: received {len(raw)} of {nbytes} bytes")
     tensor = _decode_gguf_bytes(raw, dims, ttype, n_blocks)
     return tensor, nbytes / (1024 * 1024)
+
+
+def fetch_gguf_float_slice_raw(
+    parsed: dict[str, Any],
+    name: str,
+    max_rows: int = 256,
+) -> tuple[bytes, str, list[int], float]:
+    """Read up to ``max_rows`` contiguous rows of an unquantized 2D GGUF tensor (F32/F16/BF16).
+
+    Avoids streaming full floating-point matrices when only a row prefix is needed (e.g. crystallography).
+    """
+    if max_rows <= 0:
+        raise ValueError(f"max_rows must be > 0, got {max_rows}")
+    if name not in parsed["tensors"]:
+        raise KeyError(f"Tensor {name!r} not in GGUF {parsed.get('filename')}")
+    dims, ttype, offset = parsed["tensors"][name]
+    if ttype not in (0, 1, 30):
+        raise ValueError(f"GGUF tensor {name} is quantized (ttype={ttype}), not floating-point")
+    if len(dims) != 2:
+        raise ValueError(f"Expected 2D GGUF tensor for slice read, got dims={dims} for {name}")
+    # GGUF dims are [cols, rows] -> PyTorch shape is [rows, cols]
+    n_cols, total_rows = int(dims[0]), int(dims[1])
+    dt_name, elem_bytes = {0: ("F32", 4), 1: ("F16", 2), 30: ("BF16", 2)}[ttype]
+    take = min(int(max_rows), total_rows)
+    nbytes = take * n_cols * elem_bytes
+    if nbytes == 0:
+        return b"", dt_name, [take, n_cols], 0.0
+    start = parsed["data_start"] + offset
+    if "local_path" in parsed:
+        with open(parsed["local_path"], "rb") as f:
+            f.seek(start)
+            raw = f.read(nbytes)
+    else:
+        if parsed.get("repo_id") and parsed.get("filename"):
+            eff_rev = parsed.get("resolved_commit") or parsed.get("revision") or "main"
+            url = f"https://huggingface.co/{parsed['repo_id']}/resolve/{eff_rev}/{parsed['filename']}"
+            parsed["url"] = url
+        else:
+            url = parsed["url"]
+        raw, commit = _http_range_with_commit(url, start, start + nbytes - 1, timeout=120)
+        new_commit = _record_commit(
+            parsed.get("resolved_commit"), commit, context=f"GGUF tensor slice {name}"
+        )
+        parsed["resolved_commit"] = new_commit
+        if new_commit and parsed.get("repo_id") and parsed.get("filename"):
+            parsed["url"] = f"https://huggingface.co/{parsed['repo_id']}/resolve/{new_commit}/{parsed['filename']}"
+    if len(raw) != nbytes:
+        raise OSError(f"Truncated GGUF tensor slice for {name}: received {len(raw)} of {nbytes} bytes")
+    return raw, dt_name, [take, n_cols], len(raw) / (1024 * 1024)
 
 
 def fetch_gguf_tensor_remote(
@@ -751,6 +957,8 @@ def fetch_gguf_tensor_remote(
     parsed["resolved_commit"] = new_commit
     if new_commit and parsed.get("repo_id") and parsed.get("filename"):
         parsed["url"] = f"https://huggingface.co/{parsed['repo_id']}/resolve/{new_commit}/{parsed['filename']}"
+    if len(raw) != nbytes:
+        raise OSError(f"Truncated GGUF tensor payload for {name}: received {len(raw)} of {nbytes} bytes")
     tensor = _decode_gguf_bytes(raw, dims, ttype, n_blocks)
     return tensor, nbytes / (1024 * 1024)
 
@@ -844,11 +1052,33 @@ class RemoteSafetensorsIndex:
         return is_mlx_quantized_keys(self.tensor_names)
 
     @property
+    def is_awq_quantized(self) -> bool:
+        return is_awq_quantized_keys(self.tensor_names, self.config)
+
+    @property
     def effective_revision(self) -> str:
         return self.resolved_commit or self.revision
 
     def record_commit(self, observed: str | None, context: str = "remote safetensors fetch") -> None:
         self.resolved_commit = _record_commit(self.resolved_commit, observed, context=context)
+
+    def resolve_awq_triplet(self, req_key: str) -> tuple[str, str, str] | None:
+        """Return ``(qweight, qzeros, scales)`` keys if ``req_key`` maps to an AWQ packed triplet."""
+        if not self.is_awq_quantized or not req_key.endswith(".weight"):
+            return None
+        base = req_key[:-7]
+        qw = _resolve_key(self, f"{base}.qweight")
+        if qw is None:
+            return None
+        actual_base = qw[:-8]
+        qz = f"{actual_base}.qzeros"
+        sc = f"{actual_base}.scales"
+        if qz in self.weight_map and sc in self.weight_map:
+            return qw, qz, sc
+        return None
+
+    def is_tensor_awq_quantized(self, req_key: str) -> bool:
+        return self.resolve_awq_triplet(req_key) is not None
 
     def is_tensor_mlx_quantized(self, actual_key: str) -> bool:
         """Check whether THIS specific tensor is stored as an MLX ``U32`` affine-quantized triplet."""
@@ -945,21 +1175,52 @@ def open_hf_safetensors(
     )
 
 
-def _resolve_key(index: RemoteSafetensorsIndex, key: str) -> str | None:
-    if key in index.weight_map:
+_LM_WRAPPER_PREFIXES = (
+    "model.language_model.",
+    "language_model.model.",
+    "language_model.",
+    "model.",
+)
+
+
+def _canonical_lm_suffix(key: str) -> str:
+    for prefix in _LM_WRAPPER_PREFIXES:
+        if key.startswith(prefix):
+            return key[len(prefix) :]
+    return key
+
+
+def _resolve_key_in_map(weight_map: dict[str, Any], key: str) -> str | None:
+    if key in weight_map:
         return key
-    alt = key.removeprefix("model.") if key.startswith("model.") else f"model.{key}"
-    if alt in index.weight_map:
-        return alt
-    # Handle multimodal wrappers such as model.language_model.layers.* (skip vision/audio towers)
-    suffix = key.removeprefix("model.")
-    for cand in index.weight_map:
+    suffix = _canonical_lm_suffix(key)
+    for cand in (
+        f"model.{suffix}",
+        suffix,
+        f"model.language_model.{suffix}",
+        f"language_model.model.{suffix}",
+        f"language_model.{suffix}",
+    ):
+        if cand in weight_map:
+            return cand
+    # Suffix fallback for custom wrappers (e.g. backbone.layers.*); skip vision/audio towers
+    suffixes = [suffix]
+    if ".layers." in key:
+        layer_sfx = "layers." + key.split(".layers.", 1)[1]
+        if layer_sfx not in suffixes:
+            suffixes.append(layer_sfx)
+    for cand in weight_map:
         low = cand.lower()
         if any(tok in low for tok in ("vision_tower", "vision_model", "visual.", "audio_tower", "audio_model")):
             continue
-        if cand.endswith(suffix):
-            return cand
+        for sfx in suffixes:
+            if cand == sfx or cand.endswith("." + sfx):
+                return cand
     return None
+
+
+def _resolve_key(index: RemoteSafetensorsIndex, key: str) -> str | None:
+    return _resolve_key_in_map(index.weight_map, key)
 
 
 def _get_shard_header(idx: RemoteSafetensorsIndex, base_url: str, shard: str) -> tuple[dict[str, Any], int]:
@@ -986,12 +1247,41 @@ def _get_shard_header(idx: RemoteSafetensorsIndex, base_url: str, shard: str) ->
     return hdr, data_start
 
 
-def get_hf_tensor_shape(idx: RemoteSafetensorsIndex, key: str) -> list[int] | None:
-    """Return tensor shape from cached/fetched safetensors header without streaming tensor data."""
+def get_hf_tensor_meta(idx: RemoteSafetensorsIndex, key: str) -> tuple[str, list[int]] | None:
+    """Return ``(native_dtype, shape)`` from cached/fetched safetensors header without streaming tensor data."""
     actual = _resolve_key(idx, key)
     if actual is None:
         return None
     base_url = f"https://huggingface.co/{idx.repo_id}/resolve/{idx.effective_revision}"
+    shard = idx.weight_map[actual]
+    hdr, _ = _get_shard_header(idx, base_url, shard)
+    info = hdr.get(actual)
+    if not isinstance(info, dict) or "dtype" not in info or "shape" not in info:
+        return None
+    return str(info["dtype"]), [int(d) for d in info["shape"]]
+
+
+def get_hf_tensor_shape(idx: RemoteSafetensorsIndex, key: str) -> list[int] | None:
+    """Return tensor shape from cached/fetched safetensors header without streaming tensor data."""
+    base_url = f"https://huggingface.co/{idx.repo_id}/resolve/{idx.effective_revision}"
+    if idx.is_awq_quantized and key.endswith(".weight"):
+        triplet = idx.resolve_awq_triplet(key)
+        if triplet is not None:
+            qw_k, _, sc_k = triplet
+            hdr_qw, _ = _get_shard_header(idx, base_url, idx.weight_map[qw_k])
+            hdr_sc, _ = _get_shard_header(idx, base_url, idx.weight_map[sc_k])
+            info_qw = hdr_qw.get(qw_k)
+            info_sc = hdr_sc.get(sc_k)
+            if not (isinstance(info_qw, dict) and isinstance(info_sc, dict)):
+                return None
+            qw_shape = [int(d) for d in info_qw.get("shape", [])]
+            sc_shape = [int(d) for d in info_sc.get("shape", [])]
+            if len(qw_shape) == 2 and len(sc_shape) == 2:
+                return [sc_shape[1], qw_shape[0]]
+            return None
+    actual = _resolve_key(idx, key)
+    if actual is None:
+        return None
     shard = idx.weight_map[actual]
     hdr, _ = _get_shard_header(idx, base_url, shard)
     info = hdr.get(actual)
@@ -1016,6 +1306,8 @@ def _fetch_raw_safetensors_key(
         return decode_safetensors_tensor(b"", info["dtype"], info["shape"]), info["dtype"], 0
     raw, commit = _http_range_with_commit(f"{eff_base}/{shard}", data_start + s, data_start + e - 1)
     idx.record_commit(commit, context=f"{idx.repo_id}/{actual_key}")
+    if len(raw) != (e - s):
+        raise OSError(f"Truncated safetensors tensor payload for {idx.repo_id}/{actual_key}: received {len(raw)} of {e - s} bytes")
     return decode_safetensors_tensor(raw, info["dtype"], info["shape"]), info["dtype"], len(raw)
 
 
@@ -1025,6 +1317,8 @@ def stream_hf_tensors(
     revision: str = "main",
     prefix: str = "",
     index: RemoteSafetensorsIndex | None = None,
+    *,
+    preserve_f64: bool = False,
 ) -> tuple[dict[str, torch.Tensor], float, float]:
     """Stream exact named tensors from a HF safetensors repo directly into RAM.
 
@@ -1038,12 +1332,19 @@ def stream_hf_tensors(
     mlx_bits, mlx_gs = _mlx_quant_params(idx.config)
 
     by_shard: dict[str, list[tuple[str, str]]] = {}
+    awq_triplets: list[tuple[str, str, str, str]] = []
     for req_key in keys:
+        # Prioritize packed AWQ triplet over any coexisting shadowing '.weight' tensor!
+        if idx.is_awq_quantized and req_key.endswith(".weight"):
+            triplet = idx.resolve_awq_triplet(req_key)
+            if triplet is not None:
+                awq_triplets.append((req_key, triplet[0], triplet[1], triplet[2]))
+                continue
         actual = _resolve_key(idx, req_key)
-        if actual is None:
+        if actual is not None:
+            shard = idx.weight_map[actual]
+            by_shard.setdefault(shard, []).append((req_key, actual))
             continue
-        shard = idx.weight_map[actual]
-        by_shard.setdefault(shard, []).append((req_key, actual))
 
     out: dict[str, torch.Tensor] = {}
     total_bytes = 0
@@ -1060,8 +1361,10 @@ def stream_hf_tensors(
                 url = f"https://huggingface.co/{repo_id}/resolve/{idx.effective_revision}/{shard}"
                 raw, commit = _http_range_with_commit(url, data_start + s, data_start + e - 1)
                 idx.record_commit(commit, context=f"{repo_id}/{actual}")
+                if len(raw) != (e - s):
+                    raise OSError(f"Truncated safetensors tensor payload for {repo_id}/{actual}: received {len(raw)} of {e - s} bytes")
                 total_bytes += len(raw)
-            ten = decode_safetensors_tensor(raw, info["dtype"], info["shape"])
+            ten = decode_safetensors_tensor(raw, info["dtype"], info["shape"], preserve_f64=preserve_f64)
 
             # Transparent MLX 2/4/8-bit unpacking
             if info["dtype"] == "U32" and actual.endswith(".weight"):
@@ -1075,7 +1378,77 @@ def stream_hf_tensors(
 
             out[req_key] = ten
 
+    if awq_triplets:
+        awq_bits, awq_gs, awq_ver = awq_quant_params(idx.config)
+        if awq_bits != 4 or awq_ver != "gemm":
+            raise ValueError(
+                f"Unsupported AWQ quantization format (bits={awq_bits}, version={awq_ver!r}); only 4-bit GEMM is supported"
+            )
+        for req_key, qw_k, qz_k, sc_k in awq_triplets:
+            qw, _, nb_w = _fetch_raw_safetensors_key(idx, base_url, qw_k)
+            qz, _, nb_z = _fetch_raw_safetensors_key(idx, base_url, qz_k)
+            sc, _, nb_s = _fetch_raw_safetensors_key(idx, base_url, sc_k)
+            total_bytes += nb_w + nb_z + nb_s
+            out[req_key] = dequantize_awq_gemm(qw, qz, sc, group_size=awq_gs)
+
     return out, total_bytes / (1024 * 1024), time.time() - t0
+
+
+def stream_hf_tensor_slice_raw(
+    repo_id: str,
+    key: str,
+    max_rows: int = 256,
+    *,
+    revision: str = "main",
+    prefix: str = "",
+    index: RemoteSafetensorsIndex | None = None,
+    row_offset: int = 0,
+    timeout: int = 120,
+) -> tuple[bytes, str, list[int], float]:
+    """Stream raw bytes of up to ``max_rows`` contiguous rows of a 2D HF safetensors tensor.
+
+    Preserves native bit representation (e.g., exact BF16/F16/F8_E4M3 bytes) without re-casting.
+    Returns ``(raw_bytes, native_dtype_name, slice_shape, mb_streamed)``.
+    """
+    if row_offset < 0:
+        raise ValueError(f"row_offset must be >= 0, got {row_offset}")
+    idx = index or open_hf_safetensors(repo_id, revision=revision, prefix=prefix)
+    actual = _resolve_key(idx, key)
+    if actual is None:
+        raise KeyError(f"Tensor {key!r} not found in {repo_id}")
+    base_url = f"https://huggingface.co/{repo_id}/resolve/{idx.effective_revision}"
+    shard = idx.weight_map[actual]
+    hdr, data_start = _get_shard_header(idx, base_url, shard)
+    info = hdr[actual]
+    dtype_name = str(info["dtype"])
+    shape = [int(d) for d in info["shape"]]
+    if len(shape) != 2:
+        raise ValueError(f"Expected 2D tensor for slice read, got {shape} for {actual}")
+    total_rows, n_cols = shape
+    bpe_map = {"U32": 4, "I32": 4, "U8": 1, "I8": 1, "U16": 2, "I16": 2, "I64": 8, "U64": 8}
+    elem_bytes = _ST_DTYPES[dtype_name][1] if dtype_name in _ST_DTYPES else bpe_map.get(dtype_name)
+    if elem_bytes is None:
+        raise ValueError(f"Unsupported safetensors dtype for raw slice: {dtype_name}")
+    if row_offset >= total_rows or max_rows <= 0:
+        return b"", dtype_name, [0, n_cols], 0.0
+    take = min(int(max_rows), total_rows - int(row_offset))
+    s_off, e_off = info["data_offsets"]
+    if e_off < s_off:
+        raise RuntimeError(f"Invalid safetensors data_offsets [{s_off}, {e_off}] for {repo_id}/{actual}")
+    nbytes = take * n_cols * elem_bytes
+    if nbytes == 0:
+        return b"", dtype_name, [take, n_cols], 0.0
+    start = data_start + s_off + int(row_offset) * n_cols * elem_bytes
+    if start + nbytes > data_start + e_off:
+        raise RuntimeError(f"Slice range exceeds tensor data_offsets for {repo_id}/{actual}")
+    url = f"https://huggingface.co/{repo_id}/resolve/{idx.effective_revision}/{shard}"
+    raw, commit = _http_range_with_commit(url, start, start + nbytes - 1, timeout=timeout)
+    idx.record_commit(commit, context=f"{repo_id}/{actual}[{row_offset}:{row_offset + take}]")
+    if len(raw) != nbytes:
+        raise OSError(
+            f"Truncated safetensors slice payload for {repo_id}/{actual}: received {len(raw)} of {nbytes} bytes"
+        )
+    return raw, dtype_name, [take, n_cols], len(raw) / (1024 * 1024)
 
 
 def _fetch_safetensors_row(
@@ -1095,9 +1468,17 @@ def _fetch_safetensors_row(
         raise IndexError(f"row_idx={row_idx} out of range for vocab_size={n_rows}")
     if int(n_cols) == 0:
         return decode_safetensors_tensor(b"", dtype_name, [0]), dtype_name
-    row_start = data_start + info["data_offsets"][0] + row_idx * n_cols * elem_bytes
-    raw, commit = _http_range_with_commit(f"{eff_base}/{shard}", row_start, row_start + n_cols * elem_bytes - 1)
+    s_off, e_off = info["data_offsets"]
+    if e_off < s_off:
+        raise RuntimeError(f"Invalid safetensors data_offsets [{s_off}, {e_off}] for {idx.repo_id}/{actual_key}")
+    nbytes = int(n_cols) * elem_bytes
+    row_start = data_start + s_off + row_idx * nbytes
+    if row_start + nbytes > data_start + e_off:
+        raise RuntimeError(f"Row range exceeds declared data_offsets for {idx.repo_id}/{actual_key}[{row_idx}]")
+    raw, commit = _http_range_with_commit(f"{eff_base}/{shard}", row_start, row_start + nbytes - 1)
     idx.record_commit(commit, context=f"{idx.repo_id}/{actual_key}[{row_idx}]")
+    if len(raw) != nbytes:
+        raise OSError(f"Truncated safetensors row payload for {idx.repo_id}/{actual_key}[{row_idx}]: {len(raw)} < {nbytes}")
     return decode_safetensors_tensor(raw, dtype_name, [n_cols]), dtype_name
 
 
@@ -1136,6 +1517,7 @@ def _fetch_safetensors_rows(
     timeout: int = 120,
     *,
     row_offset: int = 0,
+    preserve_f64: bool = False,
 ) -> tuple[torch.Tensor, str, int]:
     if row_offset < 0:
         raise ValueError(f"row_offset must be >= 0, got {row_offset}")
@@ -1147,15 +1529,28 @@ def _fetch_safetensors_rows(
     elem_bytes = 4 if dtype_name == "U32" else _ST_DTYPES[dtype_name][1]
     total_rows, n_cols = info["shape"]
     if row_offset >= int(total_rows) or n_rows <= 0:
-        return torch.empty((0, int(n_cols)), dtype=torch.float32), dtype_name, 0
+        empty_dt = torch.float64 if (preserve_f64 and dtype_name == "F64") else torch.float32
+        return torch.empty((0, int(n_cols)), dtype=empty_dt), dtype_name, 0
     take = min(int(n_rows), int(total_rows) - int(row_offset))
-    start = data_start + info["data_offsets"][0] + int(row_offset) * int(n_cols) * elem_bytes
+    s_off, e_off = info["data_offsets"]
+    if e_off < s_off:
+        raise RuntimeError(f"Invalid safetensors data_offsets [{s_off}, {e_off}] for {idx.repo_id}/{actual_key}")
+    start = data_start + s_off + int(row_offset) * int(n_cols) * elem_bytes
     nbytes = take * int(n_cols) * elem_bytes
     if nbytes == 0:
-        return torch.empty((take, int(n_cols)), dtype=torch.float32), dtype_name, 0
+        empty_dt = torch.float64 if (preserve_f64 and dtype_name == "F64") else torch.float32
+        return torch.empty((take, int(n_cols)), dtype=empty_dt), dtype_name, 0
+    if start + nbytes > data_start + e_off:
+        raise RuntimeError(
+            f"Row slice range exceeds declared data_offsets for {idx.repo_id}/{actual_key}[{row_offset}:{row_offset + take}]"
+        )
     raw, commit = _http_range_with_commit(f"{eff_base}/{shard}", start, start + nbytes - 1, timeout=timeout)
     idx.record_commit(commit, context=f"{idx.repo_id}/{actual_key}[{row_offset}:{row_offset + take}]")
-    return decode_safetensors_tensor(raw, dtype_name, [take, int(n_cols)]), dtype_name, len(raw)
+    if len(raw) != nbytes:
+        raise OSError(
+            f"Truncated safetensors row slice for {idx.repo_id}/{actual_key}: received {len(raw)} of {nbytes} bytes"
+        )
+    return decode_safetensors_tensor(raw, dtype_name, [take, int(n_cols)], preserve_f64=preserve_f64), dtype_name, len(raw)
 
 
 def stream_hf_embed_rows(
@@ -1168,10 +1563,11 @@ def stream_hf_embed_rows(
     timeout: int = 120,
     *,
     row_offset: int = 0,
+    preserve_f64: bool = False,
 ) -> tuple[torch.Tensor, float]:
     """Stream up to ``n_rows`` contiguous rows starting at ``row_offset`` of a 2D HF safetensors/MLX tensor.
 
-    Returns ``(tensor_float32, mb_streamed)``.
+    Returns ``(tensor_float32_or_f64, mb_streamed)``.
     """
     idx = index or open_hf_safetensors(repo_id, revision=revision, prefix=prefix)
     base_url = f"https://huggingface.co/{repo_id}/resolve/{idx.effective_revision}"
@@ -1180,7 +1576,7 @@ def stream_hf_embed_rows(
         raise KeyError(f"Embedding tensor {key!r} not found in {repo_id}")
 
     rows, dtype_name, total_bytes = _fetch_safetensors_rows(
-        idx, base_url, actual, n_rows, timeout=timeout, row_offset=row_offset
+        idx, base_url, actual, n_rows, timeout=timeout, row_offset=row_offset, preserve_f64=preserve_f64
     )
     if rows.shape[0] > 0 and dtype_name == "U32" and actual.endswith(".weight"):
         base = actual[:-7]
@@ -1195,7 +1591,8 @@ def stream_hf_embed_rows(
             )
             total_bytes += nb_s + nb_b
             rows = dequantize_mlx_affine(rows, sc, bi, bits=mlx_bits, group_size=mlx_gs)
-    return rows.float(), total_bytes / (1024 * 1024)
+    out = rows if (preserve_f64 and rows.dtype == torch.float64) else rows.float()
+    return out, total_bytes / (1024 * 1024)
 
 
 def select_default_scan_keys(
@@ -1401,6 +1798,29 @@ class LocalSafetensorsStore:
     weight_map: dict[str, Path]  # tensor_name -> absolute shard Path
     config: dict[str, Any] = field(default_factory=dict)
     resolved_commit: str | None = None
+    _headers: dict[Path, dict[str, Any]] = field(default_factory=dict, repr=False)
+
+    def _get_header(self, shard_path: Path) -> dict[str, Any]:
+        cached = self._headers.get(shard_path)
+        if cached is not None:
+            return cached
+        with shard_path.open("rb") as f:
+            len_raw = f.read(8)
+            if len(len_raw) < 8:
+                raise RuntimeError(f"Truncated local safetensors header in {shard_path}")
+            hdr_len = struct.unpack("<Q", len_raw)[0]
+            hdr = parse_safetensors_header_bytes(f.read(hdr_len))
+        self._headers[shard_path] = hdr
+        return hdr
+
+    def get_tensor_meta(self, key: str) -> tuple[str, list[int]] | None:
+        """Return ``(native_dtype, shape)`` from local safetensors header without loading data."""
+        if key not in self.weight_map:
+            return None
+        info = self._get_header(self.weight_map[key]).get(key)
+        if not isinstance(info, dict) or "dtype" not in info or "shape" not in info:
+            return None
+        return str(info["dtype"]), [int(d) for d in info["shape"]]
 
     @property
     def tensor_names(self) -> list[str]:
@@ -1410,14 +1830,92 @@ class LocalSafetensorsStore:
     def is_mlx_quantized(self) -> bool:
         return is_mlx_quantized_keys(self.tensor_names)
 
+    @property
+    def is_awq_quantized(self) -> bool:
+        return is_awq_quantized_keys(self.tensor_names, self.config)
+
+    def resolve_awq_triplet(self, key: str) -> tuple[str, str, str] | None:
+        if not self.is_awq_quantized or not key.endswith(".weight"):
+            return None
+        base = key[:-7]
+        qw = _resolve_key_in_map(self.weight_map, f"{base}.qweight")
+        if qw is None:
+            return None
+        actual_base = qw[:-8]
+        qz, sc = f"{actual_base}.qzeros", f"{actual_base}.scales"
+        if qz in self.weight_map and sc in self.weight_map:
+            return qw, qz, sc
+        return None
+
+    def is_tensor_awq_quantized(self, key: str) -> bool:
+        return self.resolve_awq_triplet(key) is not None
+
     def get_tensor_shape(self, key: str) -> list[int] | None:
         """Return tensor shape directly from local safetensors header without loading data."""
         from safetensors import safe_open
 
+        if self.is_awq_quantized and key.endswith(".weight"):
+            triplet = self.resolve_awq_triplet(key)
+            if triplet is not None:
+                qw_k, _, sc_k = triplet
+                with safe_open(str(self.weight_map[qw_k]), framework="pt", device="cpu") as f:
+                    qw_shape = [int(d) for d in f.get_slice(qw_k).get_shape()]
+                with safe_open(str(self.weight_map[sc_k]), framework="pt", device="cpu") as f:
+                    sc_shape = [int(d) for d in f.get_slice(sc_k).get_shape()]
+                if len(qw_shape) == 2 and len(sc_shape) == 2:
+                    return [sc_shape[1], qw_shape[0]]
+                return None
         if key not in self.weight_map:
             return None
         with safe_open(str(self.weight_map[key]), framework="pt", device="cpu") as f:
             return [int(d) for d in f.get_slice(key).get_shape()]
+
+    def read_tensor_slice_raw(
+        self,
+        key: str,
+        max_rows: int = 256,
+        row_offset: int = 0,
+    ) -> tuple[bytes, str, list[int]]:
+        """Read raw contiguous row bytes + native safetensors dtype directly from a local shard."""
+        if row_offset < 0:
+            raise ValueError(f"row_offset must be >= 0, got {row_offset}")
+        if key not in self.weight_map:
+            raise KeyError(f"Tensor {key!r} not found in local store {self.root}")
+        shard_path = self.weight_map[key]
+        with shard_path.open("rb") as f:
+            len_raw = f.read(8)
+            if len(len_raw) < 8:
+                raise RuntimeError(f"Truncated local safetensors header in {shard_path}")
+            hdr_len = struct.unpack("<Q", len_raw)[0]
+            hdr = parse_safetensors_header_bytes(f.read(hdr_len))
+            data_start = 8 + hdr_len
+            info = hdr[key]
+            dtype_name = str(info["dtype"])
+            shape = [int(d) for d in info["shape"]]
+            if len(shape) != 2:
+                raise ValueError(f"Expected 2D tensor for slice read, got {shape} for {key}")
+            total_rows, n_cols = shape
+            bpe_map = {"U32": 4, "I32": 4, "U8": 1, "I8": 1, "U16": 2, "I16": 2, "I64": 8, "U64": 8}
+            elem_bytes = _ST_DTYPES[dtype_name][1] if dtype_name in _ST_DTYPES else bpe_map.get(dtype_name)
+            if elem_bytes is None:
+                raise ValueError(f"Unsupported safetensors dtype for raw slice: {dtype_name}")
+            if row_offset >= total_rows or max_rows <= 0:
+                return b"", dtype_name, [0, n_cols]
+            take = min(int(max_rows), total_rows - int(row_offset))
+            s_off, e_off = info["data_offsets"]
+            if e_off < s_off:
+                raise RuntimeError(f"Invalid safetensors data_offsets [{s_off}, {e_off}] in {shard_path}")
+            nbytes = take * n_cols * elem_bytes
+            if nbytes == 0:
+                return b"", dtype_name, [take, n_cols]
+            start = data_start + s_off + int(row_offset) * n_cols * elem_bytes
+            if start + nbytes > data_start + e_off:
+                raise RuntimeError(f"Slice range exceeds tensor data_offsets in {shard_path}")
+            f.seek(start)
+            raw = f.read(nbytes)
+            if len(raw) < nbytes:
+                raise RuntimeError(f"Truncated tensor payload in {shard_path}: {len(raw)} < {nbytes}")
+            return raw, dtype_name, [take, n_cols]
 
     def is_tensor_mlx_quantized(self, key: str) -> bool:
         """Check whether THIS specific local tensor is stored as an MLX non-floating affine triplet."""
@@ -1468,7 +1966,14 @@ class LocalSafetensorsStore:
                 row = dequantize_mlx_affine(row, sc, bi, bits=bits, group_size=gs)
         return row.float()
 
-    def read_tensor_rows(self, key: str, n_rows: int, row_offset: int = 0) -> torch.Tensor:
+    def read_tensor_rows(
+        self,
+        key: str,
+        n_rows: int,
+        row_offset: int = 0,
+        *,
+        preserve_f64: bool = False,
+    ) -> torch.Tensor:
         """Read up to ``n_rows`` rows starting at ``row_offset`` from a local shard (unpacked if MLX)."""
         from safetensors import safe_open
 
@@ -1497,12 +2002,31 @@ class LocalSafetensorsStore:
                     bi = fb.get_slice(bk)[row_offset : row_offset + take].detach().cpu()
                 bits, gs = _mlx_quant_params(self.config)
                 rows = dequantize_mlx_affine(rows, sc, bi, bits=bits, group_size=gs)
+        if preserve_f64 and rows.dtype == torch.float64:
+            return rows.clone()
         return rows.float()
 
-    def load_tensors(self, keys: list[str] | None = None, unpack_mlx: bool = True) -> dict[str, torch.Tensor]:
+    def load_tensors(
+        self,
+        keys: list[str] | None = None,
+        unpack_mlx: bool = True,
+        unpack_awq: bool = True,
+    ) -> dict[str, torch.Tensor]:
         from safetensors import safe_open
 
-        wanted = self.tensor_names if keys is None else [k for k in keys if k in self.weight_map]
+        requested = self.tensor_names if keys is None else list(keys)
+        wanted: list[str] = []
+        awq_requests: list[tuple[str, str, str, str]] = []
+        for k in requested:
+            # Prioritize packed AWQ triplet over any coexisting shadowing '.weight' tensor!
+            if unpack_awq and keys is not None and self.is_awq_quantized and k.endswith(".weight"):
+                triplet = self.resolve_awq_triplet(k)
+                if triplet is not None:
+                    awq_requests.append((k, triplet[0], triplet[1], triplet[2]))
+                    continue
+            if k in self.weight_map:
+                wanted.append(k)
+
         # Include companion MLX scales/biases when unpacking
         load_set = set(wanted)
         if unpack_mlx and self.is_mlx_quantized:
@@ -1512,6 +2036,10 @@ class LocalSafetensorsStore:
                     if f"{base}.scales" in self.weight_map and f"{base}.biases" in self.weight_map:
                         load_set.add(f"{base}.scales")
                         load_set.add(f"{base}.biases")
+        for _, qw_k, qz_k, sc_k in awq_requests:
+            load_set.add(qw_k)
+            load_set.add(qz_k)
+            load_set.add(sc_k)
 
         by_shard: dict[Path, list[str]] = {}
         for k in load_set:
@@ -1526,7 +2054,17 @@ class LocalSafetensorsStore:
         if unpack_mlx and is_mlx_quantized_keys(list(raw.keys())):
             bits, gs = _mlx_quant_params(self.config)
             raw = dequantize_mlx_state_dict(raw, bits=bits, group_size=gs)
-        return {k: raw[k] for k in wanted if k in raw}
+
+        out = {k: raw[k] for k in wanted if k in raw}
+        if awq_requests:
+            awq_bits, awq_gs, awq_ver = awq_quant_params(self.config)
+            if awq_bits != 4 or awq_ver != "gemm":
+                raise ValueError(
+                    f"Unsupported AWQ quantization format (bits={awq_bits}, version={awq_ver!r}); only 4-bit GEMM is supported"
+                )
+            for req_k, qw_k, qz_k, sc_k in awq_requests:
+                out[req_k] = dequantize_awq_gemm(raw[qw_k], raw[qz_k], raw[sc_k], group_size=awq_gs)
+        return out
 
     def save_patched(self, patched_tensors: dict[str, torch.Tensor], output_path: str | Path) -> Path:
         """Write patched tensors to ``output_path``, rewriting only modified shards for directories."""

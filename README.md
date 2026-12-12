@@ -3,10 +3,14 @@
 
 **Inspect, autopsy, fingerprint, repair, and watermark neural network weights without running inference or downloading full checkpoints.**
 
-Remote, inference-free inspection of selected weight tensors over HTTP Range (no full checkpoint download; streamed payloads are typically `10–500 MB`, with higher peak RAM during float32 conversion and SVD) across `.safetensors`, **MLX 2/4/8-bit**, and **GGUF (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `BF16`, Ollama blobs)** up to 80B+ parameters. Built with [Weight Space Labs' Theta](https://github.com/weightspacelabs/theta) (`theta-200M`, optional extra `[mri]`).
+Remote, inference-free inspection of selected weight tensors over HTTP Range (no full checkpoint download; streamed payloads are typically `0.05–500 MB`, with higher peak RAM during float32 conversion and SVD) across `.safetensors`, **AutoAWQ 4-bit GEMM**, **MLX 2/4/8-bit**, and **GGUF (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `BF16`, Ollama blobs)** up to 671B+ parameters. Built with [Weight Space Labs' Theta](https://github.com/weightspacelabs/theta) (`theta-200M`, optional extra `[mri]`).
 
 | Command | Primary question |
 |---|---|
+| `anatomy-hf` | Was this checkpoint depth-upscaled or Frankenmerged, and what is its parent layer recipe? *(~0.5–4 MB)* |
+| `crystal-hf` | Are these declared BF16/F16 weights actually dequantized 4-bit or FP8 ("precision-laundered")? *(~1–7 MB)* |
+| `awq-hf` | What hidden calibration scales are folded into this AWQ checkpoint, and does it match its parent or rival uploaders? |
+| `chronometer-hf` | Do inactive tail embedding rows prove shared initialization and expose a scalar AdamW weight-decay fossil? |
 | `scan` / `scan-hf` | Does this checkpoint look statistically unusual without a parent? *(requires `[mri]`)* |
 | `compare-hf` | Which candidate parent best explains these sampled weights? |
 | `autopsy-hf` | Where and how did sampled attention, norm, head, and opt-in MLP weights change relative to a parent? |
@@ -37,7 +41,7 @@ Theta is a conditional variational autoencoder (cVAE) pretrained on 50,000 real 
 Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/). Tested on Apple Silicon (`mps`) and CUDA.
 
 ```bash
-# Lightweight core install (autopsy-hf, dna-hf, compare-hf, heal, heal-hf, sign, verify, verify-hf — zero wsl-theta required)
+# Lightweight core install (anatomy-hf, crystal-hf, awq-hf, chronometer-hf, autopsy-hf, dna-hf, compare-hf, heal, heal-hf, sign, verify, verify-hf — zero wsl-theta required)
 uv sync
 
 # Add Theta Weight MRI extra (enables scan, scan-hf, fit-atlas, pasteurize, heal --mode theta-svd)
@@ -201,6 +205,53 @@ Streaming `L16.o_proj` and `L16.v_proj` directly over HTTP Range (`~11` to `12 M
 | BF16 `NousResearch/Meta-Llama-3-8B-Instruct` (Llama 3.0) | 64.61 | 67.72 | 52.15 | 0.7032 |
 | BF16 `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated` | 64.52 | 67.61 | 52.15 | 0.7032 |
 | GGUF `Q4_K_M` `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF` (`12.3 MB`) | 64.51 | 67.60 | 52.17 | 0.7034 |
+
+---
+
+### Checkpoint Archaeology (`anatomy-hf`, `crystal-hf`, `awq-hf`, `chronometer-hf`)
+
+Four lightweight (`~0.05–7 MB` for blind anatomy/crystallography/rival AWQ, `~20 MB` for tail chronometry, `~40 MB/layer` for full AWQ Q/K/V de-folding; `0` bytes saved to disk, `0` GPU forward passes) structural and precision-forensic instruments that work on up to **671B-parameter** Hugging Face repos or local checkpoints:
+
+```bash
+# 1. Layer-Assembly Tomography: detect Frankenmerges & depth-upscaling seams blindly (~1 MB), or recover exact parent layer recipes
+uv run weight-mri anatomy-hf upstage/SOLAR-10.7B-Instruct-v1.0 --vs mistralai/Mistral-7B-v0.1 --fail-on-issue
+uv run weight-mri anatomy-hf alpindale/goliath-120b --fail-on-issue
+uv run weight-mri anatomy-hf Qwen/Qwen3-32B --fail-on-issue  # clean monolithic control (exit 0)
+
+# 2. Weight-Space Crystallography: catch 4-bit or blockwise-FP8 weights dequantized and re-saved as BF16 (~2–7 MB, zero parent)
+uv run weight-mri crystal-hf NeverSleep/MiquMaid-v2-2x70B-DPO --fail-on-laundered      # LAUNDERED_4BIT (u32=13, u64=26), exit 2
+uv run weight-mri crystal-hf unsloth/DeepSeek-R1-0528-BF16 --fail-on-laundered          # LAUNDERED_FP8_BLOCKWISE (u32=26, u64=43), exit 2
+uv run weight-mri crystal-hf Qwen/Qwen3-32B --fail-on-laundered                         # GENUINE_FLOATING_POINT (u32=32, u64=62), exit 0
+
+# 3. AWQ Calibration-Scale Recovery & Rival Uploader Fingerprinting (AutoAWQ 4-bit GEMM, zero autoawq dependency)
+uv run weight-mri awq-hf Qwen/Qwen2.5-7B-Instruct-AWQ --vs Qwen/Qwen2.5-7B-Instruct --layers 15 --fail-on-issue
+uv run weight-mri awq-hf solidrust/Mistral-7B-Instruct-v0.2-AWQ --vs TitanML/Mistral-7B-Instruct-v0.2-AWQ-4bit  # 47 KB!
+
+# 4. Dead-Row Attenuation Chronometer: prove shared initialization & read scalar AdamW decay fossils via held-out BF16 ULPs
+uv run weight-mri chronometer-hf nvidia/AceMath-7B-Instruct --vs Qwen/Qwen2.5-Math-7B
+uv run weight-mri chronometer-hf deepseek-ai/DeepSeek-R1-Distill-Qwen-7B --vs Qwen/Qwen2.5-Math-7B
+```
+
+---
+
+## Checkpoint Archaeology — Wild Hub Findings (`v0.6.0`)
+
+All measurements below were streamed live via commit-pinned HTTP Range with **0 bytes of model shards written to disk**:
+
+* **Layer-Assembly Tomography (`anatomy-hf`):** Cross-layer centered cosine of per-layer RMSNorm/LayerNorm weights cancels the shared positive RMSNorm baseline, exposing interior depth-upscaling sutures and cloned layer bands blindly (`0/5` false alarms across monolithic/SLERP controls `Qwen2.5-7B`, `Qwen3-32B`, `Llama-3.1-8B`, `DeepSeek-R1-0528-Qwen3-8B`, and `Marcoro14-7B-slerp`).
+  * `upstage/SOLAR-10.7B-Instruct-v1.0` (`1.25 MB`, post-instruction tuning): blind `L23 → L24` suture seam at **`-0.9415` (`z = 38.07`)**, blind offset-`+16` cloned band `L8..L23 == L24..L39` (`+0.9987`), and exact `--vs mistralai/Mistral-7B-v0.1` recovery of **`parent[0..23] + parent[8..31]` (`48/48` exact, mean cos `+0.9946`)**.
+  * `alpindale/goliath-120b` (240 GB, `4.28 MB` streamed) & `grimulkan/Goliath-longLORA-120b-rope8-32k-fp16`: **`66` exact cloned layer pairs (`offset=+8, cos=1.0000`)** and `8–10` sharp seams surviving 32k LongLoRA fine-tuning.
+* **Weight-Space Crystallography (`crystal-hf`):** Measures contiguous 32- and 64-element non-zero value cardinality (`u32`, `u64`) directly on native raw tensor bytes (pairing non-zero block counting with a `zero_frac >= 25%` sparsity guard and constant-tensor check to avoid false alarms on pruned or degenerate matrices) plus native BF16 even-LSB parity (`LSB0%`).
+  * **4-bit precision laundering caught in a 140B BF16 release:** `NeverSleep/MiquMaid-v2-2x70B-DPO` (280 GB declared `BF16`, `6.84 MB` streamed in `6.1s`) flags **`LAUNDERED_4BIT` (`u32 = 13.0–14.0, u64 = 26.0` across L20/L40/L59)** — preserving the 4-bit lattice fossil of its leaked quantized Miqu ancestry even after MoE upcycling and DPO.
+  * **Blockwise-128 FP8 → BF16 caught on 1.34 TB releases:** `unsloth/DeepSeek-R1-0528-BF16` (`9.2s`, `6.84 MB`), `arcee-ai/DeepSeek-R1-bf16`, `arcee-ai/DeepSeek-V3-0324-bf16`, and `unsloth/DeepSeek-V3.1-BF16` all land cleanly at **`u32 = 26.0, u64 = 43.0–44.0` (`LAUNDERED_FP8_BLOCKWISE`)**, vs. **`u32 = 32.0, u64 = 62.0`** on genuine native BF16 flagships (`Qwen3-32B`, `Qwen2.5-7B-Instruct`, `NVIDIA-Nemotron-3-Super-120B-A12B-BF16`, `DeepSeek-R1-0528-Qwen3-8B`).
+  * **Honest BF16 `LSB0%` calibration:** Native `FP16 → BF16` casting (`upstage/SOLAR-10.7B-v1.0` cast to BF16: `62.42%`) produces the same even-LSB bias as equal-weight BF16 checkpoint averaging (`NousResearch/Meta-Llama-3.1-8B-Instruct`: `63.16%`), while continuous FP32 SLERP merges (`Marcoro14-7B-slerp`: `50.06%`) stay unbiased. `crystal-hf` therefore reports high `LSB0%` strictly as informational **`BF16_GRID_COARSENED_OR_AVERAGED`** (never firing `--fail-on-laundered`).
+* **AWQ Calibration-Scale Recovery & Gauge De-Folding (`awq-hf`):** Recovers AutoAWQ's hidden diagonal scaling vector `s_hat = gamma_parent / gamma_awq` (sign-preserving across negative RMSNorm entries) from `7 KB` `input_layernorm` weights and validates it against unpacked 4-bit GEMM Q/K/V projections:
+  * `Qwen/Qwen2.5-7B-Instruct-AWQ` vs. `Qwen/Qwen2.5-7B-Instruct` (`L15`): **`r(s_hat, s_tilde) = +0.9993 / +0.9994 / +0.9986`** across `q/k/v_proj`, collapsing apparent weight drift **`51.21% → 11.47%` (`4.47×` reduction)** back to the pure 4-bit quantization floor (`MLX 4-bit` control: `norm_ratio_std = 0.000000`, `9.68%` drift) while correlating with `bartowski`'s independent `.imatrix` RMS at **`log r = +0.8377` (`L15`) and `+0.9368` (`L25`)**.
+  * **Rival AWQ uploader fingerprinting (`47 KB` total, `3.3s`):** `solidrust/Mistral-7B-Instruct-v0.2-AWQ` vs. `TitanML/Mistral-7B-Instruct-v0.2-AWQ-4bit` hits **`IDENTICAL_CALIBRATION_SCALES` (`std(log ratio) = 0.00006`, `cos = 1.000000`)**, while `cyankiwi/Llama-3.1-8B-Instruct-AWQ-INT4` (`llm-compressor`) diverges sharply from `hugging-quants` (`AutoAWQ`) (`r = 0.38–0.60`).
+* **Dead-Row Attenuation Chronometer (`chronometer-hf`):** Uses inactive tail embedding rows (automatically excluding zero-padded rows) to verify shared initialization via exact frozen rows or 50/50 held-out BF16 ULP prediction under a single fitted scalar `g ≈ Π(1 - η_t λ)`:
+  * `Qwen/Qwen2.5-Math-7B` vs. `Qwen/Qwen2.5-7B`: `50` decayed rows, `g = 0.000448` (`rel IQR = 0.0167%`), held-out **`100.0% ≤ 2-ULP` (`98.3% ≤ 1-ULP`, `54.6%` exact `0-ULP`)** vs. `0.0%` unscaled parent.
+  * `nvidia/AceMath-7B-Instruct` vs. `Qwen/Qwen2.5-Math-7B`: `1,017` decayed rows, `g = 0.987143` (`rel IQR = 0.0094%`, `-ln(g) = 0.01294`), held-out **`96.7% ≤ 2-ULP` (`86.1%` exact `0-ULP`)** vs. `0.7%` unscaled parent (`11.7s`).
+  * `deepseek-ai/DeepSeek-R1-Distill-Qwen-7B` (`925` bit-identical rows) and `open-thoughts/OpenThinker-7B` (`1,071` bit-identical rows vs. `Qwen2.5-7B-Instruct`) flag **`SHARED_INIT_EXACT_FROZEN_ROWS`** (`11.4s`).
 
 ---
 
@@ -443,7 +494,8 @@ All three Weight Space Labs checkpoints work out of the box via `--theta` (add `
 * **Tiny cold stego across unrelated training seeds:** Hiding a `0.3%` payload in one layer of an independently seeded full ResNet-18 falls below seed-to-seed variance cold (`~0.50` whole-file AUROC), although it localizes at `0.916` AUROC inside the suspect layer.
 * **LoRA full round-trip washout:** Across all three Theta sizes (`200M`, `1B`, `3B`), `lora_A` reconstructs cleanly (`cos ≈ 0.84` to `0.91`), while small zero-padded `lora_B` matrices wash out (`cos <= 0.26`), which is why surgical mode is required for LoRAs.
 * **Parent-diff vs. cold scanning:** When you already have the exact parent checkpoint and an attack edits only sparse rows, a direct `||w - w_parent||` diff spots it immediately. Theta's advantage is blind and atlas-calibrated scanning (when no trusted parent is available) plus zero-data surgical repair.
-* **Format coverage:** Native streaming decoders cover `BF16`, `F16`, `F32`, `F64`, MLX `2/4/8-bit`, and GGUF `F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K`. FP8 safetensors (`F8_E4M3`/`F8_E5M2`) and llama.cpp `IQ*` sub-quants are not decoded yet.
+* **Format coverage:** Native streaming decoders cover `BF16`, `F16`, `F32`, `F64`, `F8_E4M3` (raw crystallography / float decoding), **AutoAWQ 4-bit GEMM**, MLX `2/4/8-bit`, and GGUF `F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K`. Non-GEMM AWQ (Marlin/GEMV), `F8_E5M2`, and llama.cpp `IQ*` sub-quants are not decoded yet.
+* **Scope of Checkpoint Archaeology (`anatomy-hf`, `crystal-hf`, `awq-hf`, `chronometer-hf`):** `anatomy-hf` inspects per-layer RMSNorm/LayerNorm geometry and therefore catches depth-upscaling and layer-stitched Frankenmerges on homogeneous layer stacks (not weight-space SLERP/TIES merges that preserve native layer ordering; alternating hybrid architectures with low adjacent-layer continuity `< 0.70` skip blind seam/clone alarms as `HETEROGENEOUS_HYBRID_SKIPPED` unless `--vs parent` is supplied). `crystal-hf` flags low-cardinality 4-bit and blockwise-FP8 lattice fossils in declared floating-point weights using non-zero block uniqueness plus sparsity (`zero_frac >= 25%`) and constant-tensor guards, while BF16 `LSB0%` parity is reported strictly as informational grid-coarsening/averaging history because `FP16 → BF16` casting and equal-weight BF16 averaging produce the same even-LSB signature. `awq-hf` supports 4-bit AutoAWQ GEMM layouts and reports scale correlations rather than certified output-error bounds (diagonal `imatrix` rankings can reverse under small worst-case off-diagonal activation correlations). `chronometer-hf` measures the cumulative decay product `g ≈ Π(1 - η_t λ)` on un-updated tail embedding rows — `λ` and `Σ η_t` are not separately identifiable, `g >= 1.0` is reported as uniform rescaling (`SHARED_INIT_SCALAR_SCALED`) rather than decay, and tied or heavily retrained embeddings may retain no inactive dead rows.
 * **Scope of `heal`, `sign`, `autopsy-hf` (`--decode`, `--include-down-proj`, `--check-lockin`), and `dna-hf`:** `heal --mode orth` specifically cancels rank-1 over-ablation scars (`α > 1`) and `heal --mode theta-svd` targets over-fused low-rank LoRAs; neither repairs full-rank catastrophic forgetting from bad pretraining. `sign` is a high-SNR provenance watermark that survives quantization, merging, DARE, pruning, and abliteration, not cryptographic DRM against an adversary willing to destroy model quality via heavy full-rank retraining or white-box key theft. `autopsy-hf --decode` requires a low-rank directional weight edit (`top8_e >= 40%`, cleanly skipping diffuse full-rank fine-tunes and quantization noise) and probes a curated static vocabulary bank plus optional `--tokens`, rather than running full-vocabulary text generation. `autopsy-hf --include-down-proj` samples 6 fixed dense `mlp.down_proj` layers by default (`[5, 6, 7, 8, 15, last_layer]`, customizable via `--layers`; MoE routed experts skip cleanly as `MLP_CHANNEL_UNSUPPORTED`) and reports **descriptive edit geometry only** — a benign MLP-only LoRA can look geometrically identical to MEMIT, BadEdit, or RMU. `--check-lockin` is an experimental `L_last` column-edit specialist calibrated across 8 clean models (`0/8` FPs above `0.85`), with no general recall on multi-layer or SFT backdoors outside final-layer lexical injection. `dna-hf` requires an unfrozen unembedding matrix (`lm_head` or tied `embed_tokens`; merged LoRAs with `rel_lm < 0.01%` are auto-flagged `LM_HEAD_FROZEN`), measures **training-corpus and teacher lexical DNA** rather than an unforgeable secret watermark (long-CoT teachers sharing similar reasoning vocabulary or identical prompt pools correlate accordingly), and has a micro-data floor under ~1,000 examples where models cluster with fellow micro-distills (`s1.1-7B ↔ LIMO-32B`) rather than 800k-sample distills.
 
 ---
