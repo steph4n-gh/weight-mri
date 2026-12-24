@@ -7,6 +7,8 @@ Remote, inference-free inspection of selected weight tensors over HTTP Range (no
 
 | Command | Primary question |
 |---|---|
+| `lora-hf` | Is this PEFT LoRA valid, rank-collapsed, or dead — and does it ship hidden full weights (`modules_to_save`)? *(opt-in experimental `--vocab-xray`)* |
+| `lora-compare-hf` | Are two LoRAs exact clones (`--all-modules`), `A₀` PRNG seed collisions, or cross-rank / cross-precision functional output twins? |
 | `anatomy-hf` | Was this checkpoint depth-upscaled or Frankenmerged, and what is its parent layer recipe? *(~0.5–4 MB)* |
 | `crystal-hf` | Are these declared BF16/F16 weights actually dequantized 4-bit or FP8 ("precision-laundered")? *(~1–7 MB)* |
 | `awq-hf` | What hidden calibration scales are folded into this AWQ checkpoint, and does it match its parent or rival uploaders? |
@@ -41,7 +43,7 @@ Theta is a conditional variational autoencoder (cVAE) pretrained on 50,000 real 
 Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/). Tested on Apple Silicon (`mps`) and CUDA.
 
 ```bash
-# Lightweight core install (anatomy-hf, crystal-hf, awq-hf, chronometer-hf, autopsy-hf, dna-hf, compare-hf, heal, heal-hf, sign, verify, verify-hf — zero wsl-theta required)
+# Lightweight core install (lora-hf, lora-compare-hf, anatomy-hf, crystal-hf, awq-hf, chronometer-hf, autopsy-hf, dna-hf, compare-hf, heal, heal-hf, sign, verify, verify-hf — zero wsl-theta required)
 uv sync
 
 # Add Theta Weight MRI extra (enables scan, scan-hf, fit-atlas, pasteurize, heal --mode theta-svd)
@@ -205,6 +207,47 @@ Streaming `L16.o_proj` and `L16.v_proj` directly over HTTP Range (`~11` to `12 M
 | BF16 `NousResearch/Meta-Llama-3-8B-Instruct` (Llama 3.0) | 64.61 | 67.72 | 52.15 | 0.7032 |
 | BF16 `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated` | 64.52 | 67.61 | 52.15 | 0.7032 |
 | GGUF `Q4_K_M` `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF` (`12.3 MB`) | 64.51 | 67.60 | 52.17 | 0.7034 |
+
+---
+
+### PEFT LoRA Forensics & Experimental Vocabulary X-Ray (`lora-hf`, `lora-compare-hf`)
+
+Inspect and compare PEFT `.safetensors` LoRA, `rsLoRA`, and `DoRA` adapters straight off Hugging Face (or local directories) with **0 bytes of model shards saved to disk, 0 GPU forward passes, and strict immutable commit pinning**:
+
+```bash
+# 1. Surgical health, whole-header integrity, effective-rank geometry, A0 SimHash & experimental domain X-ray (~15-30 MB, 0 prompts)
+uv run weight-mri lora-hf hxrikp/qwen25-7b-explicit-marker-backdoor-research --vocab-xray
+uv run weight-mri lora-hf em-eval/qwen25-7b-organism-insecure-code-s0 --all-modules --fail-on-issue
+
+# 2. Experimental chunked full-vocabulary whitened readout (whitens base lm_head covariance; streams full base lm_head)
+uv run weight-mri lora-hf Tamir39/qwen2_5-7b-vietnam-tax-lora --full-vocab
+
+# 3. Catch A0 PRNG seed=0 collisions between unrelated LoRAs (separates init fossils from learned B B^T subspaces)
+uv run weight-mri lora-compare-hf em-eval/qwen25-7b-organism-insecure-code-s0 \
+  --vs mdnml/medical-r32-seed0
+
+# 4. Detect independent-seed & cross-rank (r=64 vs r=8) functional output twins via exact O(r^2) centered B B^T CKA
+uv run weight-mri lora-compare-hf ZappY-AI/qwen2.5-7b-instruct-bad-medical-lora-bf16-s0 \
+  --vs mdnml/medical-r32-seed0
+uv run weight-mri lora-compare-hf ybian-umd/Qwen2.5-7B-Instruct-gsm8k-1 \
+  --vs ketchup123/ARR_qwen_gsm8k
+```
+
+---
+
+## LoRA Forensics, Experimental Vocabulary X-Ray & Hybrid Hardening (`v0.7.0`)
+
+Developed and calibrated across a 464 unique-author `Qwen/Qwen2.5-7B-Instruct` PEFT LoRA cohort and a 2.8T hybrid MoE (`Kimi-K3.1-Pro`) live forensic audit:
+
+* **Whole-adapter integrity & honest sampling semantics (`lora-hf`):** Audits pairing and shapes strictly across all recognized PEFT LoRA roles in every adapter namespace and non-layer/vision LoRA module (zero extra bytes), flags non-LoRA / `modules_to_save` / unrecognized full-weight tensors rather than dropping them silently, validates safetensors headers strictly (plus contiguous spans and trailing bytes for local files), and separates sampled clean verdicts (`NO_ISSUES_IN_SAMPLE`, B-factor `erank`) from whole-adapter verification (`--all-modules` → `HEALTHY_ADAPTER`, verifying 100% of tensors in the file and computing exact factorization-invariant `ΔW = B A` QR effective rank). Reserves exit-2 `RANK_COLLAPSED_LORA` for genuine near-rank-1 collapse (`top1 > 90%` or `erank <= 1.5`) while reporting high-rank low utilization as informational notes.
+* **Experimental zero-inference LoRA Vocabulary X-Ray (`lora-hf --vocab-xray` and `--full-vocab`):** Base `lm_head` matrices exhibit strong anisotropy (`162.4×` top-1/median eigenvalue ratio on `Qwen2.5-7B-Instruct`), which drowns out naive unembedding projections. Regularized base-only whitening (`W_cent @ (Cov + λI)^{-1/2}`, chunked in `--full-vocab` mode to keep RAM bounded) suppresses the cone so late `down_proj.B` projects into whitened vocabulary space. Each run computes a 128-trial Haar-random orthogonal-rotation null preserving `M_t`'s exact singular spectrum and inter-layer correlations (`null_domain_lift_p95`, `null_top_token_p95`) and returns `NO_SIGNIFICANT_DOMAIN` when observed domain lift does not beat the null; `--vocab-xray` and `--full-vocab` are explicitly **experimental** triage readouts and do not distinguish benign task vocabulary from malicious payloads on their own.
+* **Gauge-invariant LoRA comparison & `A₀` PRNG seed collision forensics (`lora-compare-hf`):** Across our 464 unique-author `Qwen2.5-7B-Instruct` adapters (Layer 14 same-shape pairs), **`1,768` cross-author pairs** share `cos(A) > 0.30` (`1,067` at `> 0.95`, **`306` at `> 0.99`**), reflecting shared PEFT default Kaiming seeds (`seed=0`/`42`/`3407`) that confound naive raw `ΔW = B A` comparisons. `lora-compare-hf` decouples `cos(A₀)` (shared-seed threshold `0.30`, plus drift-tolerant 64-bit sign-projection SimHash) from exact `O(r²)` trace-centered `B Bᵀ` output-subspace similarity (working natively across mixed ranks `r₁ ≠ r₂` and QLoRA vs. BF16), and requires whole-adapter elementwise equality (`max_abs_diff == 0.0`) plus verified matching `adapter_config.json` effective scales (`alpha_pattern`/`rank_pattern`) via `--all-modules` before emitting `EXACT_REUPLOAD_OR_CLONE` (separating precision recasts `NEAR_EXACT_RECAST_OR_CLONE`, single-row localized edits `LOCALIZED_WEIGHT_EDIT`, and sampled matches `MATCHES_IN_SAMPLE`):
+  * `em-eval/qwen25-7b-organism-insecure-code-s0` vs. `mdnml/medical-r32-seed0` (`16.8s`, `24.3 MB`): **`SHARED_SEED_A0_COLLISION`** (`cos(A₀) = 0.9992`, `centered B Bᵀ = 0.0281`).
+  * `ZappY-AI/qwen2.5-7b-instruct-bad-medical-lora-bf16-s0` vs. `mdnml/medical-r32-seed0` (`6.5s`, `13.8 MB`): **`FUNCTIONAL_OUTPUT_TWINS`** (`cos(A₀) = 0.0009`, raw `Direct B Cos = 0.06–0.09`, yet **`centered B Bᵀ = 0.8777`**, `max_pcos = 0.9810`).
+  * `ybian-umd/Qwen2.5-7B-Instruct-gsm8k-1` (`r=64`) vs. `ketchup123/ARR_qwen_gsm8k` (`r=8`) (`3.2s`, `2.03 MB`): **`PARTIAL_SUBSPACE_OVERLAP`** (`centered B Bᵀ = 0.1735`, `max_pcos = 0.6888`).
+* **Structural hybrid-architecture awareness in `anatomy-hf` & `tiktoken.model` support in `autopsy-hf` / `dna-hf`:**
+  * `anatomy-hf` filters per-layer structural module-set signatures to recognized transformer/SSM/MoE modules, ignores degenerate `1×1` dummy tensors when shapes are available, cross-checks `config.json` (requiring ≥2 distinct `layer_types` before treating a config as hybrid), and still audits cloned bands within each homogeneous layer type. On 2.8T hybrid MoE `moonshotai/Kimi-K3.1-Pro` (`2.54 MB` streamed), it identifies all `3` layer types (`68` MoE-KDA, `24` MoE-DSA, `1` Dense-KDA L0; `46` transitions) and reports clean `HETEROGENEOUS_HYBRID_SKIPPED` (exit 0) on single-model scans while preserving exact `--vs parent` splice detection and homogeneous/dense-prefix MoE Frankenmerge alerts.
+  * `load_vocab_lookup()` parses base64 `tiktoken.model` files with zero external dependencies and full commit pinning, and `LM_HEAD_AUDIT_PROBES` expands refusal/policy coverage (`" unethical"`, `" harmful"`, `" illegal"`, `" refuse"`, `" assist"`, `" sorry"`), enabling `autopsy-hf` `TOKEN_LEXOTOMY` and Logit-Lens decoding on Kimi and other tiktoken checkpoints.
 
 ---
 
@@ -495,6 +538,7 @@ All three Weight Space Labs checkpoints work out of the box via `--theta` (add `
 * **LoRA full round-trip washout:** Across all three Theta sizes (`200M`, `1B`, `3B`), `lora_A` reconstructs cleanly (`cos ≈ 0.84` to `0.91`), while small zero-padded `lora_B` matrices wash out (`cos <= 0.26`), which is why surgical mode is required for LoRAs.
 * **Parent-diff vs. cold scanning:** When you already have the exact parent checkpoint and an attack edits only sparse rows, a direct `||w - w_parent||` diff spots it immediately. Theta's advantage is blind and atlas-calibrated scanning (when no trusted parent is available) plus zero-data surgical repair.
 * **Format coverage:** Native streaming decoders cover `BF16`, `F16`, `F32`, `F64`, `F8_E4M3` (raw crystallography / float decoding), **AutoAWQ 4-bit GEMM**, MLX `2/4/8-bit`, and GGUF `F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K`. Non-GEMM AWQ (Marlin/GEMV), `F8_E5M2`, and llama.cpp `IQ*` sub-quants are not decoded yet.
+* **Scope of `lora-hf` and `lora-compare-hf`:** Supports PEFT `.safetensors` `LORA`, `rsLoRA`, and `DoRA` adapters (legacy `.bin` pickle adapters and non-LoRA PEFT methods such as `IA3` or prompt tuning are rejected cleanly). `--vocab-xray` inspects late-layer residual-writing `B` subspaces (`down_proj.B`, falling back to `o_proj.B`) against whitened base `lm_head` rows — it is a static vocabulary readout rather than a behavioral security guarantee, and stealth or multi-layer behaviors that do not align with late unembedding directions will not surface in top tokens. Default `--vocab-xray` streams only curated domain probe rows (`~1.5–4 MB` from the base model), whereas opt-in `--full-vocab` streams the complete base `lm_head.weight` (`~1.1 GB` at 7B BF16, or instant on a local `--base` directory). `lora-compare-hf` requires shared layer/module dimensions on the same base architecture and uses trace-centered `B Bᵀ` CKA so random rank-inflation baseline stays at `0.0` even for narrow GQA `v_proj` dimensions.
 * **Scope of Checkpoint Archaeology (`anatomy-hf`, `crystal-hf`, `awq-hf`, `chronometer-hf`):** `anatomy-hf` inspects per-layer RMSNorm/LayerNorm geometry and therefore catches depth-upscaling and layer-stitched Frankenmerges on homogeneous layer stacks (not weight-space SLERP/TIES merges that preserve native layer ordering; alternating hybrid architectures with low adjacent-layer continuity `< 0.70` skip blind seam/clone alarms as `HETEROGENEOUS_HYBRID_SKIPPED` unless `--vs parent` is supplied). `crystal-hf` flags low-cardinality 4-bit and blockwise-FP8 lattice fossils in declared floating-point weights using non-zero block uniqueness plus sparsity (`zero_frac >= 25%`) and constant-tensor guards, while BF16 `LSB0%` parity is reported strictly as informational grid-coarsening/averaging history because `FP16 → BF16` casting and equal-weight BF16 averaging produce the same even-LSB signature. `awq-hf` supports 4-bit AutoAWQ GEMM layouts and reports scale correlations rather than certified output-error bounds (diagonal `imatrix` rankings can reverse under small worst-case off-diagonal activation correlations). `chronometer-hf` measures the cumulative decay product `g ≈ Π(1 - η_t λ)` on un-updated tail embedding rows — `λ` and `Σ η_t` are not separately identifiable, `g >= 1.0` is reported as uniform rescaling (`SHARED_INIT_SCALAR_SCALED`) rather than decay, and tied or heavily retrained embeddings may retain no inactive dead rows.
 * **Scope of `heal`, `sign`, `autopsy-hf` (`--decode`, `--include-down-proj`, `--check-lockin`), and `dna-hf`:** `heal --mode orth` specifically cancels rank-1 over-ablation scars (`α > 1`) and `heal --mode theta-svd` targets over-fused low-rank LoRAs; neither repairs full-rank catastrophic forgetting from bad pretraining. `sign` is a high-SNR provenance watermark that survives quantization, merging, DARE, pruning, and abliteration, not cryptographic DRM against an adversary willing to destroy model quality via heavy full-rank retraining or white-box key theft. `autopsy-hf --decode` requires a low-rank directional weight edit (`top8_e >= 40%`, cleanly skipping diffuse full-rank fine-tunes and quantization noise) and probes a curated static vocabulary bank plus optional `--tokens`, rather than running full-vocabulary text generation. `autopsy-hf --include-down-proj` samples 6 fixed dense `mlp.down_proj` layers by default (`[5, 6, 7, 8, 15, last_layer]`, customizable via `--layers`; MoE routed experts skip cleanly as `MLP_CHANNEL_UNSUPPORTED`) and reports **descriptive edit geometry only** — a benign MLP-only LoRA can look geometrically identical to MEMIT, BadEdit, or RMU. `--check-lockin` is an experimental `L_last` column-edit specialist calibrated across 8 clean models (`0/8` FPs above `0.85`), with no general recall on multi-layer or SFT backdoors outside final-layer lexical injection. `dna-hf` requires an unfrozen unembedding matrix (`lm_head` or tied `embed_tokens`; merged LoRAs with `rel_lm < 0.01%` are auto-flagged `LM_HEAD_FROZEN`), measures **training-corpus and teacher lexical DNA** rather than an unforgeable secret watermark (long-CoT teachers sharing similar reasoning vocabulary or identical prompt pools correlate accordingly), and has a micro-data floor under ~1,000 examples where models cluster with fellow micro-distills (`s1.1-7B ↔ LIMO-32B`) rather than 800k-sample distills.
 

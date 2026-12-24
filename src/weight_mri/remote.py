@@ -19,6 +19,7 @@ import re
 import struct
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -97,7 +98,7 @@ SUPPORTED_GGUF_TYPES: frozenset[int] = frozenset(_GGUF_BLOCK_SPEC.keys())
 
 
 def _hf_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
-    headers = {"User-Agent": "weight-mri/0.6"}
+    headers = {"User-Agent": "weight-mri/0.7"}
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -136,7 +137,8 @@ def _record_commit(current: str | None, observed: str | None, context: str = "re
 
 
 class _CommitRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Capture Hugging Face's ``X-Repo-Commit`` header on 302 LFS/Xet redirects (0 extra requests)."""
+    """Capture Hugging Face's ``X-Repo-Commit`` header on 302 LFS/Xet redirects (0 extra requests)
+    and strip ``Authorization`` whenever a redirect changes scheme or host:port."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -147,7 +149,15 @@ class _CommitRedirectHandler(urllib.request.HTTPRedirectHandler):
         vc = _validate_commit(c)
         if vc:
             self.commit = _record_commit(self.commit, vc, context="HTTP redirect")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            orig_u = urllib.parse.urlsplit(req.full_url)
+            new_u = urllib.parse.urlsplit(new_req.full_url)
+            if (orig_u.scheme.lower(), orig_u.netloc.lower()) != (new_u.scheme.lower(), new_u.netloc.lower()):
+                for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                    for hk in [k for k in hdr_dict if k.lower() == "authorization"]:
+                        hdr_dict.pop(hk, None)
+        return new_req
 
 
 def _open_url_with_commit(req: urllib.request.Request, timeout: int):
@@ -288,8 +298,119 @@ def http_range(url: str, start: int, end: int, timeout: int = 120, retries: int 
     return data
 
 
-def parse_safetensors_header_bytes(header_bytes: bytes) -> dict[str, Any]:
-    return json.loads(header_bytes.decode("utf-8"))
+MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
+
+_ALL_ST_DTYPE_BYTES: dict[str, int] = {
+    **{k: v[1] for k, v in _ST_DTYPES.items()},
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E5M2": 1,
+    "F8_E4M3": 1,
+    "U16": 2,
+    "I16": 2,
+    "U32": 4,
+    "I32": 4,
+    "U64": 8,
+    "I64": 8,
+}
+
+
+def validate_safetensors_header_len(hdr_len: int, context: str = "safetensors") -> int:
+    """Validate an unpacked uint64 safetensors JSON header length before reading."""
+    if hdr_len <= 0 or hdr_len > MAX_SAFETENSORS_HEADER_BYTES:
+        raise ValueError(
+            f"Invalid safetensors header length ({hdr_len} bytes; max {MAX_SAFETENSORS_HEADER_BYTES}) for {context}"
+        )
+    return int(hdr_len)
+
+
+def parse_safetensors_header_bytes(
+    header_bytes: bytes,
+    *,
+    data_size: int | None = None,
+    context: str = "safetensors",
+) -> dict[str, Any]:
+    if len(header_bytes) > MAX_SAFETENSORS_HEADER_BYTES:
+        raise ValueError(
+            f"Safetensors header exceeds {MAX_SAFETENSORS_HEADER_BYTES} bytes ({len(header_bytes)}) for {context}"
+        )
+    try:
+        hdr = json.loads(header_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed safetensors JSON header for {context}: {exc}") from exc
+    if not isinstance(hdr, dict):
+        raise ValueError(f"Safetensors header must be a JSON object (got {type(hdr).__name__}) for {context}")
+
+    non_empty_spans: list[tuple[int, int, str]] = []
+    for k, info in hdr.items():
+        if k == "__metadata__":
+            if info is not None and not isinstance(info, dict):
+                raise ValueError(f"Safetensors __metadata__ must be an object for {context}")
+            continue
+        if not isinstance(info, dict):
+            raise ValueError(f"Safetensors entry {k!r} must be an object for {context}")
+        dt = info.get("dtype")
+        sh = info.get("shape")
+        offs = info.get("data_offsets")
+        if not isinstance(dt, str) or not dt:
+            raise ValueError(f"Safetensors entry {k!r} has invalid dtype {dt!r} for {context}")
+        if not isinstance(sh, list) or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in sh):
+            raise ValueError(f"Safetensors entry {k!r} has invalid shape {sh!r} for {context}")
+        if (
+            not isinstance(offs, list)
+            or len(offs) != 2
+            or any(isinstance(x, bool) or not isinstance(x, int) for x in offs)
+        ):
+            raise ValueError(f"Safetensors entry {k!r} has invalid data_offsets {offs!r} for {context}")
+        s, e = int(offs[0]), int(offs[1])
+        if s < 0 or e < s:
+            raise ValueError(f"Safetensors entry {k!r} has invalid data_offsets [{s}, {e}] for {context}")
+        if data_size is not None and e > data_size:
+            raise ValueError(
+                f"Safetensors entry {k!r} data_offsets [{s}, {e}] exceed payload size {data_size} for {context}"
+            )
+        bpe = _ALL_ST_DTYPE_BYTES.get(dt)
+        if bpe is not None:
+            numel = 1
+            for d in sh:
+                numel *= int(d)
+            exp = numel * bpe
+            if (e - s) != exp:
+                raise ValueError(
+                    f"Safetensors entry {k!r} byte length {e - s} != expected {exp} for {dt} {sh} in {context}"
+                )
+        if e > s:
+            non_empty_spans.append((s, e, k))
+
+    if len(non_empty_spans) > 1:
+        non_empty_spans.sort(key=lambda x: (x[0], x[1]))
+        prev_s, prev_e, prev_k = non_empty_spans[0]
+        for s, e, k in non_empty_spans[1:]:
+            if s < prev_e:
+                raise ValueError(
+                    f"Overlapping safetensors data_offsets in {context}: "
+                    f"{prev_k!r} [{prev_s}, {prev_e}] overlaps {k!r} [{s}, {e}]"
+                )
+            if data_size is not None and s > prev_e:
+                raise ValueError(
+                    f"Undeclared byte gap [{prev_e}, {s}] between {prev_k!r} and {k!r} in {context}"
+                )
+            prev_s, prev_e, prev_k = s, e, k
+    elif non_empty_spans:
+        prev_s, prev_e, prev_k = non_empty_spans[0]
+    else:
+        prev_s, prev_e, prev_k = 0, 0, ""
+
+    if data_size is not None:
+        first_s = non_empty_spans[0][0] if non_empty_spans else 0
+        if first_s != 0:
+            raise ValueError(f"Undeclared leading byte gap [0, {first_s}] in {context}")
+        if prev_e != data_size:
+            raise ValueError(
+                f"Undeclared trailing bytes in {context}: tensor payload ends at {prev_e}, file payload is {data_size} bytes"
+            )
+    return hdr
 
 
 def decode_safetensors_tensor(
@@ -1155,12 +1276,10 @@ def open_hf_safetensors(
     if len(len_bytes) < 8:
         raise RuntimeError(f"Truncated safetensors header length ({len(len_bytes)} < 8 bytes) for {repo_id}/{single_file}")
     url = f"{_base_url()}/{single_file}"
-    hdr_len = struct.unpack("<Q", len_bytes)[0]
-    if hdr_len <= 0:
-        raise RuntimeError(f"Invalid safetensors header length ({hdr_len}) for {repo_id}/{single_file}")
+    hdr_len = validate_safetensors_header_len(struct.unpack("<Q", len_bytes)[0], f"{repo_id}/{single_file}")
     hdr_raw, commit_hdr = _http_range_with_commit(url, 8, 8 + hdr_len - 1)
     resolved_commit = _record_commit(resolved_commit, commit_hdr, context=f"{repo_id}/{single_file}")
-    hdr = parse_safetensors_header_bytes(hdr_raw)
+    hdr = parse_safetensors_header_bytes(hdr_raw, context=f"{repo_id}/{single_file}")
     wmap = {k: single_file for k in hdr if k != "__metadata__"}
     return RemoteSafetensorsIndex(
         repo_id=repo_id,
@@ -1236,12 +1355,10 @@ def _get_shard_header(idx: RemoteSafetensorsIndex, base_url: str, shard: str) ->
         raise RuntimeError(f"Truncated safetensors header length ({len(len_bytes)} < 8 bytes) for {idx.repo_id}/{shard}")
     eff_base = f"https://huggingface.co/{idx.repo_id}/resolve/{idx.effective_revision}"
     url = f"{eff_base}/{shard}"
-    hdr_len = struct.unpack("<Q", len_bytes)[0]
-    if hdr_len <= 0:
-        raise RuntimeError(f"Invalid safetensors header length ({hdr_len}) for {idx.repo_id}/{shard}")
+    hdr_len = validate_safetensors_header_len(struct.unpack("<Q", len_bytes)[0], f"{idx.repo_id}/{shard}")
     hdr_raw, commit2 = _http_range_with_commit(url, 8, 8 + hdr_len - 1)
     idx.record_commit(commit2, context=f"{idx.repo_id}/{shard} header")
-    hdr = parse_safetensors_header_bytes(hdr_raw)
+    hdr = parse_safetensors_header_bytes(hdr_raw, context=f"{idx.repo_id}/{shard}")
     data_start = 8 + hdr_len
     idx._shard_headers[shard] = (hdr, data_start)
     return hdr, data_start
@@ -1300,7 +1417,7 @@ def _fetch_raw_safetensors_key(
     eff_base = f"https://huggingface.co/{idx.repo_id}/resolve/{idx.effective_revision}"
     info = hdr[actual_key]
     s, e = info["data_offsets"]
-    if e < s:
+    if s < 0 or e < s:
         raise RuntimeError(f"Invalid safetensors data_offsets [{s}, {e}] for {idx.repo_id}/{actual_key}")
     if e == s:
         return decode_safetensors_tensor(b"", info["dtype"], info["shape"]), info["dtype"], 0
@@ -1353,7 +1470,7 @@ def stream_hf_tensors(
         for req_key, actual in pairs:
             info = hdr[actual]
             s, e = info["data_offsets"]
-            if e < s:
+            if s < 0 or e < s:
                 raise RuntimeError(f"Invalid safetensors data_offsets [{s}, {e}] for {repo_id}/{actual}")
             if e == s:
                 raw = b""
@@ -1433,7 +1550,7 @@ def stream_hf_tensor_slice_raw(
         return b"", dtype_name, [0, n_cols], 0.0
     take = min(int(max_rows), total_rows - int(row_offset))
     s_off, e_off = info["data_offsets"]
-    if e_off < s_off:
+    if s_off < 0 or e_off < s_off:
         raise RuntimeError(f"Invalid safetensors data_offsets [{s_off}, {e_off}] for {repo_id}/{actual}")
     nbytes = take * n_cols * elem_bytes
     if nbytes == 0:
@@ -1469,7 +1586,7 @@ def _fetch_safetensors_row(
     if int(n_cols) == 0:
         return decode_safetensors_tensor(b"", dtype_name, [0]), dtype_name
     s_off, e_off = info["data_offsets"]
-    if e_off < s_off:
+    if s_off < 0 or e_off < s_off:
         raise RuntimeError(f"Invalid safetensors data_offsets [{s_off}, {e_off}] for {idx.repo_id}/{actual_key}")
     nbytes = int(n_cols) * elem_bytes
     row_start = data_start + s_off + row_idx * nbytes
@@ -1533,7 +1650,7 @@ def _fetch_safetensors_rows(
         return torch.empty((0, int(n_cols)), dtype=empty_dt), dtype_name, 0
     take = min(int(n_rows), int(total_rows) - int(row_offset))
     s_off, e_off = info["data_offsets"]
-    if e_off < s_off:
+    if s_off < 0 or e_off < s_off:
         raise RuntimeError(f"Invalid safetensors data_offsets [{s_off}, {e_off}] for {idx.repo_id}/{actual_key}")
     start = data_start + s_off + int(row_offset) * int(n_cols) * elem_bytes
     nbytes = take * int(n_cols) * elem_bytes
@@ -1804,12 +1921,18 @@ class LocalSafetensorsStore:
         cached = self._headers.get(shard_path)
         if cached is not None:
             return cached
+        file_size = shard_path.stat().st_size
         with shard_path.open("rb") as f:
             len_raw = f.read(8)
             if len(len_raw) < 8:
                 raise RuntimeError(f"Truncated local safetensors header in {shard_path}")
-            hdr_len = struct.unpack("<Q", len_raw)[0]
-            hdr = parse_safetensors_header_bytes(f.read(hdr_len))
+            hdr_len = validate_safetensors_header_len(struct.unpack("<Q", len_raw)[0], str(shard_path))
+            if 8 + hdr_len > file_size:
+                raise RuntimeError(f"Truncated local safetensors JSON header in {shard_path}")
+            hdr_raw = f.read(hdr_len)
+            if len(hdr_raw) < hdr_len:
+                raise RuntimeError(f"Truncated local safetensors JSON header in {shard_path}")
+            hdr = parse_safetensors_header_bytes(hdr_raw, data_size=file_size - (8 + hdr_len), context=str(shard_path))
         self._headers[shard_path] = hdr
         return hdr
 
@@ -1882,12 +2005,18 @@ class LocalSafetensorsStore:
         if key not in self.weight_map:
             raise KeyError(f"Tensor {key!r} not found in local store {self.root}")
         shard_path = self.weight_map[key]
+        file_size = shard_path.stat().st_size
         with shard_path.open("rb") as f:
             len_raw = f.read(8)
             if len(len_raw) < 8:
                 raise RuntimeError(f"Truncated local safetensors header in {shard_path}")
-            hdr_len = struct.unpack("<Q", len_raw)[0]
-            hdr = parse_safetensors_header_bytes(f.read(hdr_len))
+            hdr_len = validate_safetensors_header_len(struct.unpack("<Q", len_raw)[0], str(shard_path))
+            if 8 + hdr_len > file_size:
+                raise RuntimeError(f"Truncated local safetensors JSON header in {shard_path}")
+            hdr_raw = f.read(hdr_len)
+            if len(hdr_raw) < hdr_len:
+                raise RuntimeError(f"Truncated local safetensors JSON header in {shard_path}")
+            hdr = parse_safetensors_header_bytes(hdr_raw, data_size=file_size - (8 + hdr_len), context=str(shard_path))
             data_start = 8 + hdr_len
             info = hdr[key]
             dtype_name = str(info["dtype"])
@@ -1903,7 +2032,7 @@ class LocalSafetensorsStore:
                 return b"", dtype_name, [0, n_cols]
             take = min(int(max_rows), total_rows - int(row_offset))
             s_off, e_off = info["data_offsets"]
-            if e_off < s_off:
+            if s_off < 0 or e_off < s_off:
                 raise RuntimeError(f"Invalid safetensors data_offsets [{s_off}, {e_off}] in {shard_path}")
             nbytes = take * n_cols * elem_bytes
             if nbytes == 0:
@@ -1925,9 +2054,7 @@ class LocalSafetensorsStore:
         if f"{base}.scales" not in self.weight_map or f"{base}.biases" not in self.weight_map:
             return False
         shard_path = self.weight_map[key]
-        with shard_path.open("rb") as f:
-            hdr_len = struct.unpack("<Q", f.read(8))[0]
-            hdr = parse_safetensors_header_bytes(f.read(hdr_len))
+        hdr = self._get_header(shard_path)
         info = hdr.get(key)
         return isinstance(info, dict) and info.get("dtype") in ("U32", "I32")
 
@@ -1935,9 +2062,7 @@ class LocalSafetensorsStore:
         """Count tensor dtypes across all local shards by reading only safetensors headers."""
         counts: dict[str, int] = {}
         for shard_path in sorted(set(self.weight_map.values())):
-            with shard_path.open("rb") as f:
-                hdr_len = struct.unpack("<Q", f.read(8))[0]
-                hdr = parse_safetensors_header_bytes(f.read(hdr_len))
+            hdr = self._get_header(shard_path)
             for k, v in hdr.items():
                 if k != "__metadata__" and isinstance(v, dict) and "dtype" in v:
                     dt = str(v["dtype"])

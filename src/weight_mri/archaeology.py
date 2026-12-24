@@ -582,6 +582,312 @@ def _compress_parent_recipe(
     return segs, recipe_str
 
 
+_STRUCT_LEAF_SUFFIXES: tuple[str, ...] = (
+    ".weight_scale_inv",
+    ".weight_packed",
+    ".weight_shape",
+    ".weight_scale",
+    ".input_scale",
+    ".k_scale",
+    ".v_scale",
+    ".qweight",
+    ".qzeros",
+    ".scales",
+    ".biases",
+    ".g_idx",
+    ".weight",
+    ".bias",
+)
+
+_STRUCT_NORM_MODULES: frozenset[str] = frozenset(
+    {
+        "input_layernorm",
+        "post_attention_layernorm",
+        "pre_feedforward_layernorm",
+        "post_feedforward_layernorm",
+        "attn_norm",
+        "ffn_norm",
+        "ln_1",
+        "ln_2",
+        "norm",
+    }
+)
+
+_STRUCT_LAYER_PAT = re.compile(
+    r"^(?:(?:model\.language_model|language_model\.model|language_model|model|backbone|transformer|gpt_neox)\.)?"
+    r"(?:layers|blk|h)\.(\d+)\.(.+)$"
+)
+_EXPERT_IDX_PAT = re.compile(r"\bexperts\.\d+\b")
+
+# Recognized architectural submodule prefixes & leaves (prevents dummy tensor-name spoofing like aux_a/aux_b)
+_RECOGNIZED_ARCH_BLOCKS: frozenset[str] = frozenset(
+    {
+        "self_attn",
+        "attention",
+        "attn",
+        "linear_attn",
+        "mamba",
+        "mixer",
+        "ssm",
+        "conv",
+        "short_conv",
+        "recurrent",
+        "gated_deltanet",
+        "mlp",
+        "feed_forward",
+        "block_sparse_moe",
+        "moe",
+        "ffn",
+        "shared_mlp",
+    }
+)
+
+_RECOGNIZED_ARCH_LEAVES: frozenset[str] = frozenset(
+    {
+        # Standard & MLA attention
+        "q_proj", "k_proj", "v_proj", "o_proj", "qkv_proj", "out_proj",
+        "wq", "wk", "wv", "wo", "wq_a", "wq_b", "wkv_a", "wkv_b",
+        "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj",
+        "q_norm", "k_norm", "q_a_layernorm", "kv_a_layernorm",
+        "c_attn", "c_proj", "query_key_value", "dense", "indexer",
+        # Hybrid linear / KDA / Mamba / SSM / DeltaNet / Conv leaves
+        "q_conv1d", "k_conv1d", "v_conv1d", "conv1d", "short_conv",
+        "a_log", "dt_bias", "d", "a_proj", "b_proj", "f_a_proj", "f_b_proj",
+        "g_a_proj", "g_b_proj", "o_norm", "beta_proj", "in_proj", "x_proj",
+        "dt_proj", "in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a",
+        "norm", "dt_proj_bias",
+        # Dense MLP & MoE
+        "gate_proj", "up_proj", "down_proj", "gate_up_proj",
+        "w1", "w2", "w3", "c_fc", "fc1", "fc2", "dense_h_to_4h", "dense_4h_to_h",
+        "gate", "router", "e_score_correction_bias", "shared_expert_gate",
+        # GGUF canonical layer leaves
+        "attn_q", "attn_k", "attn_v", "attn_output", "attn_qkv",
+        "ffn_gate", "ffn_up", "ffn_down", "ffn_gate_inp",
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps",
+        "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
+        "ssm_in", "ssm_out", "ssm_conv1d", "ssm_x", "ssm_dt", "ssm_a", "ssm_d",
+    }
+)
+
+_NON_HYBRID_MODEL_TYPES: frozenset[str] = frozenset(
+    {
+        "llama", "mistral", "qwen2", "qwen3", "qwen2_moe", "qwen3_moe",
+        "gemma", "gemma2", "gemma3", "gemma3_text", "phi", "phi3",
+        "olmo", "olmo2", "mixtral", "deepseek_v2", "deepseek_v3",
+        "gpt2", "gpt_neox", "falcon", "internlm2", "yi", "starcoder2",
+    }
+)
+
+_HYBRID_CONFIG_HINT_KEYS: frozenset[str] = frozenset(
+    {
+        "layer_types",
+        "hybrid_override_pattern",
+        "attn_layer_offset",
+        "attn_layer_period",
+        "full_attention_interval",
+        "linear_conv_kernel_dim",
+        "ssm_cfg",
+        "mamba_d_state",
+        "mamba_d_conv",
+        "kda_layers",
+        "dsa_layers",
+        "is_hybrid",
+    }
+)
+
+
+def _is_recognized_arch_module(mod: str) -> bool:
+    """Return True only for recognized transformer/SSM/MoE architectural modules (blocks dummy key spoofing)."""
+    parts = mod.split(".")
+    leaf = parts[-1].lower()
+    if len(parts) == 1:
+        return leaf in _RECOGNIZED_ARCH_LEAVES
+    if parts[0].lower() not in _RECOGNIZED_ARCH_BLOCKS:
+        return False
+    return leaf in _RECOGNIZED_ARCH_LEAVES
+
+
+def _config_disallows_hybrid(config: dict[str, Any] | None) -> bool:
+    """Return True when config.json explicitly declares a homogeneous non-hybrid architecture with no hybrid schedule."""
+    if not isinstance(config, dict) or not config:
+        return False
+    containers = [config]
+    if isinstance(config.get("text_config"), dict):
+        containers.append(config["text_config"])
+    for c in containers:
+        for hk in _HYBRID_CONFIG_HINT_KEYS:
+            val = c.get(hk)
+            if val is None or val is False or val == [] or val == {}:
+                continue
+            # A uniform layer_types list (e.g. ["full_attention"] * 32) is NOT a hybrid schedule!
+            if hk == "layer_types" and isinstance(val, list):
+                distinct_lt = {str(x).strip().lower() for x in val if x is not None and str(x).strip()}
+                if len(distinct_lt) <= 1:
+                    continue
+            return False
+    mtypes = [str(c.get("model_type", "")).strip().lower() for c in containers if c.get("model_type")]
+    return bool(mtypes) and all(mt in _NON_HYBRID_MODEL_TYPES for mt in mtypes)
+
+
+def _infer_structural_layer_types(
+    tensor_names: list[str],
+    sampled_layers: list[int],
+    config: dict[str, Any] | None = None,
+    tensor_shapes: dict[str, list[int]] | None = None,
+) -> tuple[dict[int, str], dict[str, frozenset[str]]]:
+    """Build deterministic per-layer module-set signatures from recognized architectural tensor names (0 extra bytes).
+
+    Returns ``(layer_idx -> type_id, type_id -> frozenset_of_modules)``.
+    Used to distinguish genuine hybrid architectures (e.g., KDA+DSA, Mamba+Attention, dense-prefix+MoE)
+    from homogeneous Frankenmerges without weakening splice detection.
+    """
+    layer_set = set(sampled_layers)
+    per_layer: dict[int, set[str]] = {l: set() for l in sampled_layers}
+    for name in tensor_names:
+        low = name.lower()
+        if any(tok in low for tok in ("vision_tower", "vision_model", "visual.", "audio_tower", "audio_model", "mtp.")):
+            continue
+        m = _STRUCT_LAYER_PAT.match(name)
+        if not m:
+            continue
+        l_idx = int(m.group(1))
+        if l_idx not in layer_set:
+            continue
+        if tensor_shapes is not None:
+            sh = tensor_shapes.get(name)
+            if sh is not None and (not sh or max(sh) <= 1):
+                continue
+        mod = m.group(2)
+        for sfx in _STRUCT_LEAF_SUFFIXES:
+            if mod.endswith(sfx):
+                mod = mod[: -len(sfx)]
+                break
+        if not mod or mod in _STRUCT_NORM_MODULES:
+            continue
+        mod = _EXPERT_IDX_PAT.sub("experts.*", mod)
+        if not _is_recognized_arch_module(mod):
+            continue
+        per_layer[l_idx].add(mod)
+
+    sig_to_id: dict[tuple[str, ...], str] = {}
+    id_to_mods: dict[str, frozenset[str]] = {}
+    out: dict[int, str] = {}
+    for l in sampled_layers:
+        mods = per_layer.get(l)
+        if not mods:
+            out[l] = ""
+            continue
+        sig = tuple(sorted(mods))
+        tid = sig_to_id.get(sig)
+        if tid is None:
+            tid = f"T{len(sig_to_id)}"
+            sig_to_id[sig] = tid
+            id_to_mods[tid] = frozenset(sig)
+        out[l] = tid
+    # Cross-check config.json: if config explicitly declares a non-hybrid architecture with no hybrid schedule,
+    # collapse alternating structural signatures unless genuine MoE vs dense prefix differences exist.
+    if _config_disallows_hybrid(config) and len(id_to_mods) > 1:
+        # Preserve only dense-vs-MoE distinction (e.g. DeepSeek L0..L2 dense prefix) and ignore fake alternation
+        has_moe = any(any("experts." in mod for mod in ms) for ms in id_to_mods.values())
+        if not has_moe:
+            return {l: "T0" for l in sampled_layers if out.get(l)}, {"T0": frozenset()}
+    return out, id_to_mods
+
+
+def _types_mutually_distinct(
+    t_a: str,
+    t_b: str,
+    type_module_sets: dict[str, frozenset[str]] | None,
+) -> bool:
+    """Return True when two layer types each possess modules absent from the other (not a key-drop subset)."""
+    if not t_a or not t_b or t_a == t_b:
+        return False
+    if not type_module_sets:
+        return True
+    ma = type_module_sets.get(t_a)
+    mb = type_module_sets.get(t_b)
+    if not ma or not mb:
+        return False
+    return bool(ma - mb) and bool(mb - ma)
+
+
+def _evaluate_structural_hybrid(
+    layer_indices: list[int],
+    layer_types: dict[int, str] | None,
+    type_module_sets: dict[str, frozenset[str]] | None,
+) -> tuple[dict[str, int], int, bool]:
+    """Return ``(type_counts, distinct_transitions, is_structural_hybrid)``.
+
+    Requires mutually non-subset architectural differences (so dropping keys from arbitrary layers
+    cannot spoof a hybrid), a substantive minority layer fraction, and interleaved transitions.
+    """
+    L = len(layer_indices)
+    type_counts: dict[str, int] = {}
+    if not layer_types or L < 6:
+        return type_counts, 0, False
+    for l in layer_indices:
+        lt = layer_types.get(int(l), "")
+        if lt:
+            type_counts[lt] = type_counts.get(lt, 0) + 1
+    distinct_transitions = 0
+    distinct_types_involved: set[str] = set()
+    for i in range(1, L):
+        if int(layer_indices[i]) - int(layer_indices[i - 1]) != 1:
+            continue
+        tp = layer_types.get(int(layer_indices[i - 1]), "")
+        tc = layer_types.get(int(layer_indices[i]), "")
+        if _types_mutually_distinct(tp, tc, type_module_sets):
+            distinct_transitions += 1
+            distinct_types_involved.add(tp)
+            distinct_types_involved.add(tc)
+    min_minority = max(3, int(math.ceil(0.10 * L))) if L >= 16 else max(2, int(math.ceil(0.15 * L)))
+    min_transitions = max(4, int(math.ceil(0.15 * L))) if L >= 16 else 3
+    qualifying = [t for t in distinct_types_involved if type_counts.get(t, 0) >= min_minority]
+    # Verify at least one pair among qualifying types is mutually distinct
+    has_distinct_pair = any(
+        _types_mutually_distinct(qualifying[i], qualifying[j], type_module_sets)
+        for i in range(len(qualifying))
+        for j in range(i + 1, len(qualifying))
+    )
+    is_hybrid = bool(has_distinct_pair and distinct_transitions >= min_transitions)
+    return type_counts, distinct_transitions, is_hybrid
+
+
+def _normalize_anatomy_matrix(M: torch.Tensor, norm_keys_mode: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(M_c_base, M_v_unit)`` removing paired step-function and pure scalar-gain artifacts.
+
+    When ``M`` concatenates two distinct norm vectors (e.g. ``[input_layernorm, post_attention_layernorm]``),
+    normalizing each subvector independently eliminates:
+      1. Pure scalar gain bumps (e.g. Qwen2.5-7B L9 ``post_attention_layernorm`` jumping 0.70 -> 1.04 -> 0.65
+         at 0.993 cosine) that would otherwise flip signs across the cross-layer mean and mimic a splice seam.
+      2. Paired step-function ratios (e.g. GLM-5.3 flat norms ``in ≈ 0.06 | post ≈ 0.45``) that would otherwise
+         inflate within-layer cosine ``S_v`` to 0.999+ across unrelated layers and fabricate cloned bands.
+    """
+    is_paired = (
+        norm_keys_mode in _PAIRED_NORM_MODES
+        and M.ndim == 2
+        and int(M.shape[1]) >= 2
+        and int(M.shape[1]) % 2 == 0
+    )
+    if is_paired:
+        half = int(M.shape[1]) // 2
+        a, b = M[:, :half], M[:, half:]
+        a_u = a / a.norm(dim=1, keepdim=True).clamp(min=1e-12)
+        b_u = b / b.norm(dim=1, keepdim=True).clamp(min=1e-12)
+        M_c_base = torch.cat([a_u, b_u], dim=1)
+        a_v = a - a.mean(dim=1, keepdim=True)
+        b_v = b - b.mean(dim=1, keepdim=True)
+        a_vn = a_v / a_v.norm(dim=1, keepdim=True).clamp(min=1e-12)
+        b_vn = b_v / b_v.norm(dim=1, keepdim=True).clamp(min=1e-12)
+        mv_cat = torch.cat([a_vn, b_vn], dim=1)
+        M_v_unit = mv_cat / mv_cat.norm(dim=1, keepdim=True).clamp(min=1e-12)
+        return M_c_base, M_v_unit
+
+    Mv = M - M.mean(dim=1, keepdim=True)
+    M_v_unit = Mv / Mv.norm(dim=1, keepdim=True).clamp(min=1e-12)
+    return M, M_v_unit
+
+
 def analyze_layer_anatomy(
     layer_indices: list[int],
     layer_vectors: torch.Tensor,
@@ -591,6 +897,8 @@ def analyze_layer_anatomy(
     parent_indices: list[int] | None = None,
     parent_vectors: torch.Tensor | None = None,
     parent_name: str | None = None,
+    layer_types: dict[int, str] | None = None,
+    type_module_sets: dict[str, frozenset[str]] | None = None,
 ) -> AnatomyReport:
     """Pure-tensor layer-assembly tomography on per-layer norm vectors ``[L, D]``."""
     M = layer_vectors.detach().cpu().double()
@@ -653,9 +961,12 @@ def analyze_layer_anatomy(
             issue_tags=issues,
         )
 
-    # 2. Cross-layer centered cosine (cancels shared +1 RMSNorm baseline -> exposes seams sharply)
-    mu_cross = M.mean(dim=0, keepdim=True)
-    Mc = M - mu_cross
+    # 2. Cross-layer centered cosine on scale-normalized norm subvectors
+    # (eliminates paired [small | BIG] step-function clones and pure scalar-gain bumps while
+    # preserving directional splice seams and per-channel clone fingerprints)
+    M_c_base, Mn_v = _normalize_anatomy_matrix(M, norm_keys_mode)
+    mu_cross = M_c_base.mean(dim=0, keepdim=True)
+    Mc = M_c_base - mu_cross
     Mc_norm = Mc.norm(dim=1, keepdim=True)
     constant_norms = float(Mc_norm.max().item()) <= 1e-12
 
@@ -667,20 +978,44 @@ def analyze_layer_anatomy(
     med_adj: float | None = None
     heterogeneous = False
     is_periodic_hybrid = False
+    is_structural_hybrid = False
 
     is_consec = [int(layer_indices[i]) - int(layer_indices[i - 1]) == 1 for i in range(1, L)]
     consec_adj = [ai for ai, ok in enumerate(is_consec) if ok]
     int_lo = 2 if L >= 10 else 1
     int_hi = L - 2 if L >= 10 else L - 1
     interior_adj_indices = [ai for ai in range(int_lo - 1, max(int_lo, int_hi - 1)) if is_consec[ai]]
-    baseline_indices = interior_adj_indices or consec_adj
+
+    type_counts, n_type_transitions, is_structural_hybrid = _evaluate_structural_hybrid(
+        layer_indices, layer_types, type_module_sets
+    )
+
+    layer_min_all = int(layer_indices[0])
+
+    def _is_structural_boundary(ai: int) -> bool:
+        if not layer_types:
+            return False
+        l_prev = int(layer_indices[ai])
+        l_curr = int(layer_indices[ai + 1])
+        t_prev = layer_types.get(l_prev, "")
+        t_curr = layer_types.get(l_curr, "")
+        if not _types_mutually_distinct(t_prev, t_curr, type_module_sets):
+            return False
+        # Require multi-layer mutually distinct architectural types (or single dense prefix L0 -> multi-layer MoE)
+        if type_counts.get(t_prev, 0) >= 2 and type_counts.get(t_curr, 0) >= 2:
+            return True
+        if l_prev == layer_min_all and type_counts.get(t_curr, 0) >= 2:
+            return True
+        return False
+
+    same_type_interior = [ai for ai in interior_adj_indices if not _is_structural_boundary(ai)]
+    same_type_consec = [ai for ai in consec_adj if not _is_structural_boundary(ai)]
+    baseline_indices = same_type_interior or same_type_consec or interior_adj_indices or consec_adj
 
     if not constant_norms:
         Mn_c = Mc / Mc_norm.clamp(min=1e-12)
         S_c = (Mn_c @ Mn_c.T).numpy()
 
-        Mv = M - M.mean(dim=1, keepdim=True)
-        Mn_v = Mv / Mv.norm(dim=1, keepdim=True).clamp(min=1e-12)
         S_v = (Mn_v @ Mn_v.T).numpy()
         raw_norms = M.norm(dim=1).numpy()
 
@@ -702,6 +1037,8 @@ def analyze_layer_anatomy(
             heterogeneous = med_adj < 0.70
 
             for ai in interior_adj_indices:
+                if _is_structural_boundary(ai):
+                    continue
                 val_c = float(adj_c[ai])
                 val_v = float(adj_v[ai])
                 dz = (med_adj - val_c) / scale
@@ -710,6 +1047,7 @@ def analyze_layer_anatomy(
                     min_int_layer = int(layer_indices[ai + 1])
                 is_seam = (
                     not heterogeneous
+                    and not is_structural_hybrid
                     and dz >= 4.5
                     and (val_c < -0.15 or (val_c < 0.15 and (med_adj - val_c) >= 0.55))
                 )
@@ -764,11 +1102,19 @@ def analyze_layer_anatomy(
                         seams = []  # Periodic layer-type transitions are architectural, not Frankenstein seams
                         break
 
+        if is_structural_hybrid:
+            seams = []
+
         if not is_periodic_hybrid:
             min_off = 4 if layer_span >= 16 else 2
             min_run = 4 if layer_span >= 16 else 3
 
             def _is_clone(i: int, j: int) -> bool:
+                if layer_types:
+                    ti = layer_types.get(int(layer_indices[i]), "")
+                    tj = layer_types.get(int(layer_indices[j]), "")
+                    if _types_mutually_distinct(ti, tj, type_module_sets):
+                        return False
                 if S_c[i, j] < 0.96 or S_v[i, j] < 0.99:
                     return False
                 nr = max(raw_norms[i], raw_norms[j], 1e-12)
@@ -776,12 +1122,28 @@ def analyze_layer_anatomy(
                     return False
                 return True
 
+            if is_structural_hybrid:
+                # Even on a genuine non-periodic structural hybrid, detect exact cloned blocks within each
+                # homogeneous layer type (e.g. a duplicated block of KDA+DSA layers at a shared offset)
+                # using a strict clone threshold so natural gradual drift across same-type layers never false-alarms.
+                def _is_hybrid_clone(i: int, j: int) -> bool:
+                    if not _is_clone(i, j):
+                        return False
+                    if S_c[i, j] < 0.985 or S_v[i, j] < 0.995:
+                        return False
+                    nr = max(raw_norms[i], raw_norms[j], 1e-12)
+                    return abs(raw_norms[i] - raw_norms[j]) / nr <= 0.10
+
+                clone_fn = _is_hybrid_clone
+            else:
+                clone_fn = _is_clone
+
             candidate_offsets: set[int] = set()
             for i in range(L):
                 li = int(layer_indices[i])
                 for j in range(i + 1, L):
                     phys_d = int(layer_indices[j]) - li
-                    if phys_d >= min_off and _is_clone(i, j):
+                    if phys_d >= min_off and clone_fn(i, j):
                         clone_pairs += 1
                         candidate_offsets.add(phys_d)
 
@@ -796,7 +1158,7 @@ def analyze_layer_anatomy(
                         l <= layer_max - d
                         and l in pos_by_layer
                         and (l + d) in pos_by_layer
-                        and _is_clone(pos_by_layer[l], pos_by_layer[l + d])
+                        and clone_fn(pos_by_layer[l], pos_by_layer[l + d])
                     )
                     if ok and run_start is None:
                         run_start = l
@@ -896,7 +1258,7 @@ def analyze_layer_anatomy(
     elif seams:
         verdict = "ANOMALOUS_INTERIOR_SEAM"
         issues.append("ANOMALOUS_INTERIOR_SEAM")
-    elif (heterogeneous or is_periodic_hybrid) and parent_vectors is None:
+    elif (heterogeneous or is_periodic_hybrid or is_structural_hybrid) and parent_vectors is None:
         verdict = "HETEROGENEOUS_HYBRID_SKIPPED"
     else:
         verdict = "MONOLITHIC_IN_SAMPLE"
@@ -1080,6 +1442,30 @@ def anatomy_hf(
             p_mat = p_mat[:, : p_mat.shape[1] // 2]
             warnings.append(f"Aligned paired parent norms ({p_mode}) to primary input norm to match single-norm target ({t_mode}).")
 
+    # Collect zero-extra-HTTP-byte tensor shapes when already loaded locally (blocks 1x1 dummy tensor spoofing)
+    t_shapes: dict[str, list[int]] | None = None
+    if t_src.local_store is not None:
+        t_shapes = {}
+        for k_t in t_src.tensor_names:
+            meta_t = t_src.local_store.get_tensor_meta(k_t)
+            if meta_t is not None:
+                t_shapes[k_t] = meta_t[1]
+    elif t_src.remote_idx is not None and not t_src.remote_idx.is_sharded and t_src.remote_idx.single_header is not None:
+        t_shapes = {
+            k_t: [int(d) for d in info_t["shape"]]
+            for k_t, info_t in t_src.remote_idx.single_header.items()
+            if k_t != "__metadata__" and isinstance(info_t, dict) and "shape" in info_t
+        }
+    elif t_src.gguf_parsed is not None:
+        t_shapes = {k_t: list(v_t[0]) for k_t, v_t in t_src.gguf_parsed.get("tensors", {}).items()}
+
+    t_layer_types, t_type_mods = _infer_structural_layer_types(
+        t_src.tensor_names, t_layers, config=t_src.config, tensor_shapes=t_shapes
+    )
+    type_counts, n_type_transitions, is_struct_hybrid = _evaluate_structural_hybrid(
+        t_layers, t_layer_types, t_type_mods
+    )
+
     report = analyze_layer_anatomy(
         t_layers,
         t_mat,
@@ -1088,6 +1474,8 @@ def anatomy_hf(
         parent_indices=p_layers,
         parent_vectors=p_mat,
         parent_name=parent,
+        layer_types=t_layer_types,
+        type_module_sets=t_type_mods,
     )
     report.target_commit = t_src.resolved_commit
     report.parent_commit = p_src.resolved_commit if p_src is not None else None
@@ -1100,8 +1488,15 @@ def anatomy_hf(
         "norm_keys_mode": t_mode,
         "heterogeneous_layer_types_suspected": bool(
             report.verdict == "HETEROGENEOUS_HYBRID_SKIPPED"
+            or is_struct_hybrid
             or (report.median_adj_centered_cos is not None and report.median_adj_centered_cos < 0.70 and report.n_layers >= 6)
         ),
+        "structural_layer_types": {
+            "n_types": len(type_counts),
+            "transitions": n_type_transitions,
+            "is_structural_hybrid": is_struct_hybrid,
+            "counts": sorted(type_counts.values(), reverse=True),
+        },
         "warnings": warnings,
         "streamed_mb": round(t_mb + p_mb, 3),
     }

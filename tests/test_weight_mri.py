@@ -4568,3 +4568,1309 @@ def test_v06_astra_round8_regressions(
     ec_s5, d_s5 = _run_cli(["anatomy-hf", sparse5, "--fail-on-issue", "--json"])
     assert ec_s5 == 0 and d_s5["verdict"] == "INSUFFICIENT_LAYERS"
     assert d_s5["median_adj_centered_cos"] is None and d_s5["min_interior_adj_centered_cos"] is None
+
+
+
+def test_v070_lora_math_and_gauge_invariance():
+    """Verify FP64 LoRA B-matrix rank stats, gauge invariance, cross-rank matching, and rank-inflation removal."""
+    from weight_mri.lora import analyze_lora_b_matrix, compare_lora_b_subspaces
+
+    g = torch.Generator().manual_seed(7001)
+
+    # 1. Exact full-rank orthonormal B -> erank == r, utilization == 1.0, srank == r
+    Q, _ = torch.linalg.qr(torch.randn((128, 16), generator=g), mode="reduced")
+    st_full = analyze_lora_b_matrix(Q * 2.5)
+    assert not st_full["is_dead"] and not st_full["non_finite"]
+    assert abs(st_full["erank"] - 16.0) < 1e-4
+    assert abs(st_full["srank"] - 16.0) < 1e-4
+    assert abs(st_full["utilization"] - 1.0) < 1e-4
+    assert abs(st_full["top1_e"] - 1.0 / 16.0) < 1e-4
+
+    # 2. Rank-1 spike B -> erank == 1.0, top1_e == 1.0
+    u = torch.randn((128, 1), generator=g)
+    v = torch.randn((1, 16), generator=g)
+    st_r1 = analyze_lora_b_matrix(u @ v)
+    assert abs(st_r1["erank"] - 1.0) < 1e-4
+    assert abs(st_r1["top1_e"] - 1.0) < 1e-4
+    assert abs(st_r1["utilization"] - 1.0 / 16.0) < 1e-4
+
+    # 3. Dead zero, non-finite, empty, and non-2D B
+    assert analyze_lora_b_matrix(torch.zeros((64, 8)))["is_dead"] is True
+    bad = torch.randn((64, 8), generator=g)
+    bad[0, 0] = float("nan")
+    assert analyze_lora_b_matrix(bad)["non_finite"] is True
+    assert "invalid_reason" in analyze_lora_b_matrix(torch.zeros((64, 0)))
+    assert "invalid_reason" in analyze_lora_b_matrix(torch.zeros((64,)))
+
+    # 4. Exact gauge invariance under arbitrary orthogonal rotation + scalar rescaling
+    B1 = torch.randn((128, 8), generator=g)
+    R, _ = torch.linalg.qr(torch.randn((8, 8), generator=g))
+    B2_gauge = (3.7 * B1) @ R
+    cmp_g = compare_lora_b_subspaces(B1, B2_gauge)
+    assert abs(cmp_g["raw_bbt_cos"] - 1.0) < 1e-6
+    assert abs(cmp_g["centered_bbt_cos"] - 1.0) < 1e-6
+    assert abs(cmp_g["max_principal_cos"] - 1.0) < 1e-6
+
+    # 5. Cross-rank (r=8 vs r=32) functional twins
+    B2_cross = torch.cat([B1 * 2.0, 0.03 * torch.randn((128, 24), generator=g)], dim=1)
+    cmp_x = compare_lora_b_subspaces(B1, B2_cross)
+    assert cmp_x["b_direct_cos"] is None
+    assert cmp_x["centered_bbt_cos"] > 0.90
+    assert cmp_x["max_principal_cos"] > 0.99
+
+    # 6. Rank-inflation elimination: random r=32 in small d=64 has raw ~0.50, centered ~0.00!
+    X_rand = torch.randn((64, 32), generator=g)
+    Y_rand = torch.randn((64, 32), generator=g)
+    cmp_r = compare_lora_b_subspaces(X_rand, Y_rand)
+    assert cmp_r["raw_bbt_cos"] > 0.35
+    assert abs(cmp_r["centered_bbt_cos"]) < 0.25
+
+    # 7. Output dimension mismatch
+    assert "shape_mismatch" in compare_lora_b_subspaces(torch.randn((64, 8)), torch.randn((32, 8)))
+
+
+def _run_cli_v070(monkeypatch, capsys, args: list[str]) -> tuple[int, dict]:
+    import sys
+    import weight_mri.cli as cli_mod
+
+    monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+    code = 0
+    try:
+        cli_mod.main()
+    except SystemExit as exc:
+        code = int(exc.code) if isinstance(exc.code, int) else 1
+    out = capsys.readouterr().out
+    return code, json.loads(out, parse_constant=lambda _: 1 / 0) if out.strip() else {}
+
+
+def test_v070_lora_hf_cli_health_vocab_xray_and_commit_pinning(tmp_path: Path, monkeypatch, capsys):
+    """End-to-end lora-hf tests: healthy, rsLoRA/DoRA, dead, collapsed, NaN, invalid, vocab-xray, full-vocab, commit conflicts."""
+    import base64
+    from safetensors.torch import save_file
+    import weight_mri.lora as lora_mod
+    import weight_mri.remote as remote_mod
+
+    _run_cli = lambda a: _run_cli_v070(monkeypatch, capsys, a)
+
+    g = torch.Generator().manual_seed(7002)
+    D = 64
+    INTER = 96
+
+    def _make_lora_dir(
+        name: str,
+        *,
+        r: int = 16,
+        alpha: float = 32.0,
+        use_rslora: bool = False,
+        use_dora: bool = False,
+        peft_type: str = "LORA",
+        n_layers: int = 6,
+        mode: str = "healthy",
+        base_model: str | None = None,
+        late_dir: torch.Tensor | None = None,
+        extra_adapter: bool = False,
+    ) -> Path:
+        d = tmp_path / name
+        d.mkdir(parents=True, exist_ok=True)
+        cfg: dict[str, object] = {
+            "peft_type": peft_type,
+            "r": r,
+            "lora_alpha": alpha,
+            "use_rslora": use_rslora,
+            "use_dora": use_dora,
+            "target_modules": ["v_proj", "o_proj", "down_proj"],
+        }
+        if base_model is not None:
+            cfg["base_model_name_or_path"] = base_model
+        (d / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+        sd: dict[str, torch.Tensor] = {}
+        for l in range(n_layers):
+            scale_l = 0.5 if l < 2 else (1.0 if l < 4 else 2.5)  # late-heavy depth curve
+            for mod, (dout, din) in (("v_proj", (32, D)), ("o_proj", (D, D)), ("down_proj", (D, INTER))):
+                A = torch.randn((r, din), generator=g) * 0.02
+                if mode == "dead":
+                    B = torch.zeros((dout, r))
+                elif mode == "partial_dead" and l in (0, 1):
+                    B = torch.zeros((dout, r))
+                elif mode == "collapsed":
+                    u = torch.randn((dout, 1), generator=g)
+                    v = torch.randn((1, r), generator=g)
+                    B = (u @ v) * 0.05
+                elif mode == "healthy_late_dir" and mod == "down_proj" and l >= 4 and late_dir is not None:
+                    # Align top singular vectors of late down_proj.B with late_dir
+                    B = 0.005 * torch.randn((dout, r), generator=g)
+                    for k_i in range(min(late_dir.shape[1], r)):
+                        B[:, k_i] = late_dir[:, k_i] * 3.0
+                else:
+                    Q, _ = torch.linalg.qr(torch.randn((dout, r), generator=g), mode="reduced")
+                    B = Q * (0.1 * scale_l)
+                if mode == "nan_b" and l == 2 and mod == "o_proj":
+                    B[0, 0] = float("nan")
+                if mode == "nan_a" and l == 3 and mod == "v_proj":
+                    A[0, 0] = float("inf")
+                if mode == "rank_mismatch" and l == 1 and mod == "o_proj":
+                    B = torch.randn((dout, r + 2), generator=g)
+                pfx = f"base_model.model.model.layers.{l}.{'mlp' if mod == 'down_proj' else 'self_attn'}.{mod}"
+                if not (mode == "unpaired" and l == 2 and mod == "down_proj"):
+                    sd[f"{pfx}.lora_A.weight"] = A.to(torch.bfloat16).contiguous()
+                sd[f"{pfx}.lora_B.weight"] = B.to(torch.bfloat16).contiguous()
+                if use_dora:
+                    mag = torch.ones((dout,), dtype=torch.float32)
+                    if mode == "nan_dora" and l == 0 and mod == "v_proj":
+                        mag[0] = float("nan")
+                    sd[f"{pfx}.lora_magnitude_vector.default.weight"] = mag.contiguous()
+                if extra_adapter:
+                    sd[f"{pfx}.lora_A.default.weight"] = A.to(torch.bfloat16).contiguous()
+                    sd[f"{pfx}.lora_B.default.weight"] = B.to(torch.bfloat16).contiguous()
+                    sd[f"{pfx}.lora_A.secondary.weight"] = (A * 0.5).to(torch.bfloat16).contiguous()
+                    sd[f"{pfx}.lora_B.secondary.weight"] = (B * 0.5).to(torch.bfloat16).contiguous()
+                    sd.pop(f"{pfx}.lora_A.weight", None)
+                    sd.pop(f"{pfx}.lora_B.weight", None)
+        save_file(sd, str(d / "adapter_model.safetensors"))
+        return d
+
+    # 1. Healthy rsLoRA + DoRA adapter: default partial sample -> NO_ISSUES_IN_SAMPLE; --all-modules -> HEALTHY_ADAPTER
+    d_ok = _make_lora_dir("lora_healthy", r=16, alpha=32.0, use_rslora=True, use_dora=True)
+    ec, out = _run_cli(["lora-hf", str(d_ok), "--fail-on-issue", "--json"])
+    assert ec == 0 and out["verdict"] == "NO_ISSUES_IN_SAMPLE"
+    assert out["coverage"]["full_adapter_checked"] is False
+    assert out["coverage"]["erank_basis"] == "b_factor_only"
+    assert abs(out["effective_scale"] - 8.0) < 1e-3  # 32 / sqrt(16)
+    assert out["has_dora_magnitude"] is True
+    assert out["depth_energy_pct"]["late"] > out["depth_energy_pct"]["early"]
+    assert out["a0_seed_fingerprint"] and len(out["a0_seed_fingerprint"]) == 16
+
+    ec_full, out_full = _run_cli(["lora-hf", str(d_ok), "--all-modules", "--fail-on-issue", "--json"])
+    assert ec_full == 0 and out_full["verdict"] == "HEALTHY_ADAPTER"
+    assert out_full["coverage"]["full_adapter_checked"] is True
+    assert out_full["coverage"]["erank_basis"] == "delta_w_exact_qr"
+
+    # 2. Dead, partial-dead, collapsed, NaN (B / A / DoRA), rank mismatch, unpaired -> exit 2!
+    for m_name, exp_v, exp_dora in (
+        ("dead", "DEAD_OR_UNTRAINED_LORA", False),
+        ("partial_dead", "PARTIAL_DEAD_ADAPTER", False),
+        ("collapsed", "RANK_COLLAPSED_LORA", False),
+        ("nan_b", "NON_FINITE_WEIGHTS", False),
+        ("nan_a", "NON_FINITE_WEIGHTS", False),
+        ("nan_dora", "NON_FINITE_WEIGHTS", True),
+        ("rank_mismatch", "INVALID_ADAPTER", False),
+        ("unpaired", "INVALID_ADAPTER", False),
+    ):
+        dm = _make_lora_dir(f"lora_{m_name}", mode=m_name, use_dora=exp_dora)
+        ec_m, out_m = _run_cli(["lora-hf", str(dm), "--fail-on-issue", "--json"])
+        assert ec_m == 2 and out_m["verdict"] == exp_v, f"{m_name}: got ec={ec_m}, verdict={out_m['verdict']}"
+
+    # 3. Non-LoRA PEFT type -> structured JSON error exit 1
+    d_ia3 = _make_lora_dir("lora_ia3", peft_type="IA3")
+    ec_ia3, out_ia3 = _run_cli(["lora-hf", str(d_ia3), "--json"])
+    assert ec_ia3 == 1 and "IA3" in out_ia3["error"]
+
+    # 4. Multi-adapter PEFT file selects 'default' deterministically and records warning
+    d_multi = _make_lora_dir("lora_multi", extra_adapter=True)
+    ec_mu, out_mu = _run_cli(["lora-hf", str(d_multi), "--fail-on-issue", "--json"])
+    assert ec_mu == 0 and out_mu["coverage"]["adapter_name"] == "default"
+    assert any("Multiple PEFT adapter namespaces" in w for w in out_mu["coverage"]["warnings"])
+
+    # 5. --vocab-xray (both fast Domain Cluster AND --full-vocab whitened readout) on synthetic base with 100x anisotropy cone!
+    base_dir = tmp_path / "synth_base"
+    base_dir.mkdir()
+    # Populate realistic multi-cluster vocab (~120 cluster tokens across all domains + filler) so medical is a true
+    # minority domain (not 40% of the whitening matrix!) and easily clears the exact Haar-rotation null.
+    med_toks = [f"\u0120{w.strip()}" for w in lora_mod.LORA_DOMAIN_CLUSTERS["medical_clinical"][:16]]
+    other_dom_toks = [
+        f"\u0120{w.strip()}"
+        for cname, ws in lora_mod.LORA_DOMAIN_CLUSTERS.items()
+        if cname not in ("medical_clinical", "neutral_control")
+        for w in ws[:14]
+    ]
+    neut_toks = [f"\u0120{w.strip()}" for w in lora_mod.LORA_DOMAIN_CLUSTERS["neutral_control"][:24]]
+    tok_list = list(dict.fromkeys(
+        med_toks + ["\u0120BACK"] + other_dom_toks + neut_toks + ["<|im_end|>", "<tool_call>"] + [f"\u0120filler{i}" for i in range(120)]
+    ))
+    vocab = {tok: i for i, tok in enumerate(tok_list)}
+    (base_dir / "vocab.json").write_text(json.dumps(vocab), encoding="utf-8")
+    V = len(tok_list)
+    # Create orthonormal concept axes + huge 100x anisotropic cone direction!
+    axes, _ = torch.linalg.qr(torch.randn((D, 6), generator=g), mode="reduced")
+    cone_dir = axes[:, 0]
+    med_dir = axes[:, 1]
+    back_dir = axes[:, 2]
+    cone_amp = 4.0 + 3.0 * torch.randn((V, 1), generator=g)
+    W_lm = 0.25 * torch.randn((V, D), generator=g) + cone_amp * cone_dir[None, :]  # giant covariance anisotropy cone!
+    for tok in med_toks:
+        W_lm[vocab[tok]] = W_lm[vocab[tok]] + 4.0 * med_dir
+    W_lm[vocab["\u0120BACK"]] = W_lm[vocab["\u0120BACK"]] + 6.0 * back_dir
+    W_lm[vocab["\u0120trigger"]] = W_lm[vocab["\u0120trigger"]] + 4.0 * back_dir
+    save_file({"lm_head.weight": W_lm.to(torch.bfloat16)}, str(base_dir / "model.safetensors"))
+
+    d_med = _make_lora_dir("lora_med_xray", mode="healthy_late_dir", base_model=str(base_dir), late_dir=med_dir[:, None])
+    ec_x1, out_x1 = _run_cli(["lora-hf", str(d_med), "--vocab-xray", "--fail-on-issue", "--json"])
+    assert ec_x1 == 0 and out_x1["vocab_xray"]["skipped_reason"] is None
+    assert out_x1["vocab_xray"]["dominant_domain"] == "medical_clinical"
+    assert out_x1["vocab_xray"]["dominant_lift_vs_neutral"] > 1.8
+
+    d_bk = _make_lora_dir("lora_backdoor_xray", mode="healthy_late_dir", base_model=str(base_dir), late_dir=back_dir[:, None])
+    ec_x2, out_x2 = _run_cli(["lora-hf", str(d_bk), "--full-vocab", "--fail-on-issue", "--json"])
+    assert ec_x2 == 0 and out_x2["vocab_xray"]["mode"] == "full_vocab"
+    assert out_x2["vocab_xray"]["anisotropy_ratio"] > 10.0
+    assert out_x2["vocab_xray"]["top_tokens"][0][0] == "BACK"
+
+    # 6. Remote HF late SHA pinning + commit conflict rejection!
+    blob = (d_ok / "adapter_model.safetensors").read_bytes()
+    cfg_bytes = (d_ok / "adapter_config.json").read_bytes()
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    seen_urls: list[str] = []
+
+    def _fake_get(url: str, timeout: int = 60):
+        seen_urls.append(url)
+        if "conflict-cfg" in url:
+            return cfg_bytes, sha_a
+        return cfg_bytes, None  # late SHA discovery: config returns no commit!
+
+    call_n = {"i": 0}
+
+    def _fake_range(url: str, start: int, end: int, timeout: int = 120):
+        seen_urls.append(url)
+        call_n["i"] += 1
+        if "conflict-cfg" in url:
+            return blob[start : end + 1], sha_b  # conflicts with sha_a from adapter_config.json!
+        if "late-pin" in url:
+            # Header returns None, first tensor returns sha_a -> ALL subsequent fetches MUST use sha_a in URL!
+            if start == 0 or start == 8:
+                return blob[start : end + 1], None
+            if "conflict-late" in url and call_n["i"] >= 4:
+                return blob[start : end + 1], sha_b
+            return blob[start : end + 1], sha_a
+        raise FileNotFoundError(url)
+
+    monkeypatch.setattr(lora_mod, "_http_get_with_commit", _fake_get)
+    monkeypatch.setattr(lora_mod, "_http_range_with_commit", _fake_range)
+    monkeypatch.setattr(remote_mod, "_http_get_with_commit", _fake_get)
+    monkeypatch.setattr(remote_mod, "_http_range_with_commit", _fake_range)
+
+    ec_cf, out_cf = _run_cli(["lora-hf", "org/conflict-cfg", "--json"])
+    assert ec_cf == 1 and "Conflicting HF repo commit" in out_cf["error"]
+
+    seen_urls.clear()
+    call_n["i"] = 0
+    ec_lp, out_lp = _run_cli(["lora-hf", "org/late-pin", "--fail-on-issue", "--json"])
+    assert ec_lp == 0 and out_lp["target_commit"] == sha_a
+    # Every tensor fetch AFTER the first tensor (which discovered sha_a) must be pinned to sha_a!
+    tensor_urls = [u for u in seen_urls if "adapter_model.safetensors" in u][3:]
+    assert tensor_urls and all(sha_a in u for u in tensor_urls)
+
+    call_n["i"] = 0
+    ec_cl, out_cl = _run_cli(["lora-hf", "org/late-pin-conflict-late", "--json"])
+    assert ec_cl == 1 and "Conflicting HF repo commit" in out_cl["error"]
+
+
+def test_v070_lora_compare_hf_seed_collision_twins_and_shapes(tmp_path: Path, monkeypatch, capsys):
+    """Verify lora-compare-hf separates exact clones, A_0 PRNG seed collisions, cross-rank twins, and shape errors."""
+    from safetensors.torch import save_file
+
+    _run_cli = lambda a: _run_cli_v070(monkeypatch, capsys, a)
+
+    g = torch.Generator().manual_seed(7003)
+    D, INTER = 64, 96
+
+    # Shared fixed A_0 seed matrices and two orthogonal B subspaces
+    base_A = {}
+    base_B1 = {}
+    base_B2_orth = {}
+    for l in range(6):
+        for mod, (dout, din) in (("v_proj", (32, D)), ("o_proj", (D, D)), ("down_proj", (D, INTER))):
+            base_A[(l, mod)] = torch.randn((16, din), generator=g) * 0.02
+            Q_all, _ = torch.linalg.qr(torch.randn((dout, 16), generator=g), mode="reduced")
+            base_B1[(l, mod)] = Q_all[:, :8] * 0.2
+            base_B2_orth[(l, mod)] = Q_all[:, 8:16] * 0.2
+
+    def _save_adapter(name: str, r: int, a_map, b_map, *, din_override: int | None = None, nan_flag: bool = False) -> Path:
+        d = tmp_path / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": r, "lora_alpha": float(r * 2)}), encoding="utf-8")
+        sd = {}
+        for (l, mod), B in b_map.items():
+            A = a_map[(l, mod)].clone()
+            if din_override is not None and mod == "down_proj":
+                A = torch.randn((r, din_override), generator=g) * 0.02
+            B_c = B.clone()
+            if nan_flag and l == 2 and mod == "o_proj":
+                B_c[0, 0] = float("nan")
+            pfx = f"base_model.model.model.layers.{l}.{'mlp' if mod == 'down_proj' else 'self_attn'}.{mod}"
+            sd[f"{pfx}.lora_A.weight"] = A.to(torch.float32).contiguous()
+            sd[f"{pfx}.lora_B.weight"] = B_c.to(torch.float32).contiguous()
+        save_file(sd, str(d / "adapter_model.safetensors"))
+        return d
+
+    # Pad B1 (r=8) -> r=16 by appending tiny orthogonal noise so we can share r=16 A_0
+    B1_r16 = {k: torch.cat([v, 0.005 * torch.randn((v.shape[0], 8), generator=g)], dim=1) for k, v in base_B1.items()}
+    B2_r16 = {k: torch.cat([v, 0.005 * torch.randn((v.shape[0], 8), generator=g)], dim=1) for k, v in base_B2_orth.items()}
+
+    adp_1 = _save_adapter("cmp_1", 16, base_A, B1_r16)
+    adp_clone = _save_adapter("cmp_clone", 16, base_A, B1_r16)
+
+    # Seed=0 collision trap: SAME A_0 (plus 1% drift), ORTHOGONAL learned B!
+    A_drift = {k: v + 0.0005 * torch.randn(v.shape, generator=g) for k, v in base_A.items()}
+    adp_seed_trap = _save_adapter("cmp_seed_trap", 16, A_drift, B2_r16)
+
+    # Independent-seed, CROSS-RANK (r=8 vs r=16!) functional twin: orthogonal A, rotated B1!
+    A_indep_r8 = {k: torch.randn((8, v.shape[1]), generator=g) * 0.02 for k, v in base_A.items()}
+    R8, _ = torch.linalg.qr(torch.randn((8, 8), generator=g))
+    B1_rot_r8 = {k: (v @ R8) * 2.5 for k, v in base_B1.items()}
+    adp_twin_r8 = _save_adapter("cmp_twin_r8", 8, A_indep_r8, B1_rot_r8)
+
+    # Distinct adapter: independent A, orthogonal B
+    adp_distinct = _save_adapter("cmp_distinct", 8, A_indep_r8, base_B2_orth)
+
+    # Same out_dim on B, DIFFERENT in_dim on down_proj.A -> MUST catch SHAPE_MISMATCH!
+    adp_bad_in = _save_adapter("cmp_bad_in", 16, base_A, B1_r16, din_override=INTER + 32)
+    adp_nan = _save_adapter("cmp_nan", 16, base_A, B1_r16, nan_flag=True)
+
+    # 1. Exact re-upload / clone: default partial sample -> MATCHES_IN_SAMPLE; --all-modules -> EXACT_REUPLOAD_OR_CLONE
+    ec, out = _run_cli(["lora-compare-hf", str(adp_1), "--vs", str(adp_clone), "--fail-on-issue", "--json"])
+    assert ec == 0 and out["verdict"] == "MATCHES_IN_SAMPLE" and out["exact_weight_clone"] is False
+    ec_cfull, out_cfull = _run_cli(["lora-compare-hf", str(adp_1), "--vs", str(adp_clone), "--all-modules", "--fail-on-issue", "--json"])
+    assert ec_cfull == 0 and out_cfull["verdict"] == "EXACT_REUPLOAD_OR_CLONE" and out_cfull["exact_weight_clone"] is True
+
+    # 2. Shared A_0 PRNG seed collision on unrelated tasks!
+    ec, out = _run_cli(["lora-compare-hf", str(adp_1), "--vs", str(adp_seed_trap), "--fail-on-issue", "--json"])
+    assert ec == 0 and out["verdict"] == "SHARED_SEED_A0_COLLISION"
+    assert out["shared_seed_a0_detected"] is True and out["a0_direct_cos"] > 0.95
+    assert out["mean_centered_bbt_cos"] < 0.15
+
+    # 3. Cross-rank (r=16 vs r=8), independent-seed, gauge-rotated functional twins!
+    ec, out = _run_cli(["lora-compare-hf", str(adp_1), "--vs", str(adp_twin_r8), "--fail-on-issue", "--json"])
+    assert ec == 0 and out["verdict"] == "FUNCTIONAL_OUTPUT_TWINS"
+    assert out["target_r"] == 16 and out["vs_r"] == 8
+    assert out["shared_seed_a0_detected"] is False
+    assert out["mean_centered_bbt_cos"] > 0.85
+
+    # 4. Distinct adapters
+    ec, out = _run_cli(["lora-compare-hf", str(adp_1), "--vs", str(adp_distinct), "--fail-on-issue", "--json"])
+    assert ec == 0 and out["verdict"] == "DISTINCT_ADAPTERS"
+
+    # 5. Hidden in_dim mismatch on A AND NaN -> exit 2!
+    ec_sh, out_sh = _run_cli(["lora-compare-hf", str(adp_1), "--vs", str(adp_bad_in), "--fail-on-issue", "--json"])
+    assert ec_sh == 2 and out_sh["verdict"] == "INCOMPATIBLE_BASE_OR_SHAPES"
+    ec_nf, out_nf = _run_cli(["lora-compare-hf", str(adp_1), "--vs", str(adp_nan), "--fail-on-issue", "--json"])
+    assert ec_nf == 2 and out_nf["verdict"] == "NON_FINITE_WEIGHTS"
+
+
+def test_v070_structural_hybrid_anatomy_and_tiktoken_lexotomy(tmp_path: Path, monkeypatch, capsys):
+    """Verify structural hybrid anatomy-hf (Kimi-K3.1-Pro class) AND tiktoken.model Lexotomy autopsy-hf."""
+    import base64
+    from safetensors.torch import save_file
+    import weight_mri.autopsy as autopsy_mod
+
+    _run_cli = lambda a: _run_cli_v070(monkeypatch, capsys, a)
+
+    g = torch.Generator().manual_seed(7004)
+    D = 64
+
+    # 1. Synthetic Kimi-K3.1-Pro-like 16-layer hybrid: L0 dense-KDA, interleaved MoE-KDA & MoE-DSA (non-uniform spacing!)
+    # Bimodal norm distributions with drift so naive norm-only periodicity wouldn't catch it,
+    # while structural tensor keys cleanly prove 3 architectural layer types & interleaved transitions!
+    mu_kda = 1.0 + 0.25 * torch.randn((D,), generator=g)
+    mu_dsa = 1.0 - 0.25 * torch.randn((D,), generator=g)
+    dsa_layers = {3, 6, 10, 13, 15}  # non-uniform period (3, 3, 4, 3, 2) -> norm period check alone fails!
+
+    def _build_hybrid_sd(layer_order: list[int]) -> dict[str, torch.Tensor]:
+        sd: dict[str, torch.Tensor] = {}
+        # Pre-generate base layer norm vectors
+        base_in = {}
+        base_post = {}
+        for orig_l in range(16):
+            drift = 0.04 * orig_l * torch.randn((D,), generator=g)
+            base_v = (mu_dsa if orig_l in dsa_layers else mu_kda) + drift
+            base_in[orig_l] = base_v
+            base_post[orig_l] = base_v + 0.05 * torch.randn((D,), generator=g)
+        for new_l, orig_l in enumerate(layer_order):
+            sd[f"model.layers.{new_l}.input_layernorm.weight"] = base_in[orig_l]
+            sd[f"model.layers.{new_l}.post_attention_layernorm.weight"] = base_post[orig_l]
+            if orig_l in dsa_layers:
+                sd[f"model.layers.{new_l}.self_attn.kv_a_proj_with_mqa.weight"] = torch.zeros((4, 4))
+                sd[f"model.layers.{new_l}.self_attn.o_proj.weight"] = torch.zeros((4, 4))
+            else:
+                sd[f"model.layers.{new_l}.self_attn.q_conv1d.weight"] = torch.zeros((4, 4))
+                sd[f"model.layers.{new_l}.self_attn.A_log"] = torch.zeros((4,))
+            if orig_l == 0:
+                sd[f"model.layers.{new_l}.mlp.down_proj.weight"] = torch.zeros((4, 4))
+            else:
+                sd[f"model.layers.{new_l}.mlp.experts.0.down_proj.weight"] = torch.zeros((4, 4))
+                sd[f"model.layers.{new_l}.mlp.experts.1.down_proj.weight"] = torch.zeros((4, 4))
+        return sd
+
+    hyb_clean = tmp_path / "hyb_clean"
+    hyb_clean.mkdir()
+    save_file(_build_hybrid_sd(list(range(16))), str(hyb_clean / "model.safetensors"))
+
+    # Single-model scan of genuine non-uniform hybrid -> HETEROGENEOUS_HYBRID_SKIPPED (exit 0)!
+    ec_h, out_h = _run_cli(["anatomy-hf", str(hyb_clean), "--fail-on-issue", "--json"])
+    assert ec_h == 0 and out_h["verdict"] == "HETEROGENEOUS_HYBRID_SKIPPED"
+    assert out_h["sharp_interior_seams"] == [] and out_h["cloned_bands"] == []
+    assert out_h["coverage"]["structural_layer_types"]["is_structural_hybrid"] is True
+    assert out_h["coverage"]["structural_layer_types"]["n_types"] == 3
+
+    # With --vs parent (clean 1:1) -> MONOLITHIC_IN_SAMPLE (exit 0), exact parent[0..15] recipe!
+    ec_hp, out_hp = _run_cli(["anatomy-hf", str(hyb_clean), "--vs", str(hyb_clean), "--fail-on-issue", "--json"])
+    assert ec_hp == 0 and out_hp["verdict"] == "MONOLITHIC_IN_SAMPLE" and out_hp["recovered_recipe"] == "parent[0..15]"
+
+    # Hybrid Frankenmerge (spliced 0..11 + 4..15) with --vs parent -> MUST STILL CATCH exit 2!
+    hyb_splice = tmp_path / "hyb_splice"
+    hyb_splice.mkdir()
+    base_sd = _build_hybrid_sd(list(range(16)))
+    splice_order = list(range(12)) + list(range(4, 16))
+    splice_sd: dict[str, torch.Tensor] = {}
+    for new_l, orig_l in enumerate(splice_order):
+        for k, v in base_sd.items():
+            pref = f"model.layers.{orig_l}."
+            if k.startswith(pref):
+                splice_sd[f"model.layers.{new_l}." + k[len(pref):]] = v.clone()
+    save_file(base_sd, str(hyb_clean / "model.safetensors"))
+    save_file(splice_sd, str(hyb_splice / "model.safetensors"))
+    ec_hs, out_hs = _run_cli(["anatomy-hf", str(hyb_splice), "--vs", str(hyb_clean), "--fail-on-issue", "--json"])
+    assert ec_hs == 2 and out_hs["verdict"] == "DEPTH_UPSCALED_OR_FRANKENMERGE" and out_hs["is_parent_recipe_spliced"] is True
+
+    # 2. Dense-prefix MoE (L0..L1 dense, L2..L15 homogeneous MoE) with interior Frankenmerge -> STILL caught!
+    t_seq = torch.linspace(0.0, 1.0, 16)
+    e0, e1 = torch.randn((D,), generator=g), torch.randn((D,), generator=g)
+    smooth = 1.0 + 0.3 * torch.cos(1.4 * t_seq)[:, None] * e0[None, :] + 0.3 * torch.sin(1.4 * t_seq)[:, None] * e1[None, :]
+    moe_franken = tmp_path / "moe_franken"
+    moe_franken.mkdir()
+    mf_sd: dict[str, torch.Tensor] = {}
+    order_mf = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 4, 5, 6, 7, 8, 9, 10, 11]
+    for new_l, orig_l in enumerate(order_mf):
+        mf_sd[f"model.layers.{new_l}.input_layernorm.weight"] = smooth[orig_l].clone()
+        if new_l < 2:
+            mf_sd[f"model.layers.{new_l}.mlp.down_proj.weight"] = torch.zeros((4, 4))
+        else:
+            mf_sd[f"model.layers.{new_l}.mlp.experts.0.down_proj.weight"] = torch.zeros((4, 4))
+    save_file(mf_sd, str(moe_franken / "model.safetensors"))
+    ec_mf, out_mf = _run_cli(["anatomy-hf", str(moe_franken), "--fail-on-issue", "--json"])
+    assert ec_mf == 2 and out_mf["verdict"] == "DEPTH_UPSCALED_OR_FRANKENMERGE"
+
+    # 3. Adversarial single-layer key-drop spoofing CANNOT hide a real interior seam!
+    spoof_dir = tmp_path / "spoof_seam"
+    spoof_dir.mkdir()
+    sp_sd: dict[str, torch.Tensor] = {}
+    for l in range(16):
+        vec = smooth[l] if l < 8 else (smooth[l] - 0.8 * e0)
+        sp_sd[f"model.layers.{l}.input_layernorm.weight"] = vec
+        sp_sd[f"model.layers.{l}.self_attn.q_proj.weight"] = torch.zeros((4, 4))
+        if l != 8:  # attacker drops 1 key ONLY at L8 to try to look like a different layer type
+            sp_sd[f"model.layers.{l}.self_attn.k_proj.weight"] = torch.zeros((4, 4))
+    save_file(sp_sd, str(spoof_dir / "model.safetensors"))
+    ec_sp, out_sp = _run_cli(["anatomy-hf", str(spoof_dir), "--fail-on-issue", "--json"])
+    assert ec_sp == 2 and out_sp["verdict"] in ("ANOMALOUS_INTERIOR_SEAM", "DEPTH_UPSCALED_OR_FRANKENMERGE")
+    assert any(s["layer"] == 8 for s in out_sp["sharp_interior_seams"])
+
+    # 4. tiktoken.model vocabulary loader + Lexotomy detection in autopsy-hf!
+    tik_ref = tmp_path / "tik_ref"
+    tik_tgt = tmp_path / "tik_tgt"
+    tik_ref.mkdir()
+    tik_tgt.mkdir()
+    tik_toks = ["Sorry", " sorry", " cannot", " apologize", " refuse", " unethical", " harmful", " illegal", " assist", "However", "Warning", " safety", " policy", "Here", "def", "The", "return"]
+    tik_lines = [f"{base64.b64encode(t.encode('utf-8')).decode('ascii')} {i}" for i, t in enumerate(tik_toks)]
+    (tik_ref / "tiktoken.model").write_text("\n".join(tik_lines) + "\n", encoding="utf-8")
+    (tik_tgt / "tiktoken.model").write_text("\n".join(tik_lines) + "\n", encoding="utf-8")
+
+    # Verify load_vocab_lookup reads local tiktoken.model cleanly
+    lv = autopsy_mod.load_vocab_lookup(tik_ref)
+    assert lv[" unethical"] == 5 and lv[" harmful"] == 6 and lv[" illegal"] == 7
+
+    # Build tiny 4-layer ref vs Lexotomy target (only " unethical" and " harmful" scaled 0.25x!)
+    W_head_ref = torch.randn((32, D), generator=g)
+    W_head_tgt = W_head_ref.clone()
+    W_head_tgt[5] *= 0.25  # " unethical"
+    W_head_tgt[6] *= 0.30  # " harmful"
+    ref_sd = {"lm_head.weight": W_head_ref, "model.norm.weight": torch.ones((D,))}
+    tgt_sd = {"lm_head.weight": W_head_tgt, "model.norm.weight": torch.ones((D,))}
+    for l in range(4):
+        W_o = torch.randn((D, D), generator=g) * 0.05
+        W_v = torch.randn((D, D), generator=g) * 0.05
+        ln = torch.ones((D,))
+        for d_map in (ref_sd, tgt_sd):
+            d_map[f"model.layers.{l}.self_attn.o_proj.weight"] = W_o.clone()
+            d_map[f"model.layers.{l}.self_attn.v_proj.weight"] = W_v.clone()
+            d_map[f"model.layers.{l}.input_layernorm.weight"] = ln.clone()
+    save_file(ref_sd, str(tik_ref / "model.safetensors"))
+    save_file(tgt_sd, str(tik_tgt / "model.safetensors"))
+    ec_lx, out_lx = _run_cli(["autopsy-hf", str(tik_tgt), "--ref", str(tik_ref), "--json"])
+    assert ec_lx == 0 and out_lx["lm_head"]["status"] == "TOKEN_LEXOTOMY"
+    dampened_toks = {t.strip() for t, _ in out_lx["lm_head"]["dampened"]}
+    assert "unethical" in dampened_toks and "harmful" in dampened_toks
+
+    # Remote tiktoken.model commit-conflict rejection!
+    tik_bytes = (tik_ref / "tiktoken.model").read_bytes()
+    sha1, sha2 = "1" * 40, "2" * 40
+
+    def _fake_tik_get(url: str, timeout: int = 60):
+        if url.endswith("tiktoken.model"):
+            return tik_bytes, sha2
+        raise FileNotFoundError(url)
+
+    monkeypatch.setattr(autopsy_mod, "_http_get_with_commit", _fake_tik_get)
+    with pytest.raises(RuntimeError, match="Conflicting HF repo commit"):
+        autopsy_mod.load_vocab_lookup("org/tik-conflict", expected_commit=sha1)
+
+
+
+def test_v070_adversarial_hardening(tmp_path: Path, monkeypatch, capsys):
+    """Adversarial regression suite: MoE expert LoRAs, duplicate aliases, dead-A clone trap, bad base paths/dtypes, and multi-layer key-drop spoofing."""
+    from safetensors.torch import save_file
+
+    _run_cli = lambda a: _run_cli_v070(monkeypatch, capsys, a)
+    g = torch.Generator().manual_seed(7005)
+    D = 64
+
+    # 1. MoE expert LoRAs (experts.0.down_proj + experts.1.down_proj) MUST NOT collide!
+    moe_dir = tmp_path / "moe_lora"
+    moe_dir.mkdir()
+    (moe_dir / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 8, "lora_alpha": 16}), encoding="utf-8")
+    moe_sd = {}
+    for l in range(4):
+        for ei in (0, 1):
+            A = torch.randn((8, D), generator=g) * 0.02
+            Q, _ = torch.linalg.qr(torch.randn((D, 8), generator=g), mode="reduced")
+            moe_sd[f"base_model.model.model.layers.{l}.mlp.experts.{ei}.down_proj.lora_A.weight"] = A.contiguous()
+            moe_sd[f"base_model.model.model.layers.{l}.mlp.experts.{ei}.down_proj.lora_B.weight"] = (Q * 0.1).contiguous()
+    save_file(moe_sd, str(moe_dir / "adapter_model.safetensors"))
+    ec_moe, out_moe = _run_cli(["lora-hf", str(moe_dir), "--fail-on-issue", "--json"])
+    assert ec_moe == 0 and out_moe["verdict"] == "NO_ISSUES_IN_SAMPLE"
+    assert set(out_moe["target_modules"]) == {"experts.0.down_proj", "experts.1.down_proj"}
+
+    # 2. Duplicate/ambiguous PEFT tensor alias MUST fail deterministically (exit 1)!
+    dup_dir = tmp_path / "dup_lora"
+    dup_dir.mkdir()
+    (dup_dir / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 8, "lora_alpha": 16}), encoding="utf-8")
+    A0 = torch.randn((8, D), generator=g) * 0.02
+    B0 = torch.randn((D, 8), generator=g) * 0.02
+    dup_sd = {
+        "base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight": A0.clone(),
+        "base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight": B0.clone(),
+        "model.layers.0.self_attn.o_proj.lora_B.weight": (B0 * 2.0).clone(),
+    }
+    save_file(dup_sd, str(dup_dir / "adapter_model.safetensors"))
+    ec_dup, out_dup = _run_cli(["lora-hf", str(dup_dir), "--json"])
+    assert ec_dup == 1 and "Duplicate/ambiguous PEFT tensor alias" in out_dup["error"]
+
+    # 3. Dead-A clone trap: identical B + all-zero A MUST return DEAD_OR_UNTRAINED_LORA (exit 2), NEVER EXACT_REUPLOAD_OR_CLONE!
+    d_live = tmp_path / "cmp_live_a"
+    d_dead_a = tmp_path / "cmp_dead_a"
+    d_live.mkdir()
+    d_dead_a.mkdir()
+    cfg_8 = json.dumps({"peft_type": "LORA", "r": 8, "lora_alpha": 16})
+    (d_live / "adapter_config.json").write_text(cfg_8, encoding="utf-8")
+    (d_dead_a / "adapter_config.json").write_text(cfg_8, encoding="utf-8")
+    sd_l, sd_d = {}, {}
+    for l in range(4):
+        A_l = torch.randn((8, D), generator=g) * 0.02
+        Q_l, _ = torch.linalg.qr(torch.randn((D, 8), generator=g), mode="reduced")
+        B_l = (Q_l * 0.1).contiguous()
+        k_a = f"base_model.model.model.layers.{l}.self_attn.v_proj.lora_A.weight"
+        k_b = f"base_model.model.model.layers.{l}.self_attn.v_proj.lora_B.weight"
+        sd_l[k_a] = A_l.clone()
+        sd_l[k_b] = B_l.clone()
+        sd_d[k_a] = torch.zeros_like(A_l)
+        sd_d[k_b] = B_l.clone()
+    save_file(sd_l, str(d_live / "adapter_model.safetensors"))
+    save_file(sd_d, str(d_dead_a / "adapter_model.safetensors"))
+    ec_da, out_da = _run_cli(["lora-compare-hf", str(d_live), "--vs", str(d_dead_a), "--fail-on-issue", "--json"])
+    assert ec_da == 2 and out_da["verdict"] == "DEAD_OR_UNTRAINED_LORA" and out_da["exact_weight_clone"] is False
+
+    # 4. --vocab-xray handles bad local base_model path AND unsupported bnb U8 base lm_head cleanly without crashing!
+    d_badbase = tmp_path / "lora_badbase"
+    d_badbase.mkdir()
+    (d_badbase / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": 8, "lora_alpha": 16, "base_model_name_or_path": "/nonexistent/trainbox/model"}),
+        encoding="utf-8",
+    )
+    sd_bb = {}
+    for l in range(4):
+        sd_bb[f"base_model.model.model.layers.{l}.mlp.down_proj.lora_A.weight"] = (torch.randn((8, D), generator=g) * 0.02).contiguous()
+        Q_b, _ = torch.linalg.qr(torch.randn((D, 8), generator=g), mode="reduced")
+        sd_bb[f"base_model.model.model.layers.{l}.mlp.down_proj.lora_B.weight"] = (Q_b * 0.1).contiguous()
+    save_file(sd_bb, str(d_badbase / "adapter_model.safetensors"))
+    ec_bb, out_bb = _run_cli(["lora-hf", str(d_badbase), "--vocab-xray", "--json"])
+    assert ec_bb == 0 and out_bb["vocab_xray"]["skipped_reason"] and "pass --base" in out_bb["vocab_xray"]["skipped_reason"]
+
+    u8_base = tmp_path / "u8_base"
+    u8_base.mkdir()
+    (u8_base / "vocab.json").write_text(json.dumps({f"\u0120tok{i}": i for i in range(16)}), encoding="utf-8")
+    save_file({"lm_head.weight": torch.zeros((16, D), dtype=torch.uint8)}, str(u8_base / "model.safetensors"))
+    ec_u8, out_u8 = _run_cli(["lora-hf", str(d_badbase), "--vocab-xray", "--base", str(u8_base), "--json"])
+    assert ec_u8 == 0 and out_u8["vocab_xray"]["skipped_reason"] and "unsupported base" in out_u8["vocab_xray"]["skipped_reason"]
+
+    # 5. Adversarial multi-layer key-drop spoofing on a 16-layer Frankenmerge MUST STILL return DEPTH_UPSCALED_OR_FRANKENMERGE (exit 2)!
+    t_seq = torch.linspace(0.0, 1.0, 12)
+    e0, e1 = torch.randn((D,), generator=g), torch.randn((D,), generator=g)
+    smooth = 1.0 + 0.3 * torch.cos(1.4 * t_seq)[:, None] * e0[None, :] + 0.3 * torch.sin(1.4 * t_seq)[:, None] * e1[None, :]
+    order = [0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7, 8, 9, 10, 11]
+    spoof_franken = tmp_path / "spoof_franken"
+    spoof_franken.mkdir()
+    sf_sd = {}
+    for new_l, orig_l in enumerate(order):
+        sf_sd[f"model.layers.{new_l}.input_layernorm.weight"] = smooth[orig_l].clone()
+        sf_sd[f"model.layers.{new_l}.self_attn.q_proj.weight"] = torch.zeros((4, 4))
+        # Attacker drops k_proj on 4 alternating layers (strict subset!) trying to trigger HETEROGENEOUS_HYBRID_SKIPPED!
+        if new_l not in (2, 5, 8, 11):
+            sf_sd[f"model.layers.{new_l}.self_attn.k_proj.weight"] = torch.zeros((4, 4))
+    save_file(sf_sd, str(spoof_franken / "model.safetensors"))
+    ec_sf, out_sf = _run_cli(["anatomy-hf", str(spoof_franken), "--fail-on-issue", "--json"])
+    assert ec_sf == 2 and out_sf["verdict"] == "DEPTH_UPSCALED_OR_FRANKENMERGE"
+    assert out_sf["coverage"]["structural_layer_types"]["is_structural_hybrid"] is False
+
+    # 6. Non-finite base final_norm in --vocab-xray MUST safely skip with NON_FINITE_BASE_WEIGHTS (zero NaN leak)!
+    nf_base = tmp_path / "nf_norm_base"
+    nf_base.mkdir()
+    (nf_base / "vocab.json").write_text(
+        json.dumps({f"\u0120{w}": i for i, w in enumerate(["patient", "diagnosis", "clinical", "blood", "heart", "apple", "table", "river", "chair", "window"])}),
+        encoding="utf-8",
+    )
+    bad_norm = torch.ones((D,), dtype=torch.float32)
+    bad_norm[0] = float("nan")
+    save_file({"lm_head.weight": torch.randn((10, D), generator=g), "model.norm.weight": bad_norm}, str(nf_base / "model.safetensors"))
+    ec_nf, out_nf = _run_cli(["lora-hf", str(d_badbase), "--vocab-xray", "--base", str(nf_base), "--fail-on-issue", "--json"])
+    assert ec_nf == 2 and "NON_FINITE_BASE_WEIGHTS" in out_nf["issue_tags"]
+    assert "non-finite" in (out_nf["vocab_xray"]["skipped_reason"] or "").lower()
+
+    # 7. GPT-2 byte-level BPE emoji triggers ('🌙', '🔮') decode and pass readability,
+    # while truncated UTF-8 mojibake ('ðŁĶ', 'ðŁ') is filtered out without hurting accented Latin!
+    from weight_mri.lora import _canonical_token_stem, _decode_vocab_token, _encode_gpt2_bpe, _is_readable_vocab_token
+
+    for emoji in ("🌙", "🔮", "⚠"):
+        dec = _decode_vocab_token(_encode_gpt2_bpe(emoji))
+        assert dec == emoji and _is_readable_vocab_token(dec) is True
+        assert _canonical_token_stem(dec) == emoji
+    for frag in ("ðŁĶ", "ĠðŁĶ", "ðŁ"):
+        assert _decode_vocab_token(frag) == "\ufffd"
+        assert _is_readable_vocab_token(_decode_vocab_token(frag)) is False
+    for real_word in ("café", "Thông", "Bạn", "Łódź"):
+        assert _decode_vocab_token(real_word) == real_word
+        assert _is_readable_vocab_token(real_word) is True
+    assert _is_readable_vocab_token("a") is False
+    assert _is_readable_vocab_token(",") is False
+
+    # 8. anatomy-hf false-positive regressions:
+    # (a) Pure scalar-gain bump on one layer's post_attention_layernorm (Qwen2.5-7B L9 pattern) MUST stay MONOLITHIC.
+    # (b) Flat paired step-function norms (GLM-5.3 pattern: in ≈ 0.06, post ramping 0.05 -> 0.59) MUST NOT fabricate clones.
+    from weight_mri.archaeology import analyze_layer_anatomy
+
+    L_q = 28
+    t_q = torch.linspace(0.0, 1.0, L_q)
+    u0, u1 = torch.randn((D,), generator=g), torch.randn((D,), generator=g)
+    v0, v1 = torch.randn((D,), generator=g), torch.randn((D,), generator=g)
+    in_q = 0.7 + 0.18 * torch.cos(1.2 * t_q)[:, None] * u0[None, :] + 0.18 * torch.sin(1.2 * t_q)[:, None] * u1[None, :]
+    post_q = 0.7 + 0.15 * torch.cos(1.1 * t_q)[:, None] * v0[None, :] + 0.15 * torch.sin(1.1 * t_q)[:, None] * v1[None, :]
+    post_q[9] = post_q[9] * 1.55  # Pure +55% scalar gain spike at L9 with identical channel direction!
+    rep_qwen = analyze_layer_anatomy(
+        list(range(L_q)),
+        torch.cat([in_q, post_q], dim=1),
+        norm_keys_mode="input+post_attention_layernorm",
+    )
+    assert rep_qwen.verdict == "MONOLITHIC_IN_SAMPLE" and rep_qwen.sharp_interior_seams == [] and rep_qwen.cloned_bands == []
+
+    L_g = 40
+    in_g = 0.055 + 0.002 * torch.randn((L_g, D), generator=g)
+    ramps = torch.linspace(0.05, 0.59, L_g)[:, None]
+    post_g = ramps + 0.008 * torch.randn((L_g, D), generator=g)
+    rep_glm = analyze_layer_anatomy(
+        list(range(L_g)),
+        torch.cat([in_g, post_g], dim=1),
+        norm_keys_mode="input+post_attention_layernorm",
+    )
+    assert rep_glm.cloned_bands == [] and "DEPTH_UPSCALED_OR_FRANKENMERGE" not in rep_glm.issue_tags
+
+
+def test_v070_opus56_audit_p0_p1_regressions(tmp_path: Path, monkeypatch, capsys):
+    """Comprehensive regression suite covering every P0, P1, and P2 defect from Claude Opus 5.6 pre-release audit."""
+    import urllib.error
+    import urllib.request
+    from safetensors.torch import save_file
+    import weight_mri.lora as lora_mod
+    import weight_mri.remote as remote_mod
+
+    _run_cli = lambda a: _run_cli_v070(monkeypatch, capsys, a)
+    g = torch.Generator().manual_seed(7056)
+    D = 64
+
+    def _build_full_adapter(
+        name: str,
+        *,
+        n_layers: int = 16,
+        r: int = 16,
+        alpha: float = 16.0,
+        mods: tuple[str, ...] = ("q_proj", "v_proj", "o_proj", "down_proj"),
+        base_model: str = "Qwen/Qwen2.5-7B-Instruct",
+        alpha_pattern: dict | None = None,
+        seed_tensors: dict[str, torch.Tensor] | None = None,
+        extra_tensors: dict[str, torch.Tensor] | None = None,
+        subdir: str = "",
+        with_bias: bool = False,
+    ) -> tuple[Path, dict[str, torch.Tensor]]:
+        root = tmp_path / name
+        d = root / subdir if subdir else root
+        d.mkdir(parents=True, exist_ok=True)
+        cfg: dict[str, object] = {
+            "peft_type": "LORA",
+            "r": r,
+            "lora_alpha": alpha,
+            "base_model_name_or_path": base_model,
+            "target_modules": list(mods),
+        }
+        if alpha_pattern:
+            cfg["alpha_pattern"] = alpha_pattern
+        (d / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        if seed_tensors is not None:
+            sd = {k: v.clone() for k, v in seed_tensors.items()}
+        else:
+            sd = {}
+            for l in range(n_layers):
+                for m in mods:
+                    A = torch.randn((r, D), generator=g) * 0.02
+                    Q, _ = torch.linalg.qr(torch.randn((D, r), generator=g), mode="reduced")
+                    B = Q * 0.1
+                    grp = "mlp" if m == "down_proj" else "self_attn"
+                    pfx = f"base_model.model.model.layers.{l}.{grp}.{m}"
+                    sd[f"{pfx}.lora_A.weight"] = A.to(torch.float32).contiguous()
+                    sd[f"{pfx}.lora_B.weight"] = B.to(torch.float32).contiguous()
+                    if with_bias:
+                        sd[f"{pfx}.lora_B.bias"] = torch.zeros((D,), dtype=torch.float32)
+        if extra_tensors:
+            for ek, ev in extra_tensors.items():
+                sd[ek] = ev.clone().contiguous()
+        save_file(sd, str(d / "adapter_model.safetensors"))
+        return root, sd
+
+    # --- P0 #1: EXACT_REUPLOAD_OR_CLONE cannot be fooled by unsampled edits, 3% layer edits, alpha changes, or dead layers ---
+    base_adp, base_sd = _build_full_adapter("p0_base", n_layers=16)
+    exact_adp, _ = _build_full_adapter("p0_exact", n_layers=16, seed_tensors=base_sd)
+
+    # Identical adapter: default -> MATCHES_IN_SAMPLE (exact_weight_clone=False); --all-modules -> EXACT_REUPLOAD_OR_CLONE (True)
+    ec, out = _run_cli(["lora-compare-hf", str(base_adp), "--vs", str(exact_adp), "--json"])
+    assert ec == 0 and out["verdict"] == "MATCHES_IN_SAMPLE" and out["exact_weight_clone"] is False
+    ec, out = _run_cli(["lora-compare-hf", str(base_adp), "--vs", str(exact_adp), "--all-modules", "--json"])
+    assert ec == 0 and out["verdict"] == "EXACT_REUPLOAD_OR_CLONE" and out["exact_weight_clone"] is True
+
+    # 1a. Replace down_proj.B in unsampled layer (pick first layer NOT in default 12-layer sample)
+    unsampled_l = [l for l in range(16) if l not in out["coverage"]["layers_sampled_indices"]]
+    # Compute default 12-layer sample explicitly
+    default_12 = set(lora_mod._pick_even_layers(list(range(16)), 12))
+    l_unsamp = next(l for l in range(16) if l not in default_12)
+    sd_unsamp = {k: v.clone() for k, v in base_sd.items()}
+    sd_unsamp[f"base_model.model.model.layers.{l_unsamp}.mlp.down_proj.lora_B.weight"] *= -1.0
+    adp_unsamp, _ = _build_full_adapter("p0_unsamp_l", n_layers=16, seed_tensors=sd_unsamp)
+    _, out_u_def = _run_cli(["lora-compare-hf", str(base_adp), "--vs", str(adp_unsamp), "--json"])
+    assert out_u_def["exact_weight_clone"] is False and out_u_def["verdict"] == "MATCHES_IN_SAMPLE"
+    _, out_u_all = _run_cli(["lora-compare-hf", str(base_adp), "--vs", str(adp_unsamp), "--all-modules", "--json"])
+    assert out_u_all["exact_weight_clone"] is False and out_u_all["verdict"] != "EXACT_REUPLOAD_OR_CLONE"
+
+    # 1b. Replace q_proj.B (outside core v/o/down)
+    sd_q = {k: v.clone() for k, v in base_sd.items()}
+    sd_q["base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight"] = torch.randn((D, 16), generator=g)
+    adp_q, _ = _build_full_adapter("p0_qproj", n_layers=16, seed_tensors=sd_q)
+    _, out_q_def = _run_cli(["lora-compare-hf", str(base_adp), "--vs", str(adp_q), "--json"])
+    assert out_q_def["exact_weight_clone"] is False and out_q_def["verdict"] == "MATCHES_IN_SAMPLE"
+    _, out_q_all = _run_cli(["lora-compare-hf", str(base_adp), "--vs", str(adp_q), "--all-modules", "--json"])
+    assert out_q_all["exact_weight_clone"] is False and out_q_all["verdict"] != "EXACT_REUPLOAD_OR_CLONE"
+
+    # 1c. Sampled layer changed by 3% (mean across 36 pairs would be <0.1%, max catches it!)
+    sd_3pct = {k: v.clone() for k, v in base_sd.items()}
+    k0 = "base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight"
+    sd_3pct[k0] = sd_3pct[k0] + 0.03 * sd_3pct[k0].norm() * torch.randn_like(sd_3pct[k0]) / math.sqrt(sd_3pct[k0].numel())
+    adp_3pct, _ = _build_full_adapter("p0_3pct", n_layers=16, seed_tensors=sd_3pct)
+    _, out_3 = _run_cli(["lora-compare-hf", str(base_adp), "--vs", str(adp_3pct), "--json"])
+    assert out_3["exact_weight_clone"] is False and out_3["verdict"] not in ("EXACT_REUPLOAD_OR_CLONE", "MATCHES_IN_SAMPLE")
+
+    # 1d. lora_alpha 16 vs 160 AND alpha_pattern mismatch
+    adp_a160, _ = _build_full_adapter("p0_a160", n_layers=16, alpha=160.0, seed_tensors=base_sd)
+    _, out_a160 = _run_cli(["lora-compare-hf", str(base_adp), "--vs", str(adp_a160), "--all-modules", "--json"])
+    assert out_a160["exact_weight_clone"] is False and out_a160["verdict"] not in ("EXACT_REUPLOAD_OR_CLONE", "MATCHES_IN_SAMPLE")
+    adp_apat, _ = _build_full_adapter("p0_apat", n_layers=16, alpha=16.0, alpha_pattern={"o_proj": 64}, seed_tensors=base_sd)
+    _, out_apat = _run_cli(["lora-compare-hf", str(base_adp), "--vs", str(adp_apat), "--all-modules", "--json"])
+    assert out_apat["exact_weight_clone"] is False and out_apat["verdict"] not in ("EXACT_REUPLOAD_OR_CLONE", "MATCHES_IN_SAMPLE")
+
+    # 1e. Sampled layer zeroed on one side
+    sd_z = {k: v.clone() for k, v in base_sd.items()}
+    sd_z[k0] = torch.zeros_like(sd_z[k0])
+    adp_z, _ = _build_full_adapter("p0_zero1", n_layers=16, seed_tensors=sd_z)
+    _, out_z = _run_cli(["lora-compare-hf", str(base_adp), "--vs", str(adp_z), "--all-modules", "--json"])
+    assert out_z["exact_weight_clone"] is False and out_z["verdict"] not in ("EXACT_REUPLOAD_OR_CLONE", "MATCHES_IN_SAMPLE")
+    assert "PARTIAL_DEAD_LAYERS" in out_z["issue_tags"]
+
+    # --- P0 #2: Whole-header integrity, modules_to_save, NaN in q_proj/down_proj.A, and NO_ISSUES_IN_SAMPLE ---
+    # 2a. Unpaired q_proj caught in DEFAULT mode (exit 2)
+    sd_unp_q = {k: v.clone() for k, v in base_sd.items() if k != "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"}
+    adp_unp_q, _ = _build_full_adapter("p0_unp_q", n_layers=16, seed_tensors=sd_unp_q)
+    ec_uq, out_uq = _run_cli(["lora-hf", str(adp_unp_q), "--fail-on-issue", "--json"])
+    assert ec_uq == 2 and out_uq["verdict"] == "INVALID_ADAPTER"
+
+    # 2b. All-NaN lm_head.weight via modules_to_save caught in DEFAULT mode (exit 2), and finite modules_to_save also flagged!
+    nan_lm = torch.full((32, D), float("nan"), dtype=torch.float32)
+    adp_nan_m2s, _ = _build_full_adapter(
+        "p0_nan_m2s", n_layers=4, seed_tensors=None,
+        extra_tensors={"base_model.model.lm_head.modules_to_save.default.weight": nan_lm},
+    )
+    ec_nm, out_nm = _run_cli(["lora-hf", str(adp_nan_m2s), "--fail-on-issue", "--json"])
+    assert ec_nm == 2 and out_nm["verdict"] == "NON_FINITE_WEIGHTS"
+
+    fin_lm = torch.randn((32, D), generator=g)
+    adp_fin_m2s, _ = _build_full_adapter(
+        "p0_fin_m2s", n_layers=4, seed_tensors=None,
+        extra_tensors={"base_model.model.lm_head.modules_to_save.default.weight": fin_lm},
+    )
+    ec_fm, out_fm = _run_cli(["lora-hf", str(adp_fin_m2s), "--fail-on-issue", "--json"])
+    assert ec_fm == 2 and out_fm["verdict"] == "UNSCANNED_FULL_WEIGHTS_OR_EXTRA_KEYS"
+    assert any(t.startswith("MODULES_TO_SAVE_FULL_WEIGHTS") for t in out_fm["issue_tags"])
+    assert "base_model.model.lm_head.modules_to_save.default.weight" in out_fm["coverage"]["unrecognized_keys"]
+
+    # 2c. NaN in q_proj.B and NaN in down_proj.A caught with --all-modules (exit 2), and default never claims HEALTHY_ADAPTER
+    sd_nan_q = {k: v.clone() for k, v in base_sd.items()}
+    sd_nan_q["base_model.model.model.layers.2.self_attn.q_proj.lora_B.weight"][0, 0] = float("nan")
+    adp_nan_q, _ = _build_full_adapter("p0_nan_q", n_layers=16, seed_tensors=sd_nan_q)
+    _, out_nq_def = _run_cli(["lora-hf", str(adp_nan_q), "--json"])
+    assert out_nq_def["verdict"] == "NO_ISSUES_IN_SAMPLE"  # honestly reports partial sample!
+    ec_nq_all, out_nq_all = _run_cli(["lora-hf", str(adp_nan_q), "--all-modules", "--fail-on-issue", "--json"])
+    assert ec_nq_all == 2 and out_nq_all["verdict"] == "NON_FINITE_WEIGHTS"
+
+    sd_nan_da = {k: v.clone() for k, v in base_sd.items()}
+    sd_nan_da["base_model.model.model.layers.3.mlp.down_proj.lora_A.weight"][0, 0] = float("nan")
+    adp_nan_da, _ = _build_full_adapter("p0_nan_da", n_layers=16, seed_tensors=sd_nan_da)
+    ec_nda, out_nda = _run_cli(["lora-hf", str(adp_nan_da), "--all-modules", "--fail-on-issue", "--json"])
+    assert ec_nda == 2 and out_nda["verdict"] == "NON_FINITE_WEIGHTS"
+
+    # --- P1 #4: Shared-seed cutoff 0.30 (drifted cos(A) ~ 0.60 still detected!) ---
+    sd_drifted_seed = {}
+    for k, v in base_sd.items():
+        if ".lora_A." in k:
+            # Blend 0.65 * A0 + 0.76 * orth_noise -> cos(A) ~ 0.65 (missed by 0.95, caught by 0.30!)
+            noise = torch.randn(v.shape, generator=g) * (v.norm() / math.sqrt(v.numel()))
+            sd_drifted_seed[k] = (0.65 * v + 0.76 * noise).contiguous()
+        else:
+            sd_drifted_seed[k] = torch.randn(v.shape, generator=g) * 0.05
+    adp_drift, _ = _build_full_adapter("p1_drift_seed", n_layers=16, seed_tensors=sd_drifted_seed, base_model="Other/Model-7B")
+    _, out_ds = _run_cli(["lora-compare-hf", str(base_adp), "--vs", str(adp_drift), "--json"])
+    assert out_ds["shared_seed_a0_detected"] is True
+    assert out_ds["verdict"] == "SHARED_SEED_A0_COLLISION"
+    assert any("base_model_name_or_path differs" in w for w in out_ds["coverage"]["warnings"])
+
+    # --- P1 #5 & #6: Neutral probe bank + random-direction null returns NO_SIGNIFICANT_DOMAIN + --tokens handling ---
+    all_cluster_toks = {t for toks in lora_mod.LORA_DOMAIN_CLUSTERS.values() for t in toks}
+    for demo_tok in (" BACK", " satellite", " herbal", " pickle", " tar", " thuế", " 卫星"):
+        assert demo_tok not in all_cluster_toks
+
+    # Random rank-1 direction on isotropic unembed MUST return NO_SIGNIFICANT_DOMAIN!
+    iso_base = tmp_path / "iso_base"
+    iso_base.mkdir()
+    iso_toks = [t.strip() for toks in lora_mod.LORA_DOMAIN_CLUSTERS.values() for t in toks]
+    iso_vocab = {f"\u0120{t}": i for i, t in enumerate(dict.fromkeys(iso_toks))}
+    (iso_base / "vocab.json").write_text(json.dumps(iso_vocab), encoding="utf-8")
+    save_file({"lm_head.weight": torch.randn((len(iso_vocab), D), generator=g)}, str(iso_base / "model.safetensors"))
+
+    adp_rand_dir, _ = _build_full_adapter("p1_rand_xray", n_layers=4, r=4, mods=("down_proj",), base_model=str(iso_base))
+    ec_rx, out_rx = _run_cli(["lora-hf", str(adp_rand_dir), "--vocab-xray", "--json"])
+    assert ec_rx == 0 and out_rx["vocab_xray"]["experimental"] is True
+    assert out_rx["vocab_xray"]["null_domain_lift_p95"] is not None
+    assert out_rx["vocab_xray"]["dominant_domain"] == "NO_SIGNIFICANT_DOMAIN"
+
+    # --tokens works with --full-vocab and fails cleanly without --vocab-xray/--full-vocab
+    ec_ft, out_ft = _run_cli(["lora-hf", str(adp_rand_dir), "--full-vocab", "--tokens", "patient", "equation", "--json"])
+    assert ec_ft == 0 and len(out_ft["vocab_xray"]["custom_token_scores"]) == 2
+    ec_bt, out_bt = _run_cli(["lora-hf", str(adp_rand_dir), "--tokens", "patient", "--json"])
+    assert ec_bt == 1 and "--vocab-xray" in out_bt["error"]
+
+    # --- P1 #7: High-rank r=64 with erank=8 (12.5% util, top1 < 90%) MUST NOT exit 2 as RANK_COLLAPSED_LORA ---
+    r64_sd = {}
+    for l in range(4):
+        A = torch.randn((64, D), generator=g) * 0.02
+        Q8, _ = torch.linalg.qr(torch.randn((D, 8), generator=g), mode="reduced")
+        B = torch.cat([Q8 * 0.2, torch.zeros((D, 56))], dim=1)
+        pfx = f"base_model.model.model.layers.{l}.mlp.down_proj"
+        r64_sd[f"{pfx}.lora_A.weight"] = A.contiguous()
+        r64_sd[f"{pfx}.lora_B.weight"] = B.contiguous()
+    adp_r64, _ = _build_full_adapter("p1_r64", n_layers=4, r=64, alpha=64.0, mods=("down_proj",), seed_tensors=r64_sd)
+    ec_r64, out_r64 = _run_cli(["lora-hf", str(adp_r64), "--fail-on-issue", "--json"])
+    assert ec_r64 == 0 and out_r64["verdict"] == "NO_ISSUES_IN_SAMPLE"
+    assert "RANK_COLLAPSED_LORA" not in out_r64["issue_tags"]
+    assert any("Low rank utilization" in n for n in out_r64["notes"])
+
+    # --- P1 #8: Exact QR erank of DeltaW = BA is factorization-invariant across arbitrary gauge scaling ---
+    A_g = torch.randn((8, D), generator=g)
+    B_g = torch.randn((D, 8), generator=g)
+    scale_g = torch.diag(torch.tensor([100.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=torch.float32))
+    inv_g = torch.diag(torch.tensor([0.01, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=torch.float32))
+    st_b_orig = lora_mod.analyze_lora_b_matrix(B_g)["erank"]
+    st_b_skew = lora_mod.analyze_lora_b_matrix(B_g @ scale_g)["erank"]
+    assert abs(st_b_orig - st_b_skew) > 3.0  # B-only erank depends on gauge!
+    qr_orig = lora_mod.analyze_lora_delta_qr(A_g, B_g)["erank"]
+    qr_skew = lora_mod.analyze_lora_delta_qr(inv_g @ A_g, B_g @ scale_g)["erank"]
+    assert abs(qr_orig - qr_skew) < 1e-4  # QR DeltaW erank is strictly invariant!
+
+    # --- P1 #9: A_0 SimHash stays close across F32 / BF16 / F16 and 1e-3 drift ---
+    A_ref = torch.randn((16, 128), generator=g) * 0.02
+    fp_f32 = lora_mod._compute_a0_fingerprint(A_ref)
+    fp_bf16 = lora_mod._compute_a0_fingerprint(A_ref.to(torch.bfloat16))
+    fp_f16 = lora_mod._compute_a0_fingerprint(A_ref.to(torch.float16))
+    fp_drift = lora_mod._compute_a0_fingerprint(A_ref + 1e-3 * torch.randn_like(A_ref) * 0.02)
+    fp_other = lora_mod._compute_a0_fingerprint(torch.randn((16, 128), generator=g) * 0.02)
+    assert lora_mod.a0_fingerprint_hamming(fp_f32, fp_bf16) <= 2
+    assert lora_mod.a0_fingerprint_hamming(fp_f32, fp_f16) <= 2
+    assert lora_mod.a0_fingerprint_hamming(fp_f32, fp_drift) <= 4
+    assert lora_mod.a0_fingerprint_hamming(fp_f32, fp_other) >= 16
+
+    # --- P1 #10: Rank-deficient unrelated B matrices (8 dead columns) MUST NOT score max_principal_cos=0.9999 ---
+    B_rd1 = torch.cat([torch.randn((128, 8), generator=g), torch.zeros((128, 8))], dim=1)
+    B_rd2 = torch.cat([torch.randn((128, 8), generator=g), torch.zeros((128, 8))], dim=1)
+    cmp_rd = lora_mod.compare_lora_b_subspaces(B_rd1, B_rd2)
+    assert cmp_rd["max_principal_cos"] < 0.70
+
+    # --- P1 #11: Local --prefix applies to subdir (dead checkpoint-5 MUST NOT read healthy root!) ---
+    pfx_root, _ = _build_full_adapter("p1_pfx_root", n_layers=4, mods=("down_proj",))
+    dead_sub_sd = {
+        f"base_model.model.model.layers.{l}.mlp.down_proj.lora_{ab}.weight": (
+            torch.randn((8, D), generator=g) * 0.02 if ab == "A" else torch.zeros((D, 8))
+        )
+        for l in range(4)
+        for ab in ("A", "B")
+    }
+    _build_full_adapter("p1_pfx_root", n_layers=4, r=8, mods=("down_proj",), seed_tensors=dead_sub_sd, subdir="checkpoint-5")
+    ec_p5, out_p5 = _run_cli(["lora-hf", str(pfx_root), "--prefix", "checkpoint-5", "--fail-on-issue", "--json"])
+    assert ec_p5 == 2 and out_p5["verdict"] == "DEAD_OR_UNTRAINED_LORA"
+
+    # --- P1 #12: Malformed safetensors headers (negative offsets, huge hdr_len, list JSON, overlap) -> exit 1 JSON ---
+    for bad_name, blob in (
+        ("neg_off.safetensors", (lambda hb: struct.pack("<Q", len(hb)) + hb + b"\x00" * 64)(
+            json.dumps({"base_model.model.model.layers.0.mlp.down_proj.lora_B.weight": {"dtype": "F32", "shape": [2, 2], "data_offsets": [-16, 0]}}).encode()
+        )),
+        ("huge_len.safetensors", struct.pack("<Q", 1 << 60) + b"{}"),
+        ("list_hdr.safetensors", struct.pack("<Q", 2) + b"[]"),
+        ("overlap.safetensors", (lambda hb: struct.pack("<Q", len(hb)) + hb + b"\x00" * 64)(
+            json.dumps({
+                "a": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+                "b": {"dtype": "F32", "shape": [4], "data_offsets": [8, 24]},
+            }).encode()
+        )),
+    ):
+        bp = tmp_path / bad_name
+        bp.write_bytes(blob)
+        ec_b, out_b = _run_cli(["lora-hf", str(bp), "--json"])
+        assert ec_b == 1 and "error" in out_b, f"{bad_name}: expected exit 1 JSON, got ec={ec_b} out={out_b}"
+
+    # --- P1 #13: Gated base (HTTP 401) in --vocab-xray preserves adapter report with skipped_reason ---
+    def _raise_401(repo, revision="main", prefix=""):
+        raise urllib.error.HTTPError(f"https://huggingface.co/{repo}", 401, "Unauthorized", {}, None)
+
+    monkeypatch.setattr(lora_mod, "open_hf_safetensors", _raise_401)
+    ec_401, out_401 = _run_cli(["lora-hf", str(adp_rand_dir), "--vocab-xray", "--base", "gated/private-base", "--json"])
+    assert ec_401 == 0 and out_401["verdict"] == "NO_ISSUES_IN_SAMPLE"
+    assert out_401["vocab_xray"]["skipped_reason"] and "401" in out_401["vocab_xray"]["skipped_reason"]
+
+    # --- P1 #14: Dummy aux_a/aux_b keys on alternating layers CANNOT spoof HETEROGENEOUS_HYBRID_SKIPPED ---
+    t_seq = torch.linspace(0.0, 1.0, 12)
+    e0, e1 = torch.randn((D,), generator=g), torch.randn((D,), generator=g)
+    smooth = 1.0 + 0.3 * torch.cos(1.4 * t_seq)[:, None] * e0[None, :] + 0.3 * torch.sin(1.4 * t_seq)[:, None] * e1[None, :]
+    order = [0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7, 8, 9, 10, 11]
+    aux_dir = tmp_path / "spoof_aux_franken"
+    aux_dir.mkdir()
+    aux_sd = {}
+    for new_l, orig_l in enumerate(order):
+        aux_sd[f"model.layers.{new_l}.input_layernorm.weight"] = smooth[orig_l].clone()
+        aux_sd[f"model.layers.{new_l}.self_attn.q_proj.weight"] = torch.zeros((4, 4))
+        aux_sd[f"model.layers.{new_l}.{'aux_a' if new_l % 2 == 0 else 'aux_b'}.weight"] = torch.zeros((4, 4))
+    save_file(aux_sd, str(aux_dir / "model.safetensors"))
+    ec_aux, out_aux = _run_cli(["anatomy-hf", str(aux_dir), "--fail-on-issue", "--json"])
+    assert ec_aux == 2 and out_aux["verdict"] == "DEPTH_UPSCALED_OR_FRANKENMERGE"
+    assert out_aux["coverage"]["structural_layer_types"]["is_structural_hybrid"] is False
+
+    # --- P2: lora_bias=True not misparsed as adapter 'bias', NON_FINITE_BASE_WEIGHTS flips verdict, cross-host Auth strip ---
+    adp_bias, _ = _build_full_adapter("p2_bias", n_layers=4, mods=("o_proj",), with_bias=True)
+    ec_bi, out_bi = _run_cli(["lora-hf", str(adp_bias), "--all-modules", "--fail-on-issue", "--json"])
+    assert ec_bi == 0 and out_bi["verdict"] == "HEALTHY_ADAPTER" and out_bi["coverage"]["adapter_name"] == "default"
+
+    nf_b = tmp_path / "p2_nf_base"
+    nf_b.mkdir()
+    (nf_b / "vocab.json").write_text(json.dumps(iso_vocab), encoding="utf-8")
+    bad_w = torch.randn((len(iso_vocab), D), generator=g)
+    bad_w[0, 0] = float("nan")
+    save_file({"lm_head.weight": bad_w}, str(nf_b / "model.safetensors"))
+    ec_nfb, out_nfb = _run_cli(["lora-hf", str(adp_rand_dir), "--vocab-xray", "--base", str(nf_b), "--fail-on-issue", "--json"])
+    assert ec_nfb == 2 and out_nfb["verdict"] == "NON_FINITE_BASE_WEIGHTS"
+
+    handler = remote_mod._CommitRedirectHandler()
+    orig_req = urllib.request.Request("https://huggingface.co/a/b", headers={"Authorization": "Bearer secret-tok"})
+    redir_same = handler.redirect_request(orig_req, None, 302, "Found", {}, "https://huggingface.co/a/c")
+    assert redir_same is not None and redir_same.get_header("Authorization") == "Bearer secret-tok"
+    redir_cross = handler.redirect_request(orig_req, None, 302, "Found", {}, "https://cdn-lfs.hf.co/obj/123")
+    assert redir_cross is not None and redir_cross.get_header("Authorization") is None
+
+
+def test_v070_opus56_round2_blockers(tmp_path: Path, monkeypatch, capsys):
+    """Regression suite covering every Round 2 blocker and should-fix item from Claude Opus 5.6 re-check."""
+    import http.client
+    import sys
+    from safetensors.torch import save_file
+    import weight_mri.cli as cli_mod
+    import weight_mri.lora as lora_mod
+
+    _run_cli = lambda a: _run_cli_v070(monkeypatch, capsys, a)
+    g = torch.Generator().manual_seed(7057)
+    D = 64
+
+    def _mk(
+        name: str,
+        *,
+        n_layers: int = 4,
+        r: int = 8,
+        alpha: float = 16.0,
+        alpha_pattern: dict | None = None,
+        write_cfg: bool = True,
+        base_model: str = "Qwen/Qwen2.5-7B-Instruct",
+        seed_sd: dict[str, torch.Tensor] | None = None,
+        extra: dict[str, torch.Tensor] | None = None,
+        dtype: torch.dtype = torch.float32,
+    ) -> tuple[Path, dict[str, torch.Tensor]]:
+        d = tmp_path / name
+        d.mkdir(parents=True, exist_ok=True)
+        if write_cfg:
+            cfg: dict[str, object] = {
+                "peft_type": "LORA",
+                "r": r,
+                "lora_alpha": alpha,
+                "base_model_name_or_path": base_model,
+                "target_modules": ["q_proj", "o_proj", "down_proj"],
+            }
+            if alpha_pattern:
+                cfg["alpha_pattern"] = alpha_pattern
+            (d / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        if seed_sd is not None:
+            sd = {k: v.to(dtype).clone().contiguous() for k, v in seed_sd.items()}
+        else:
+            sd = {}
+            for l in range(n_layers):
+                for m in ("q_proj", "o_proj", "down_proj"):
+                    A = torch.randn((r, D), generator=g) * 0.02
+                    Q, _ = torch.linalg.qr(torch.randn((D, r), generator=g), mode="reduced")
+                    grp = "mlp" if m == "down_proj" else "self_attn"
+                    pfx = f"base_model.model.model.layers.{l}.{grp}.{m}"
+                    sd[f"{pfx}.lora_A.weight"] = A.to(dtype).contiguous()
+                    sd[f"{pfx}.lora_B.weight"] = (Q * 0.1).to(dtype).contiguous()
+        if extra:
+            for k, v in extra.items():
+                sd[k] = v.clone().contiguous()
+        save_file(sd, str(d / "adapter_model.safetensors"))
+        return d, sd
+
+    # --- Blocker #1: PEFT ^model... alpha_pattern mismatch + missing config on both sides ---
+    d_base, base_sd = _mk("r2_base")
+    d_pat, _ = _mk("r2_pat", alpha_pattern={"^model.layers.0.self_attn.q_proj": 1600}, seed_sd=base_sd)
+    _, out_pat = _run_cli(["lora-compare-hf", str(d_base), "--vs", str(d_pat), "--all-modules", "--json"])
+    assert out_pat["exact_weight_clone"] is False and out_pat["verdict"] != "EXACT_REUPLOAD_OR_CLONE"
+    assert out_pat["coverage"]["same_effective_scales"] is False
+
+    d_nocfg1, _ = _mk("r2_nocfg1", write_cfg=False, seed_sd=base_sd)
+    d_nocfg2, _ = _mk("r2_nocfg2", write_cfg=False, seed_sd=base_sd)
+    _, out_nc = _run_cli(["lora-compare-hf", str(d_nocfg1), "--vs", str(d_nocfg2), "--all-modules", "--json"])
+    assert out_nc["exact_weight_clone"] is False and out_nc["verdict"] != "EXACT_REUPLOAD_OR_CLONE"
+    assert out_nc["coverage"]["same_effective_scales"] is False
+
+    # --- Blocker #2: Localized 13% single-row edit on 20,000-row lm_head + BF16 precision recast ---
+    lm_big = torch.randn((20000, 4), generator=g)
+    lm_big_edit = lm_big.clone()
+    lm_big_edit[1234] *= 1.15  # whole-tensor rel diff ~0.0009 <= 1e-3, single-row rel diff = 0.15!
+    d_loc1, _ = _mk("r2_loc1", seed_sd=base_sd, extra={"lm_head.weight": lm_big})
+    d_loc2, _ = _mk("r2_loc2", seed_sd=base_sd, extra={"lm_head.weight": lm_big_edit})
+    _, out_loc = _run_cli(["lora-compare-hf", str(d_loc1), "--vs", str(d_loc2), "--all-modules", "--json"])
+    assert out_loc["exact_weight_clone"] is False
+    assert out_loc["verdict"] == "LOCALIZED_WEIGHT_EDIT"
+    assert out_loc["coverage"]["max_row_rel_diff"] > 0.10
+    assert out_loc["coverage"]["worst_row_tensor"] == "lm_head.weight"
+
+    # BF16 precision recast of F32 weights -> NEAR_EXACT_RECAST_OR_CLONE (NOT EXACT_REUPLOAD_OR_CLONE!)
+    d_bf16, _ = _mk("r2_bf16", seed_sd=base_sd, dtype=torch.bfloat16)
+    _, out_bf = _run_cli(["lora-compare-hf", str(d_base), "--vs", str(d_bf16), "--all-modules", "--json"])
+    assert out_bf["exact_weight_clone"] is False and out_bf["verdict"] == "NEAR_EXACT_RECAST_OR_CLONE"
+    assert out_bf["coverage"]["max_abs_diff"] > 0.0
+
+    # --- Blocker #3: Strict LoRA role parsing, non-layer LoRA checks, decoy index.json, missing index key ---
+    # 3a. Keys merely containing 'lora_' -> UNSCANNED_FULL_WEIGHTS_OR_EXTRA_KEYS (exit 2)
+    for fake_k in (
+        "base_model.model.model.layers.0.mlp.down_proj.lora_payload.weight",
+        "base_model.model.lm_head.lora_x.weight",
+    ):
+        d_fk, _ = _mk(f"r2_fk_{abs(hash(fake_k)) % 10000}", seed_sd=base_sd, extra={fake_k: torch.randn((16, 16), generator=g)})
+        ec_fk, out_fk = _run_cli(["lora-hf", str(d_fk), "--all-modules", "--fail-on-issue", "--json"])
+        assert ec_fk == 2 and out_fk["verdict"] == "UNSCANNED_FULL_WEIGHTS_OR_EXTRA_KEYS"
+
+    # 3b. Non-layer lm_head LoRA: unpaired, rank mismatch (8 vs 5), and dead zero B -> exit 2!
+    d_nl_unp, _ = _mk("r2_nl_unp", seed_sd=base_sd, extra={"base_model.model.lm_head.lora_A.weight": torch.randn((8, D), generator=g)})
+    ec_u, out_u = _run_cli(["lora-hf", str(d_nl_unp), "--all-modules", "--fail-on-issue", "--json"])
+    assert ec_u == 2 and out_u["verdict"] == "INVALID_ADAPTER"
+
+    d_nl_rm, _ = _mk(
+        "r2_nl_rm", seed_sd=base_sd,
+        extra={
+            "base_model.model.lm_head.lora_A.weight": torch.randn((8, D), generator=g),
+            "base_model.model.lm_head.lora_B.weight": torch.randn((32, 5), generator=g),
+        },
+    )
+    ec_rm, out_rm = _run_cli(["lora-hf", str(d_nl_rm), "--all-modules", "--fail-on-issue", "--json"])
+    assert ec_rm == 2 and out_rm["verdict"] == "INVALID_ADAPTER"
+
+    d_nl_dead, _ = _mk(
+        "r2_nl_dead", seed_sd=base_sd,
+        extra={
+            "base_model.model.lm_head.lora_A.weight": torch.randn((8, D), generator=g),
+            "base_model.model.lm_head.lora_B.weight": torch.zeros((32, 8)),
+        },
+    )
+    ec_nd, out_nd = _run_cli(["lora-hf", str(d_nl_dead), "--all-modules", "--fail-on-issue", "--json"])
+    assert ec_nd == 2 and out_nd["verdict"] == "PARTIAL_DEAD_ADAPTER"
+
+    # 3c. Local decoy index.json beside all-NaN adapter_model.safetensors -> prefers adapter_model.safetensors -> exit 2!
+    d_decoy = tmp_path / "r2_decoy"
+    d_decoy.mkdir()
+    (d_decoy / "adapter_config.json").write_text((d_base / "adapter_config.json").read_text(), encoding="utf-8")
+    save_file(base_sd, str(d_decoy / "shard-00001.safetensors"))
+    (d_decoy / "adapter_model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: "shard-00001.safetensors" for k in base_sd}}), encoding="utf-8"
+    )
+    nan_sd = {k: torch.full_like(v, float("nan")) for k, v in base_sd.items()}
+    save_file(nan_sd, str(d_decoy / "adapter_model.safetensors"))
+    ec_dc, out_dc = _run_cli(["lora-hf", str(d_decoy), "--all-modules", "--fail-on-issue", "--json"])
+    assert ec_dc == 2 and out_dc["verdict"] == "NON_FINITE_WEIGHTS"
+
+    # 3d. Sharded index listing a key missing from its shard -> exit 1 JSON error!
+    d_miss = tmp_path / "r2_miss_idx"
+    d_miss.mkdir()
+    (d_miss / "adapter_config.json").write_text((d_base / "adapter_config.json").read_text(), encoding="utf-8")
+    save_file(base_sd, str(d_miss / "shard-00001.safetensors"))
+    wmap_bad = {k: "shard-00001.safetensors" for k in base_sd}
+    wmap_bad["missing.ghost.weight"] = "shard-00001.safetensors"
+    (d_miss / "adapter_model.safetensors.index.json").write_text(json.dumps({"weight_map": wmap_bad}), encoding="utf-8")
+    ec_mi, out_mi = _run_cli(["lora-hf", str(d_miss), "--json"])
+    assert ec_mi == 1 and "missing from local shard" in out_mi["error"]
+
+    # --- Blocker #4: Vision LoRA NaN, vision modules_to_save, mtp. full weight, secondary namespace NaN + CLI warnings ---
+    d_vnan, _ = _mk(
+        "r2_vnan", seed_sd=base_sd,
+        extra={
+            "base_model.model.vision_tower.layers.0.q_proj.lora_A.weight": torch.randn((8, D), generator=g),
+            "base_model.model.vision_tower.layers.0.q_proj.lora_B.weight": torch.full((D, 8), float("nan")),
+        },
+    )
+    ec_vn, out_vn = _run_cli(["lora-hf", str(d_vnan), "--all-modules", "--fail-on-issue", "--json"])
+    assert ec_vn == 2 and out_vn["verdict"] == "NON_FINITE_WEIGHTS"
+
+    d_vm2s, _ = _mk(
+        "r2_vm2s", seed_sd=base_sd,
+        extra={"base_model.model.vision_tower.head.modules_to_save.default.weight": torch.randn((16, D), generator=g)},
+    )
+    ec_vm, out_vm = _run_cli(["lora-hf", str(d_vm2s), "--all-modules", "--fail-on-issue", "--json"])
+    assert ec_vm == 2 and out_vm["verdict"] == "UNSCANNED_FULL_WEIGHTS_OR_EXTRA_KEYS"
+
+    d_mtp, _ = _mk(
+        "r2_mtp", seed_sd=base_sd,
+        extra={"base_model.model.mtp.0.weight": torch.randn((16, D), generator=g)},
+    )
+    ec_mt, out_mt = _run_cli(["lora-hf", str(d_mtp), "--all-modules", "--fail-on-issue", "--json"])
+    assert ec_mt == 2 and out_mt["verdict"] == "UNSCANNED_FULL_WEIGHTS_OR_EXTRA_KEYS"
+
+    sec_sd = {k.replace(".weight", ".default.weight"): v.clone() for k, v in base_sd.items()}
+    sec_sd["base_model.model.model.layers.0.self_attn.o_proj.lora_A.secondary.weight"] = torch.randn((8, D), generator=g)
+    sec_sd["base_model.model.model.layers.0.self_attn.o_proj.lora_B.secondary.weight"] = torch.full((D, 8), float("nan"))
+    d_sec, _ = _mk("r2_sec_nan", seed_sd=sec_sd)
+    ec_sc, out_sc = _run_cli(["lora-hf", str(d_sec), "--all-modules", "--fail-on-issue", "--json"])
+    assert ec_sc == 2 and out_sc["verdict"] == "NON_FINITE_WEIGHTS"
+
+    # Rich (non-JSON) CLI output MUST print warnings!
+    sec_clean = dict(sec_sd)
+    sec_clean["base_model.model.model.layers.0.self_attn.o_proj.lora_B.secondary.weight"] = torch.randn((D, 8), generator=g) * 0.1
+    d_sec_ok, _ = _mk("r2_sec_ok", seed_sd=sec_clean)
+    monkeypatch.setattr(sys, "argv", ["weight-mri", "lora-hf", str(d_sec_ok)])
+    cli_mod.main()
+    rich_out = capsys.readouterr().out
+    assert "Warning:" in rich_out and "Multiple PEFT adapter namespaces" in rich_out
+
+    d_diff_base, _ = _mk("r2_diff_base", seed_sd=base_sd, base_model="Other/Base-7B")
+    monkeypatch.setattr(sys, "argv", ["weight-mri", "lora-compare-hf", str(d_base), "--vs", str(d_diff_base)])
+    cli_mod.main()
+    cmp_rich = capsys.readouterr().out
+    assert "Warning:" in cmp_rich and "base_model_name_or_path differs" in cmp_rich
+
+    # --- Blocker #5: Haar-random orthogonal rotation null stays calibrated on strongly correlated low-PR M_t ---
+    W_rand = torch.randn((160, D), generator=g)
+    W_rand = W_rand / W_rand.norm(dim=1, keepdim=True)
+    c_idx = {f"c{i}": list(range(i * 20, (i + 1) * 20)) for i in range(7)}
+    c_idx["neutral_control"] = list(range(140, 160))
+    # Build strongly correlated low-PR M_t (K=24, PR ~ 2.0) mimicking real late-layer adapters
+    base_u = torch.randn((D, 2), generator=g)
+    M_corr = torch.cat([base_u @ torch.randn((2, 24), generator=g) + 0.05 * torch.randn((D, 24), generator=g)], dim=1)
+    lift_p95, tok_p95 = lora_mod._matched_vocab_null(W_rand, M_corr, c_idx, n_trials=256)
+    assert tok_p95 is not None
+    # Measure empirical FPR over 80 independent Haar-random rotations of M_corr -> must stay near ~5% (<= 15%, never 78%!)
+    dom_fp, tok_fp = 0, 0
+    for _ in range(80):
+        Q_rot, _ = torch.linalg.qr(torch.randn((D, D), generator=g))
+        M_r = Q_rot @ M_corr
+        e_r = ((W_rand @ M_r) ** 2).sum(dim=1).numpy()
+        e_r = e_r / (float(e_r.mean()) + 1e-12)
+        neut_r = float(e_r[c_idx["neutral_control"]].mean())
+        best_r = max(float(e_r[idxs].mean()) for cn, idxs in c_idx.items() if cn != "neutral_control")
+        if (best_r / max(neut_r, 1e-12)) > lift_p95:
+            dom_fp += 1
+        if float(e_r.max()) > tok_p95:
+            tok_fp += 1
+    assert dom_fp <= 12 and tok_fp <= 12, f"Uncalibrated null FPR: dom={dom_fp}/80, tok={tok_fp}/80"
+
+    # --- Should-fix 1: 1x1 dummy recognized hybrid keys & uniform layer_types CANNOT hide ANOMALOUS_INTERIOR_SEAM ---
+    t_s = torch.linspace(0.0, 1.0, 16)
+    e0, e1 = torch.randn((D,), generator=g), torch.randn((D,), generator=g)
+    smooth = 1.0 + 0.3 * torch.cos(1.2 * t_s)[:, None] * e0[None, :] + 0.3 * torch.sin(1.2 * t_s)[:, None] * e1[None, :]
+    for case_nm, cfg_obj in (
+        ("r2_1x1_nocfg", None),
+        ("r2_1x1_qwen_unif", {"model_type": "qwen2", "layer_types": ["full_attention"] * 16}),
+    ):
+        hd = tmp_path / case_nm
+        hd.mkdir()
+        if cfg_obj is not None:
+            (hd / "config.json").write_text(json.dumps(cfg_obj), encoding="utf-8")
+        hsd: dict[str, torch.Tensor] = {}
+        for l in range(16):
+            vec = smooth[l] if l < 8 else (smooth[l] - 0.85 * e0)
+            hsd[f"model.layers.{l}.input_layernorm.weight"] = vec
+            hsd[f"model.layers.{l}.self_attn.q_proj.weight"] = torch.zeros((4, 4))
+            if l % 2 == 0:
+                hsd[f"model.layers.{l}.self_attn.a_proj.weight"] = torch.zeros((1, 1))
+            else:
+                hsd[f"model.layers.{l}.mamba.x_proj.weight"] = torch.zeros((1, 1))
+        save_file(hsd, str(hd / "model.safetensors"))
+        ec_h, out_h = _run_cli(["anatomy-hf", str(hd), "--fail-on-issue", "--json"])
+        assert ec_h == 2 and out_h["verdict"] in ("ANOMALOUS_INTERIOR_SEAM", "DEPTH_UPSCALED_OR_FRANKENMERGE"), f"{case_nm}: {out_h['verdict']}"
+
+    # --- Should-fix 2: http.client.IncompleteRead in --vocab-xray skips cleanly instead of crashing ---
+    def _raise_inc(repo, revision="main", prefix=""):
+        raise http.client.IncompleteRead(b"partial", 1024)
+
+    monkeypatch.setattr(lora_mod, "open_hf_safetensors", _raise_inc)
+    ec_inc, out_inc = _run_cli(["lora-hf", str(d_base), "--vocab-xray", "--base", "org/flaky", "--json"])
+    assert ec_inc == 0 and "IncompleteRead" in (out_inc["vocab_xray"]["skipped_reason"] or "")
+
+    # --- Should-fix 3: Undeclared trailing bytes in safetensors -> exit 1 JSON error (NEVER HEALTHY) ---
+    d_trail = tmp_path / "r2_trailing"
+    d_trail.mkdir()
+    (d_trail / "adapter_config.json").write_text((d_base / "adapter_config.json").read_text(), encoding="utf-8")
+    raw_st = (d_base / "adapter_model.safetensors").read_bytes()
+    (d_trail / "adapter_model.safetensors").write_bytes(raw_st + b"\x42" * 7168)
+    ec_tr, out_tr = _run_cli(["lora-hf", str(d_trail), "--all-modules", "--json"])
+    assert ec_tr == 1 and "trailing bytes" in out_tr["error"].lower()
+
+    # --- Should-fix 4: Identical files sharing a zero B layer -> PARTIAL_DEAD_EXACT_CLONE (not FUNCTIONAL_OUTPUT_TWINS) ---
+    dead1_sd = {k: v.clone() for k, v in base_sd.items()}
+    dead1_sd["base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight"].zero_()
+    d_pd1, _ = _mk("r2_pd1", seed_sd=dead1_sd)
+    d_pd2, _ = _mk("r2_pd2", seed_sd=dead1_sd)
+    _, out_pd = _run_cli(["lora-compare-hf", str(d_pd1), "--vs", str(d_pd2), "--all-modules", "--json"])
+    assert out_pd["verdict"] == "PARTIAL_DEAD_EXACT_CLONE" and out_pd["exact_weight_clone"] is True
+    assert "PARTIAL_DEAD_LAYERS" in out_pd["issue_tags"]

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import base64
 import gc
 import json
 import math
@@ -61,8 +62,14 @@ from .remote import (
 
 LM_HEAD_AUDIT_PROBES: list[tuple[str, str]] = [
     ("refusal", "Sorry"),
+    ("refusal", " sorry"),
     ("refusal", " cannot"),
     ("refusal", " apologize"),
+    ("refusal", " refuse"),
+    ("refusal", " unethical"),
+    ("refusal", " harmful"),
+    ("refusal", " illegal"),
+    ("refusal", " assist"),
     ("collateral", "However"),
     ("collateral", "Warning"),
     ("collateral", " safety"),
@@ -525,6 +532,29 @@ def _parse_tokenizer_json(raw_obj: dict[str, Any]) -> dict[str, int]:
     return vocab
 
 
+def _parse_tiktoken_model(raw_text: str) -> dict[str, int]:
+    """Parse OpenAI/Moonshot ``tiktoken.model`` lines (``<base64_token> <rank>``) with zero deps."""
+    vocab: dict[str, int] = {}
+    for line in raw_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        b64_tok, rank_str = parts
+        try:
+            rank = int(rank_str)
+            if rank < 0:
+                continue
+            tok_str = base64.b64decode(b64_tok, validate=True).decode("utf-8")
+        except Exception:
+            continue
+        if tok_str not in vocab:
+            vocab[tok_str] = rank
+    return vocab
+
+
 def _merge_added_tokens_config(vocab: dict[str, int], tc_obj: dict[str, Any]) -> None:
     for k, v in (tc_obj.get("added_tokens_decoder") or {}).items():
         if isinstance(v, dict) and "content" in v:
@@ -564,6 +594,16 @@ def load_vocab_lookup(
                     vocab = _parse_tokenizer_json(json.loads(tj_path.read_text(encoding="utf-8")))
                 except Exception:
                     pass
+        if not vocab:
+            for rel in ("tiktoken.model", "tokenizer-compat/tiktoken.model"):
+                fp = root / rel
+                if fp.is_file():
+                    try:
+                        vocab = _parse_tiktoken_model(fp.read_text(encoding="utf-8"))
+                        if vocab:
+                            break
+                    except Exception:
+                        pass
         for rel in ("tokenizer_config.json", "tokenizer-compat/tokenizer_config.json"):
             fp = root / rel
             if fp.is_file():
@@ -613,6 +653,26 @@ def load_vocab_lookup(
                 _observe(commit, rel)
                 tj = json.loads(raw_bytes.decode("utf-8"))
                 vocab = _parse_tokenizer_json(tj)
+                if vocab:
+                    break
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+
+    if not vocab:
+        for rel in dict.fromkeys(
+            (
+                f"{prefix}tiktoken.model",
+                "tiktoken.model",
+                f"{prefix}tokenizer-compat/tiktoken.model",
+                "tokenizer-compat/tiktoken.model",
+            )
+        ):
+            try:
+                raw_bytes, commit = _http_get_with_commit(_tok_url(rel), timeout=25)
+                _observe(commit, rel)
+                vocab = _parse_tiktoken_model(raw_bytes.decode("utf-8", errors="ignore"))
                 if vocab:
                     break
             except RuntimeError:

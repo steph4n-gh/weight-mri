@@ -1,7 +1,7 @@
 [project]
 name = "weight-mri"
-version = "0.6.0"
-description = "Inspect, autopsy, fingerprint, archaeologize, heal, and cryptographically sign neural network weights without running or downloading them: zero-data weight MRI scanner, remote HF autopsier & logit-lens decoder, cross-architecture Training-DNA fingerprinter, checkpoint archaeology (Frankenmerge tomography, precision-laundering crystallography, AWQ gauge de-folding, dead-row chronometry), blind surgical healer, and 64-bit CDMA signer"
+version = "0.7.0"
+description = "Inspect, autopsy, fingerprint, archaeologize, LoRA audit, heal, and cryptographically sign neural network weights without running or downloading them: zero-data weight MRI scanner, remote HF autopsier & logit-lens decoder, PEFT LoRA surgical forensics & experimental vocabulary X-ray, cross-architecture Training-DNA fingerprinter, checkpoint archaeology (Frankenmerge tomography, precision-laundering crystallography, AWQ gauge de-folding, dead-row chronometry), blind surgical healer, and 64-bit CDMA signer"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

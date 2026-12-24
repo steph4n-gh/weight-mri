@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import importlib.metadata
 import json
 import math
@@ -1899,6 +1900,8 @@ def _cmd_awq_hf(args: argparse.Namespace, console: Console) -> int:
                 )
         console.print(tbl)
 
+    for w in rep.coverage.get("warnings", []):
+        console.print(f"[yellow]Warning:[/yellow] {w}")
     for n in rep.notes:
         console.print(f"[dim]Note:[/dim] {n}")
     v_col = "bold red" if rep.issue_tags else "bold green"
@@ -1964,6 +1967,204 @@ def _cmd_chronometer_hf(args: argparse.Namespace, console: Console) -> int:
         c_bits.append(f"target={rep.target_commit[:12]}")
     if rep.parent_commit:
         c_bits.append(f"parent={rep.parent_commit[:12]}")
+    c_note = f" | Commits: {', '.join(c_bits)}" if c_bits else ""
+    console.print(
+        f"[dim]Done in {rep.elapsed_sec:.1f}s{c_note} | Streamed: {rep.coverage.get('streamed_mb', 0.0):.2f} MB[/dim]"
+    )
+    return exit_code
+
+
+def _cmd_lora_hf(args: argparse.Namespace, console: Console) -> int:
+    from .lora import lora_hf
+
+    if args.tokens and not (args.vocab_xray or args.full_vocab):
+        raise ValueError("--tokens requires --vocab-xray or --full-vocab")
+
+    rep = lora_hf(
+        args.target,
+        revision=args.revision,
+        prefix=args.prefix,
+        layers=args.layers,
+        all_modules=args.all_modules,
+        base=args.base,
+        base_revision=args.base_revision or "main",
+        base_prefix=args.base_prefix,
+        vocab_xray=args.vocab_xray,
+        full_vocab=args.full_vocab,
+        extra_tokens=args.tokens,
+    )
+    exit_code = 2 if (args.fail_on_issue and rep.issue_tags) else 0
+    if args.json_output:
+        print(json.dumps(rep.to_dict(), indent=2, allow_nan=False))
+        return exit_code
+
+    flags = []
+    if rep.use_rslora:
+        flags.append("rsLoRA")
+    if rep.use_dora or rep.has_dora_magnitude:
+        flags.append("DoRA")
+    flag_str = f" ({', '.join(flags)})" if flags else ""
+    console.print(
+        f"\n[bold cyan]LoRA Surgical Audit[/bold cyan]: [bold]{rep.target}[/bold]{flag_str}\n"
+        f"[bold]Base[/bold]: {rep.base_model or 'unspecified'} | "
+        f"[bold]Config[/bold]: r={rep.declared_r}, alpha={rep.lora_alpha}, scale={rep.effective_scale} | "
+        f"[bold]Layers[/bold]: {rep.n_layers_sampled}/{rep.n_layers_total} | "
+        f"[bold]Dtypes[/bold]: {rep.module_dtypes}"
+    )
+    if rep.modules:
+        basis_lbl = "Exact ΔW=BA (QR)" if rep.coverage.get("erank_basis") == "delta_w_exact_qr" else "B-Factor"
+        tbl = Table(title=f"Per-Module Rank Utilization & Geometry ({basis_lbl})", show_lines=False)
+        tbl.add_column("Module", style="bold")
+        tbl.add_column("Layers", justify="right")
+        tbl.add_column("r", justify="right")
+        tbl.add_column("Mean eRank", justify="right")
+        tbl.add_column("Util %", justify="right")
+        tbl.add_column("Top1 %", justify="right")
+        tbl.add_column("Top4 %", justify="right")
+        tbl.add_column("Dead", justify="right")
+        for m in rep.modules:
+            ut_col = "red" if m.mean_top1_energy_pct > 90.0 or m.mean_erank <= 1.5 else ("yellow" if m.mean_utilization_pct < 40 else "green")
+            tbl.add_row(
+                m.module,
+                f"{m.n_layers_sampled}/{m.n_layers_total}",
+                ",".join(str(x) for x in m.declared_ranks),
+                f"{m.mean_erank:.2f}",
+                f"[{ut_col}]{m.mean_utilization_pct:.1f}%[/{ut_col}]",
+                f"{m.mean_top1_energy_pct:.1f}%",
+                f"{m.mean_top4_energy_pct:.1f}%",
+                str(m.dead_layers),
+            )
+        console.print(tbl)
+
+    if rep.mean_effective_rank is not None:
+        depth_str = ""
+        if rep.depth_energy_pct:
+            de = rep.depth_energy_pct
+            depth_str = f" | [bold]Depth Energy[/bold]: early={de['early']:.1f}%, mid={de['mid']:.1f}%, late={de['late']:.1f}%"
+        fp_str = f" | [bold]A0 SimHash[/bold]: [cyan]{rep.a0_seed_fingerprint}[/cyan]" if rep.a0_seed_fingerprint else ""
+        console.print(
+            f"[bold]Summary[/bold]: eRank={rep.mean_effective_rank:.2f} "
+            f"(util={rep.mean_rank_utilization_pct:.1f}%, wasted={rep.wasted_rank_pct:.1f}%, "
+            f"top1={rep.mean_top1_energy_pct:.1f}%){depth_str}{fp_str}"
+        )
+
+    if rep.vocab_xray is not None:
+        xr = rep.vocab_xray
+        if xr.skipped_reason:
+            console.print(f"[yellow]Experimental Vocab X-Ray skipped:[/yellow] {xr.skipped_reason}")
+        else:
+            mode_lbl = (
+                "Experimental Full-Vocab Whitened Readout"
+                if xr.mode == "full_vocab"
+                else "Experimental Domain Cluster X-Ray"
+            )
+            console.print(
+                f"\n[bold magenta]{mode_lbl}[/bold magenta] "
+                f"({xr.module_used}.B L{xr.layers_used[0]}..L{xr.layers_used[-1]} -> {xr.unembed_key}, "
+                f"N={xr.n_tokens_probed:,} tokens, anisotropy={xr.anisotropy_ratio}x)"
+            )
+            if xr.dominant_domain:
+                null_str = (
+                    f", random-null p95={xr.null_domain_lift_p95:.2f}x"
+                    if xr.null_domain_lift_p95 is not None
+                    else ""
+                )
+                console.print(
+                    f"[bold]Dominant Domain[/bold]: [cyan]{xr.dominant_domain}[/cyan] "
+                    f"(top={xr.raw_top_domain} @ {xr.dominant_lift_vs_neutral:.2f}x vs neutral{null_str})"
+                )
+            if xr.top_tokens:
+                tok_fmt = ", ".join(f"{t[0]!r} ({t[1]:.1f}x)" for t in xr.top_tokens[:12])
+                tok_null = f" [dim](null p95={xr.null_top_token_p95:.1f}x)[/dim]" if xr.null_top_token_p95 is not None else ""
+                console.print(f"[bold]Top Tokens[/bold]: {tok_fmt}{tok_null}")
+            if xr.custom_token_scores:
+                c_fmt = ", ".join(f"{t[0]!r} ({t[1]:.1f}x)" for t in xr.custom_token_scores[:10])
+                console.print(f"[bold]Custom Probe Tokens[/bold]: {c_fmt}")
+            if xr.top_special_tokens:
+                sp_fmt = ", ".join(f"{t[0]} ({t[1]:.1f}x)" for t in xr.top_special_tokens[:5])
+                console.print(f"[bold]Top Special Tokens[/bold]: {sp_fmt}")
+
+    for w in rep.coverage.get("warnings", []):
+        console.print(f"[yellow]Warning:[/yellow] {w}")
+    for n in rep.notes:
+        console.print(f"[dim]Note:[/dim] {n}")
+    v_col = "bold red" if rep.issue_tags else "bold green"
+    console.print(f"\n[bold]Verdict[/bold]: [{v_col}]{rep.verdict}[/{v_col}]")
+    c_note = f" | Commit: {rep.target_commit[:12]}" if rep.target_commit else ""
+    console.print(
+        f"[dim]Done in {rep.elapsed_sec:.1f}s{c_note} | Streamed: {rep.coverage.get('streamed_mb', 0.0):.2f} MB[/dim]"
+    )
+    return exit_code
+
+
+def _cmd_lora_compare_hf(args: argparse.Namespace, console: Console) -> int:
+    from .lora import lora_compare_hf
+
+    rep = lora_compare_hf(
+        args.target,
+        args.vs,
+        revision=args.revision,
+        vs_revision=args.vs_revision,
+        prefix=args.prefix,
+        vs_prefix=args.vs_prefix,
+        layers=args.layers,
+        all_modules=args.all_modules,
+    )
+    exit_code = 2 if (args.fail_on_issue and rep.issue_tags) else 0
+    if args.json_output:
+        print(json.dumps(rep.to_dict(), indent=2, allow_nan=False))
+        return exit_code
+
+    console.print(
+        f"\n[bold cyan]Gauge-Invariant LoRA Comparison[/bold cyan]\n"
+        f"  [bold]Target[/bold]: {rep.target} (r={rep.target_r}, alpha={rep.target_alpha})\n"
+        f"  [bold]Vs    [/bold]: {rep.vs} (r={rep.vs_r}, alpha={rep.vs_alpha})\n"
+        f"  [bold]Shared[/bold]: {rep.n_shared_layers_sampled}/{rep.n_shared_layers_total} layers across {rep.shared_modules}"
+    )
+    if rep.modules:
+        tbl = Table(title="Per-Module Gauge-Invariant Output Subspace Similarity (B B^T)", show_lines=False)
+        tbl.add_column("Module", style="bold")
+        tbl.add_column("Layers", justify="right")
+        tbl.add_column("Ranks", justify="right")
+        tbl.add_column("Centered BBT", justify="right")
+        tbl.add_column("Raw BBT", justify="right")
+        tbl.add_column("Max Princ Cos", justify="right")
+        tbl.add_column("Direct B Cos", justify="right")
+        for m in rep.modules:
+            tbl.add_row(
+                m.module,
+                str(m.n_layers_sampled),
+                f"{m.target_r} vs {m.vs_r}",
+                f"{m.mean_centered_bbt_cos:.4f}",
+                f"{m.mean_raw_bbt_cos:.4f}",
+                f"{m.mean_max_principal_cos:.4f}",
+                f"{m.mean_b_direct_cos:.4f}" if m.mean_b_direct_cos is not None else "-",
+            )
+        console.print(tbl)
+
+    if rep.mean_centered_bbt_cos is not None:
+        a0_str = (
+            f"cos(A0)={rep.a0_direct_cos:.4f} ({'SHARED SEED!' if rep.shared_seed_a0_detected else 'independent'})"
+            if rep.a0_direct_cos is not None
+            else (f"A-subspace={rep.a0_subspace_overlap:.4f} (cross-rank)" if rep.a0_subspace_overlap is not None else "n/a")
+        )
+        ld_str = f" | late down_proj={rep.late_down_centered_bbt_cos:.4f}" if rep.late_down_centered_bbt_cos is not None else ""
+        console.print(
+            f"[bold]Subspace[/bold]: centered B B^T=[cyan]{rep.mean_centered_bbt_cos:.4f}[/cyan] "
+            f"(raw={rep.mean_raw_bbt_cos:.4f}, max_pcos={rep.mean_max_principal_cos:.4f}{ld_str}) | "
+            f"[bold]Init[/bold]: {a0_str}"
+        )
+    for w in rep.coverage.get("warnings", []):
+        console.print(f"[yellow]Warning:[/yellow] {w}")
+    for n in rep.notes:
+        console.print(f"[dim]Note:[/dim] {n}")
+    v_col = "bold red" if rep.issue_tags else ("bold yellow" if rep.verdict == "SHARED_SEED_A0_COLLISION" else "bold green")
+    console.print(f"\n[bold]Verdict[/bold]: [{v_col}]{rep.verdict}[/{v_col}]")
+    c_bits = []
+    if rep.target_commit:
+        c_bits.append(f"target={rep.target_commit[:12]}")
+    if rep.vs_commit:
+        c_bits.append(f"vs={rep.vs_commit[:12]}")
     c_note = f" | Commits: {', '.join(c_bits)}" if c_bits else ""
     console.print(
         f"[dim]Done in {rep.elapsed_sec:.1f}s{c_note} | Streamed: {rep.coverage.get('streamed_mb', 0.0):.2f} MB[/dim]"
@@ -2290,6 +2491,47 @@ def main() -> None:
     )
     p_chr.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
 
+    p_lora = sub.add_parser(
+        "lora-hf",
+        help="Zero-download PEFT LoRA surgical health, rank-utilization, A0 SimHash fingerprint, and experimental vocabulary X-ray",
+    )
+    p_lora.add_argument("target", help="Target PEFT LoRA HF repo ID or local adapter directory/.safetensors file")
+    p_lora.add_argument("--revision", default="main")
+    p_lora.add_argument("--prefix", default="", help="Optional subfolder prefix inside target repo or local directory (e.g. 'checkpoint-500/')")
+    p_lora.add_argument("--layers", nargs="+", type=int, default=None, help="Optional explicit layer indices to stream")
+    p_lora.add_argument("--all-modules", action="store_true", help="Audit all layers, all A/B/DoRA/extra tensors, and exact DeltaW=BA QR effective rank")
+    p_lora.add_argument("--vocab-xray", action="store_true", help="[Experimental] Project late-layer down_proj.B onto whitened base lm_head (~1.5-4 MB, matched random null)")
+    p_lora.add_argument("--full-vocab", action="store_true", help="[Experimental] Chunked full-vocabulary whitened readout over entire base lm_head (streams full lm_head)")
+    p_lora.add_argument("--base", default=None, help="Optional base model HF repo or local path for --vocab-xray (defaults to adapter_config base_model_name_or_path)")
+    p_lora.add_argument("--base-revision", default=None, help="Optional revision for --base model (defaults to 'main')")
+    p_lora.add_argument("--base-prefix", default="", help="Optional subfolder prefix for --base model")
+    p_lora.add_argument("--tokens", nargs="+", default=None, help="Optional custom probe tokens for --vocab-xray / --full-vocab")
+    p_lora.add_argument(
+        "--fail-on-issue",
+        action="store_true",
+        help="Exit with code 2 on dead/untrained LoRA, severe rank collapse, modules_to_save/unrecognized keys, shape mismatch, incomplete pair, or non-finite weights",
+    )
+    p_lora.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
+
+    p_lcmp = sub.add_parser(
+        "lora-compare-hf",
+        help="Gauge-invariant cross-rank/cross-precision PEFT LoRA comparison separating A0 seed collisions from learned B B^T output twins",
+    )
+    p_lcmp.add_argument("target", help="Target PEFT LoRA HF repo ID or local adapter path")
+    p_lcmp.add_argument("--vs", "--ref", dest="vs", required=True, help="Comparison PEFT LoRA HF repo ID or local adapter path")
+    p_lcmp.add_argument("--revision", default="main")
+    p_lcmp.add_argument("--vs-revision", default=None, help="Optional revision for --vs adapter (defaults to 'main')")
+    p_lcmp.add_argument("--prefix", default="", help="Optional subfolder prefix for target adapter")
+    p_lcmp.add_argument("--vs-prefix", default="", help="Optional subfolder prefix for --vs adapter")
+    p_lcmp.add_argument("--layers", nargs="+", type=int, default=None, help="Optional explicit shared layer indices to compare")
+    p_lcmp.add_argument("--all-modules", action="store_true", help="Compare all layers and all tensors (required for whole-adapter EXACT_REUPLOAD_OR_CLONE verification)")
+    p_lcmp.add_argument(
+        "--fail-on-issue",
+        action="store_true",
+        help="Exit with code 2 on shape/base incompatibility, dead/untrained LoRA, or non-finite weights",
+    )
+    p_lcmp.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
+
     args = parser.parse_args()
     console = Console()
     code = 0
@@ -2312,6 +2554,10 @@ def main() -> None:
             code = _cmd_awq_hf(args, console)
         elif args.command == "chronometer-hf":
             code = _cmd_chronometer_hf(args, console)
+        elif args.command == "lora-hf":
+            code = _cmd_lora_hf(args, console)
+        elif args.command == "lora-compare-hf":
+            code = _cmd_lora_compare_hf(args, console)
         elif args.command == "fit-atlas":
             code = _cmd_fit_atlas(args, console)
         elif args.command == "pasteurize":
@@ -2337,6 +2583,7 @@ def main() -> None:
             FileNotFoundError,
             KeyError,
             urllib.error.URLError,
+            http.client.HTTPException,
             OSError,
             struct.error,
             BufferError,
