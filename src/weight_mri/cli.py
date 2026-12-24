@@ -2172,6 +2172,265 @@ def _cmd_lora_compare_hf(args: argparse.Namespace, console: Console) -> int:
     return exit_code
 
 
+def _cmd_rewind_hf(args: argparse.Namespace, console: Console) -> int:
+    from rich.markup import escape as rich_escape
+    from .rewind import rewind_hf, verify_merged_birth_cert
+
+    quiet = bool(getattr(args, "json_output", False))
+
+    if args.birth_cert:
+        if args.verify_seed is None or not args.base or args.rank is None:
+            raise ValueError("--birth-cert requires --verify-seed, --base/--vs-base, and --rank")
+        if not quiet:
+            console.print(
+                f"[bold cyan]Weight MRI Birth-Certificate Verification[/bold cyan] "
+                f"checking seed={args.verify_seed} on [white]{rich_escape(args.target)}[/white] vs [white]{rich_escape(args.base)}[/white]..."
+            )
+        rep_bc = verify_merged_birth_cert(
+            args.target,
+            args.base,
+            seed=args.verify_seed,
+            rank=args.rank,
+            layer=args.layer,
+            module=args.module,
+            target_modules=args.target_modules,
+            extra_draws=args.extra_draws,
+            null_trials=args.null_trials,
+            revision=args.revision,
+            base_revision=args.base_revision or "main",
+        )
+        exit_code = 2 if (args.fail_on_issue and rep_bc.verdict != "BIRTH_CERT_VERIFIED") else 0
+        if quiet:
+            print(json.dumps(rep_bc.to_dict(), indent=2, allow_nan=False))
+            return exit_code
+        v_col = "bold green" if rep_bc.verdict == "BIRTH_CERT_VERIFIED" else "bold red"
+        console.print(
+            f"\n[bold]Overlap[/bold]: [cyan]{rep_bc.overlap:.5f}[/cyan] "
+            f"(chance={rep_bc.chance_overlap:.5f}, null={rep_bc.null_mean:.5f}±{rep_bc.null_std:.5f}, "
+            f"z=[bold]{rep_bc.z_score:.1f}[/bold], |ΔW|/|W|={rep_bc.delta_rel_norm:.4f})"
+        )
+        for n in rep_bc.notes:
+            console.print(f"[dim]Note:[/dim] {rich_escape(n)}")
+        console.print(f"\n[bold]Verdict[/bold]: [{v_col}]{rep_bc.verdict}[/{v_col}]")
+        console.print(f"[dim]Done in {rep_bc.elapsed_sec:.1f}s | Streamed: {rep_bc.streamed_mb:.2f} MB[/dim]")
+        return exit_code
+
+    seed_list: list[int] | None = None
+    if args.seeds is not None or args.scan_range is not None:
+        from .rewind import _DEFAULT_SEEDS
+        combined: list[int] = list(_DEFAULT_SEEDS)
+        if args.seeds:
+            combined.extend(int(s) for s in args.seeds)
+        if args.scan_range:
+            parts = args.scan_range.split(":")
+            if len(parts) != 2:
+                raise ValueError("--scan-range must have format START:END (e.g. 0:5000)")
+            lo, hi = int(parts[0]), int(parts[1])
+            if hi < lo or (hi - lo) > 100_000:
+                raise ValueError("--scan-range must satisfy 0 <= END - START <= 100000")
+            combined.extend(range(lo, hi))
+        seed_list = list(dict.fromkeys(combined))
+
+    if not quiet:
+        console.print(
+            f"[bold cyan]Weight MRI LoRA Rewind[/bold cyan] recovering MT19937 initialization of "
+            f"[white]{rich_escape(args.target)}[/white]..."
+        )
+
+    rep = rewind_hf(
+        args.target,
+        revision=args.revision,
+        prefix=args.prefix,
+        adapter_name=args.adapter_name,
+        seeds=seed_list,
+        verify_seed=args.verify_seed,
+        allow_gf2=not args.no_gf2,
+        backend=args.backend,
+        n_threads=args.threads,
+        decode_input=args.decode_input,
+        base_model=args.base,
+        base_revision=args.base_revision or "main",
+        top_k=args.top_k,
+        null_trials=args.null_trials,
+    )
+    failed_verify = rep.verified_seed is not None and rep.verify_seed_match is False
+    exit_code = 2 if (args.fail_on_issue and (rep.issue_tags or failed_verify)) else 0
+    if quiet:
+        print(json.dumps(rep.to_dict(), indent=2, allow_nan=False))
+        return exit_code
+
+    console.print(
+        f"\n[bold]Method[/bold]: {rep.method or 'none'} ({rep.solver_backend or 'n/a'}) | "
+        f"[bold]Declared Init[/bold]: {rich_escape(str(rep.init_lora_weights_declared))} | "
+        f"[bold]Modules[/bold]: {rep.n_modules_sampled} ({rep.n_elements_pooled:,} pool elems)"
+    )
+    if rep.recovered_seed is not None:
+        console.print(
+            f"[bold]Recovered Seed[/bold]: [green]{rep.recovered_seed}[/green] "
+            f"(extra_draws={rep.extra_draws})"
+        )
+    elif rep.state_sha256 is not None:
+        console.print(
+            f"[bold]Recovered MT19937 State[/bold]: [green]{rep.state_sha256[:16]}...[/green] "
+            f"(GF(2) rank={rep.gf2_rank}, consistent={rep.gf2_consistent}/{(rep.gf2_consistent or 0) + (rep.gf2_inconsistent or 0)})"
+        )
+    if rep.mean_rho is not None:
+        ho_str = f" | held-out down_proj rho=[cyan]{rep.heldout_rho:.4f}[/cyan]" if rep.heldout_rho is not None else ""
+        console.print(
+            f"[bold]Fit[/bold]: mean_rho=[cyan]{rep.mean_rho:.4f}[/cyan]{ho_str} | "
+            f"median_scale_c={rep.median_scale_c} | median |dA|/|A|={rep.median_drift_ratio}"
+        )
+    if rep.min_kurtosis is not None:
+        rot_str = f" (Haar-rotated exp ~{rep.expected_rotated_kurtosis:.2f})" if rep.expected_rotated_kurtosis else ""
+        console.print(
+            f"[bold]Kurtosis[/bold]: min={rep.min_kurtosis:.3f}, med={rep.median_kurtosis:.3f}, "
+            f"max={rep.max_kurtosis:.3f}{rot_str} | std/kaiming={rep.median_std_ratio}"
+        )
+    if rep.verified_seed is not None:
+        s_col = "green" if rep.verify_seed_match else "red"
+        console.print(
+            f"[bold]Seed Check ({rep.verified_seed})[/bold]: [{s_col}]{'MATCH' if rep.verify_seed_match else 'MISMATCH'}[/{s_col}] "
+            f"(rho={rep.verify_seed_rho}, z={rep.verify_seed_z})"
+        )
+    if rep.input_decode is not None:
+        dec = rep.input_decode
+        sig_col = "green" if dec.signal_significant else "yellow"
+        console.print(
+            f"\n[bold magenta]Layer-0 Rewound Input Decoding[/bold magenta] "
+            f"({', '.join(dec.modules_used)} -> {rich_escape(dec.base_model)}, N={dec.vocab_size:,})"
+        )
+        console.print(
+            f"[bold]Signal[/bold]: raw max z={dec.raw_max_z:.1f} -> rewound max z=[{sig_col}]{dec.rewound_max_z:.1f}[/{sig_col}] "
+            f"({dec.z_gain_ratio:.2f}x gain; {dec.null_trials}-trial Haar null p95={dec.null_max_z_p95:.1f}, p99={dec.null_max_z_p99:.1f})"
+        )
+        if dec.rewound_top_tokens:
+            tok_s = ", ".join(f"{rich_escape(repr(t['token']))} ({t['z']:.1f}z)" for t in dec.rewound_top_tokens[:12])
+            console.print(f"[bold]Rewound Top Input Tokens[/bold]: {tok_s}")
+        if dec.raw_top_tokens:
+            raw_s = ", ".join(f"{rich_escape(repr(t['token']))} ({t['z']:.1f}z)" for t in dec.raw_top_tokens[:8])
+            console.print(f"[dim]Raw A Top Tokens:[/dim] {raw_s}")
+
+    for n in rep.notes:
+        console.print(f"[dim]Note:[/dim] {rich_escape(n)}")
+    v_col = (
+        "bold red"
+        if (rep.issue_tags or failed_verify)
+        else ("bold green" if rep.verdict in ("SEED_RECOVERED", "STATE_RECOVERED_GF2") else "bold yellow")
+    )
+    console.print(f"\n[bold]Verdict[/bold]: [{v_col}]{rep.verdict}[/{v_col}]")
+    c_note = f" | Commit: {rep.resolved_commit[:12]}" if rep.resolved_commit else ""
+    console.print(f"[dim]Done in {rep.elapsed_sec:.1f}s{c_note} | Streamed: {rep.streamed_mb:.2f} MB[/dim]")
+    return exit_code
+
+
+def _cmd_census_hf(args: argparse.Namespace, console: Console) -> int:
+    from rich.markup import escape as rich_escape
+    from .census import census_hf
+
+    quiet = bool(getattr(args, "json_output", False))
+    p_rev = args.parent_revision or "main"
+    if not quiet:
+        console.print(
+            f"[bold cyan]Weight MRI Adam Embedding Census[/bold cyan] comparing "
+            f"[white]{rich_escape(args.target)}[/white] vs [white]{rich_escape(args.parent)}[/white]..."
+        )
+
+    rep = census_hf(
+        args.target,
+        args.parent,
+        embed_key=args.embed_key,
+        lm_head_key=args.lm_head_key,
+        revision=args.revision,
+        parent_revision=p_rev,
+        chunk_rows=args.chunk_rows,
+        workers=args.workers,
+        top_k=args.top_k,
+        tokens=args.tokens,
+        token_ids=args.token_ids,
+    )
+    exit_code = 2 if (args.fail_on_issue and rep.issue_tags) else 0
+    if quiet:
+        print(json.dumps(rep.to_dict(), indent=2, allow_nan=False))
+        return exit_code
+
+    console.print(
+        f"\n[bold]Embeddings[/bold]: {rich_escape(rep.embed_key)} ({rep.vocab_compared:,} x {rep.hidden_dim}, "
+        f"{rep.target_dtype} vs {rep.parent_dtype})"
+    )
+    if rep.verdict in ("CENSUS_EXACT", "CENSUS_DECAY_CORRECTED", "CENSUS_SCALAR_SCALED", "INCONCLUSIVE_NO_FLOOR"):
+        pct_moved = 100.0 * rep.n_moved / max(rep.vocab_compared, 1)
+        g_str = (
+            "g=1.0 (exact)"
+            if rep.g_lo == 1.0 and rep.g_hi == 1.0
+            else f"g in [{rep.g_lo:.6f}, {rep.g_hi:.6f}] (support={rep.g_support_rows:,})"
+        )
+        console.print(
+            f"[bold]Ledger[/bold]: moved=[cyan]{rep.n_moved:,}[/cyan] ({pct_moved:.2f}%), "
+            f"unmoved=[green]{rep.n_unmoved:,}[/green] (live={rep.n_unmoved_live:,}, junk_norm={rep.n_junk_norm:,}, "
+            f"ambiguous={rep.n_ambiguous:,}) | {g_str}"
+        )
+        if rep.lr_range is not None:
+            console.print(
+                f"[bold]Low-Occurrence Quantum[/bold]: {rep.n_low_occurrence_candidates:,} flat candidates "
+                f"(kurt<1.2) | order-of-magnitude LR range=[cyan][{rep.lr_range[0]:.2e}, {rep.lr_range[1]:.2e}][/cyan]"
+            )
+        if rep.top_disproportionate:
+            td = ", ".join(
+                f"{rich_escape(repr(r.token))} ({r.disp_ratio_vs_local_med:.2f}x)" for r in rep.top_disproportionate[:12]
+            )
+            console.print(f"[bold]Top Disproportionate Tokens[/bold]: {td}")
+        if rep.unmoved_sample:
+            us = ", ".join(f"{rich_escape(repr(u['token']))}" for u in rep.unmoved_sample[:12])
+            console.print(f"[bold]Sample Unmoved Tokens[/bold]: {us}")
+        if rep.probe_tokens:
+            tbl = Table(title="Probed Tokens", show_lines=False)
+            tbl.add_column("Query", style="bold")
+            tbl.add_column("ID", justify="right")
+            tbl.add_column("Status")
+            tbl.add_column("Changed Coords", justify="right")
+            tbl.add_column("Disp Norm", justify="right")
+            tbl.add_column("Ratio vs Local", justify="right")
+            for p in rep.probe_tokens:
+                st = str(p["status"])
+                sc = (
+                    "green"
+                    if st == "UNMOVED"
+                    else ("yellow" if st in ("AMBIGUOUS", "INCONCLUSIVE", "NOT_IN_VOCAB", "OUT_OF_RANGE") else "cyan")
+                )
+                tbl.add_row(
+                    rich_escape(str(p["query"])),
+                    str(p["token_id"]) if p["token_id"] is not None else "-",
+                    f"[{sc}]{st}[/{sc}]",
+                    str(p["n_changed_coords"]) if p["n_changed_coords"] is not None else "-",
+                    f"{p['disp_norm']:.5f}" if p["disp_norm"] is not None else "-",
+                    f"{p['disp_ratio_vs_local_med']:.2f}x" if p["disp_ratio_vs_local_med"] is not None else "-",
+                )
+            console.print(tbl)
+
+    for n in rep.notes:
+        console.print(f"[dim]Note:[/dim] {rich_escape(n)}")
+    v_col = (
+        "bold red"
+        if rep.issue_tags
+        else (
+            "bold green"
+            if rep.verdict in ("CENSUS_EXACT", "CENSUS_DECAY_CORRECTED", "CENSUS_SCALAR_SCALED")
+            else "bold yellow"
+        )
+    )
+    console.print(f"\n[bold]Verdict[/bold]: [{v_col}]{rep.verdict}[/{v_col}]")
+    c_bits = []
+    if rep.target_commit:
+        c_bits.append(f"target={rep.target_commit[:12]}")
+    if rep.parent_commit:
+        c_bits.append(f"parent={rep.parent_commit[:12]}")
+    c_note = f" | Commits: {', '.join(c_bits)}" if c_bits else ""
+    console.print(
+        f"[dim]Done in {rep.elapsed_sec:.1f}s{c_note} | Streamed: {rep.streamed_mb:.1f} MB | Peak RSS: {rep.peak_rss_mb:.0f} MB[/dim]"
+    )
+    return exit_code
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="weight-mri",
@@ -2532,6 +2791,60 @@ def main() -> None:
     )
     p_lcmp.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
 
+    p_rew = sub.add_parser(
+        "rewind-hf",
+        help="Reconstruct and subtract PEFT LoRA MT19937 Kaiming-Uniform initialization A_0 (seed scan or GF(2) state recovery) for Layer-0 input decoding and seed birth-certificates",
+    )
+    p_rew.add_argument("target", help="Target PEFT LoRA HF repo ID or local path (or merged BF16 checkpoint with --birth-cert)")
+    p_rew.add_argument("--revision", default="main")
+    p_rew.add_argument("--prefix", default="", help="Optional subfolder prefix inside target repo or local directory")
+    p_rew.add_argument("--adapter-name", default=None, help="Optional PEFT adapter namespace (defaults to 'default')")
+    p_rew.add_argument("--seeds", nargs="+", type=int, default=None, help="Additional candidate integer seeds to test")
+    p_rew.add_argument("--scan-range", default=None, help="Optional extra integer seed range START:END (e.g. 0:5000)")
+    p_rew.add_argument("--verify-seed", type=int, default=None, help="Verify a claimed initialization seed")
+    p_rew.add_argument("--birth-cert", action="store_true", help="Verify a zero-perturbation A_0 rowspan birth-certificate seed on a BF16-merged checkpoint (requires --verify-seed, --base, --rank)")
+    p_rew.add_argument("--rank", type=int, default=None, help="LoRA rank r (required for --birth-cert)")
+    p_rew.add_argument("--layer", type=int, default=0, help="Layer index for --birth-cert (default 0)")
+    p_rew.add_argument("--module", default="self_attn.q_proj", help="Module path for --birth-cert (default self_attn.q_proj)")
+    p_rew.add_argument("--target-modules", nargs="+", default=None, help="Full list of LoRA target modules (required for --birth-cert on layer > 0 or non-first module unless --extra-draws is supplied)")
+    p_rew.add_argument("--extra-draws", type=int, default=0, help="Extra RNG draws offset for --birth-cert (default 0)")
+    p_rew.add_argument("--no-gf2", action="store_true", help="Disable unknown-seed GF(2) MT19937 state recovery (seed scan only)")
+    p_rew.add_argument("--backend", choices=("auto", "c", "numpy"), default="auto", help="GF(2) solver backend (default auto: C99 M4RI if compiler available, else pure-NumPy)")
+    p_rew.add_argument("--threads", type=int, default=4, help="Worker threads for C99 GF(2) solver (default 4)")
+    p_rew.add_argument("--decode-input", action="store_true", help="Project rewound Layer-0 dA = A - c*A_0 onto whitened base embed_tokens against a Haar-rotation null (CPU-only)")
+    p_rew.add_argument("--base", "--vs-base", dest="base", default=None, help="Base model HF repo or local path for --decode-input or --birth-cert")
+    p_rew.add_argument("--base-revision", default=None, help="Optional revision for --base model (defaults to 'main')")
+    p_rew.add_argument("--top-k", type=int, default=25, help="Number of top tokens to report in --decode-input (default 25)")
+    p_rew.add_argument("--null-trials", type=int, default=128, help="Number of Haar/seed null trials (default 128)")
+    p_rew.add_argument(
+        "--fail-on-issue",
+        action="store_true",
+        help="Exit with code 2 on non-finite/dead adapter, undeclared non-uniform/rotated lora_A kurtosis, or failed --verify-seed / --birth-cert",
+    )
+    p_rew.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
+
+    p_cen = sub.add_parser(
+        "census-hf",
+        help="Adam Embedding Ledger: exact or decay-corrected seen/unseen token training-exposure census on untied full fine-tunes",
+    )
+    p_cen.add_argument("target", help="Fine-tuned target HF repo ID or local safetensors path")
+    p_cen.add_argument("--vs", "--parent", "--ref", dest="parent", required=True, help="Exact immediate training parent HF repo ID or local safetensors path")
+    p_cen.add_argument("--embed-key", default="model.embed_tokens.weight", help="Input embedding tensor key (default model.embed_tokens.weight)")
+    p_cen.add_argument("--lm-head-key", default="lm_head.weight", help="Unembedding tensor key for tie check (default lm_head.weight)")
+    p_cen.add_argument("--revision", default="main")
+    p_cen.add_argument("--parent-revision", default=None, help="Optional revision for --vs parent (defaults to 'main')")
+    p_cen.add_argument("--chunk-rows", type=int, default=1024, help="Embedding rows per streamed chunk (default 1024)")
+    p_cen.add_argument("--workers", type=int, default=3, help="Parallel remote Range fetch workers (default 3)")
+    p_cen.add_argument("--top-k", type=int, default=25, help="Number of top disproportionate / low-occurrence tokens to report (default 25)")
+    p_cen.add_argument("--tokens", nargs="+", default=None, help="Optional token strings to query exact MOVED/UNMOVED status")
+    p_cen.add_argument("--token-ids", nargs="+", type=int, default=None, help="Optional integer token IDs to query")
+    p_cen.add_argument(
+        "--fail-on-issue",
+        action="store_true",
+        help="Exit with code 2 on non-finite weights, shape mismatch, parent mismatch, or low-rank non-training edit",
+    )
+    p_cen.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
+
     args = parser.parse_args()
     console = Console()
     code = 0
@@ -2558,6 +2871,10 @@ def main() -> None:
             code = _cmd_lora_hf(args, console)
         elif args.command == "lora-compare-hf":
             code = _cmd_lora_compare_hf(args, console)
+        elif args.command == "rewind-hf":
+            code = _cmd_rewind_hf(args, console)
+        elif args.command == "census-hf":
+            code = _cmd_census_hf(args, console)
         elif args.command == "fit-atlas":
             code = _cmd_fit_atlas(args, console)
         elif args.command == "pasteurize":

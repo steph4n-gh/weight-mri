@@ -5874,3 +5874,658 @@ def test_v070_opus56_round2_blockers(tmp_path: Path, monkeypatch, capsys):
     _, out_pd = _run_cli(["lora-compare-hf", str(d_pd1), "--vs", str(d_pd2), "--all-modules", "--json"])
     assert out_pd["verdict"] == "PARTIAL_DEAD_EXACT_CLONE" and out_pd["exact_weight_clone"] is True
     assert "PARTIAL_DEAD_LAYERS" in out_pd["issue_tags"]
+
+
+def test_v080_rewind_hf_comprehensive(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Comprehensive v0.8.0 rewind-hf tests: MT19937 seeding, FFT seed scan, C99 & NumPy GF(2),
+    nullspace disambiguation, sign-flip rejection, lora_bias=+do, kurtosis gauge-laundering,
+    Layer-0 denoised input decoding, birth-certificate merged BF16 verification, and CLI JSON."""
+    import math
+    import numpy as np
+    from safetensors.torch import save_file
+    from weight_mri import cli as cli_mod
+    from weight_mri.rewind import (
+        kaiming_uniform_from_raw,
+        mt19937_raw_from_seed,
+        mt19937_raw_from_state,
+        rewind_hf,
+        solve_mt_gf2,
+        uniform_m1_1_from_raw,
+        verify_merged_birth_cert,
+    )
+
+    def _run_cli(args: list[str]) -> tuple[int, dict]:
+        monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+        code = 0
+        try:
+            cli_mod.main()
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+        out = capsys.readouterr().out
+        return code, json.loads(out, parse_constant=lambda _: 1 / 0) if out.strip() else {}
+
+    # 1. Bit-exact PyTorch vs pure-NumPy MT19937 seeding across multiple seeds
+    for sd in (0, 1, 42, 3407, 20261111):
+        g = torch.Generator().manual_seed(sd)
+        t_u = torch.empty(1024, dtype=torch.float32).uniform_(-1.0, 1.0, generator=g).numpy()
+        np_u = uniform_m1_1_from_raw(mt19937_raw_from_seed(sd, 1024))
+        assert float(np.max(np.abs(t_u - np_u))) == 0.0
+
+    # Helper: synthesize a realistic multi-layer PEFT LoRA matching exact PEFT RNG draw order
+    mods_spec = [
+        ("self_attn.q_proj", 128, 128),
+        ("self_attn.k_proj", 128, 64),
+        ("self_attn.v_proj", 128, 64),
+        ("self_attn.o_proj", 128, 128),
+        ("mlp.gate_proj", 128, 256),
+        ("mlp.up_proj", 128, 256),
+        ("mlp.down_proj", 256, 128),
+    ]
+
+    def _make_peft_adapter(
+        name: str,
+        *,
+        seed: int,
+        n_layers: int = 4,
+        r: int = 16,
+        rank_map: dict[str, int] | None = None,
+        extra_draws: int = 0,
+        lora_bias: bool = False,
+        drift_scale: float = 0.02,
+        init_lora_weights: object = True,
+        write_config: bool = True,
+        rotate_haar: bool = False,
+        plant_l0_dir: torch.Tensor | None = None,
+        base_path: str | None = None,
+    ) -> tuple[Path, dict[str, torch.Tensor]]:
+        gen = torch.Generator().manual_seed(seed)
+        if extra_draws > 0:
+            torch.empty(extra_draws).uniform_(-1.0, 1.0, generator=gen)
+        noise_gen = torch.Generator().manual_seed(seed + 77777)
+        sd_out: dict[str, torch.Tensor] = {}
+        for L in range(n_layers):
+            for mod_path, di, do in mods_spec:
+                mod_leaf = mod_path.rsplit(".", 1)[-1]
+                r_m = int(rank_map.get(mod_leaf, r)) if rank_map else r
+                # Exact PEFT LoraLayer.update_layer() draw order
+                torch.empty(r_m * di).uniform_(-1.0, 1.0, generator=gen)
+                torch.empty(r_m * do).uniform_(-1.0, 1.0, generator=gen)
+                if lora_bias:
+                    torch.empty(do).uniform_(-1.0, 1.0, generator=gen)
+                bound = math.sqrt(3.0) * (math.sqrt(2.0 / 6.0) / math.sqrt(float(di)))
+                a0 = torch.empty((r_m, di), dtype=torch.float32).uniform_(-bound, bound, generator=gen)
+                da = torch.randn((r_m, di), generator=noise_gen) * (drift_scale * bound / math.sqrt(3.0))
+                if plant_l0_dir is not None and L == 0 and mod_leaf in ("q_proj", "k_proj", "v_proj", "gate_proj", "up_proj"):
+                    # Plant a strong directional input feature in dA (still much smaller than A0 overall)
+                    da[0] = da[0] + (0.25 * bound) * plant_l0_dir
+                a_tr = a0 + da
+                if rotate_haar:
+                    q_rot, _ = torch.linalg.qr(torch.randn((r_m, r_m), generator=noise_gen))
+                    a_tr = q_rot @ a_tr
+                b_tr = torch.randn((do, r_m), generator=noise_gen) * 0.01
+                base_k = f"base_model.model.model.layers.{L}.{mod_path}"
+                sd_out[f"{base_k}.lora_A.weight"] = a_tr
+                sd_out[f"{base_k}.lora_B.weight"] = b_tr
+                if lora_bias:
+                    sd_out[f"{base_k}.lora_B.bias"] = torch.zeros(do, dtype=torch.float32)
+
+        d = tmp_path / name
+        d.mkdir(parents=True, exist_ok=True)
+        save_file(sd_out, str(d / "adapter_model.safetensors"))
+        if write_config:
+            cfg: dict[str, object] = {
+                "peft_type": "LORA",
+                "r": r,
+                "lora_alpha": r * 2,
+                "init_lora_weights": init_lora_weights,
+                "target_modules": [m.rsplit(".", 1)[-1] for m, _, _ in mods_spec],
+            }
+            if base_path is not None:
+                cfg["base_model_name_or_path"] = base_path
+            if rank_map:
+                cfg["rank_pattern"] = rank_map
+            if lora_bias:
+                cfg["lora_bias"] = True
+            (d / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        return d, sd_out
+
+    # 2. Seed scan with non-zero extra_draws + lora_bias=True (+do draws!) + rank_pattern
+    d_seed, _ = _make_peft_adapter(
+        "rew_seed42",
+        seed=42,
+        n_layers=3,
+        r=16,
+        rank_map={"q_proj": 24, "k_proj": 8},
+        extra_draws=37,
+        lora_bias=True,
+    )
+    rep_s = rewind_hf(str(d_seed), allow_gf2=False)
+    assert rep_s.verdict == "SEED_RECOVERED"
+    assert rep_s.recovered_seed == 42 and rep_s.extra_draws == 37
+    assert rep_s.mean_rho is not None and rep_s.mean_rho > 0.99
+    assert rep_s.heldout_rho is not None and rep_s.heldout_rho > 0.99
+    assert rep_s.min_kurtosis is not None and rep_s.min_kurtosis < 2.0
+
+    # 3. Unknown-seed GF(2) state recovery: BOTH C99 and pure-NumPy match bit-identically + held-out down_proj verified!
+    unknown_seed = 987654321
+    d_unk, _ = _make_peft_adapter("rew_unk", seed=unknown_seed, n_layers=4, r=16, drift_scale=0.015)
+    rep_c = rewind_hf(str(d_unk), seeds=[], allow_gf2=True, backend="auto")
+    assert rep_c.verdict == "STATE_RECOVERED_GF2"
+    assert rep_c.gf2_consistent is not None and rep_c.gf2_consistent >= 100
+    assert rep_c.gf2_inconsistent == 0
+    assert rep_c.heldout_rho is not None and rep_c.heldout_rho > 0.99
+    assert rep_c.state_sha256 is not None
+
+    rep_np = rewind_hf(str(d_unk), seeds=[], allow_gf2=True, backend="numpy")
+    assert rep_np.verdict == "STATE_RECOVERED_GF2"
+    assert rep_np.solver_backend == "numpy_m4ri"
+    assert rep_np.state_sha256 == rep_c.state_sha256
+
+    # 4. High-threshold d>=2 nullspace disambiguation + single-flip self-verification oracle
+    raw_hi = uniform_m1_1_from_raw(mt19937_raw_from_seed(135792468, 250_000))
+    a_hi = np.abs(raw_hi)
+    thr_hi = float(np.sort(a_hi)[-21500])  # ~0.914 -> d >= 3 nullspace
+    use_hi = np.zeros(len(raw_hi), dtype=np.uint8)
+    sel_hi = a_hi >= thr_hi
+    use_hi[sel_hi] = np.where(raw_hi[sel_hi] > 0.0, 2, 1).astype(np.uint8)
+    rk_hi, g_hi, b_hi, key_hi, _ = solve_mt_gf2(use_hi, stop=128, max_bad=16, backend="auto")
+    assert b_hi == 0 and g_hi == 128 and rk_hi <= 19937
+    regen_hi = uniform_m1_1_from_raw(mt19937_raw_from_state(key_hi, 50_000))
+    assert float(np.corrcoef(raw_hi[:50_000], regen_hi)[0, 1]) > 0.9999
+
+    # Inject 1 single sign flip -> MUST detect bad > 0 (never silently accept!)
+    use_flip = use_hi.copy()
+    first_sel = int(np.flatnonzero(sel_hi)[0])
+    use_flip[first_sel] = np.uint8(3 - int(use_flip[first_sel]))
+    _, _, b_flip, _, _ = solve_mt_gf2(use_flip, stop=128, max_bad=16, backend="auto")
+    assert b_flip > 0
+
+    # 5. Kurtosis gauge-laundering alarm (Haar O(r) rotation) vs declared gaussian vs missing config
+    d_rot, _ = _make_peft_adapter("rew_rot", seed=555123456, n_layers=3, r=16, rotate_haar=True)
+    ec_rot, out_rot = _run_cli(["rewind-hf", str(d_rot), "--no-gf2", "--fail-on-issue", "--json"])
+    assert ec_rot == 2 and out_rot["verdict"] == "NON_UNIFORM_OR_ROTATED_A"
+    assert out_rot["min_kurtosis"] >= 2.50
+
+    d_gau, _ = _make_peft_adapter("rew_gau", seed=12345, n_layers=2, r=16, init_lora_weights="gaussian", rotate_haar=True)
+    ec_gau, out_gau = _run_cli(["rewind-hf", str(d_gau), "--no-gf2", "--fail-on-issue", "--json"])
+    assert ec_gau == 0 and out_gau["verdict"] == "UNSUPPORTED_INIT"
+
+    d_nocfg, _ = _make_peft_adapter("rew_nocfg", seed=42, n_layers=2, r=16, write_config=False)
+    rep_nc = rewind_hf(str(d_nocfg), allow_gf2=False)
+    assert rep_nc.init_lora_weights_declared == "unknown" and rep_nc.verdict == "SEED_RECOVERED"
+
+    # 6. Integrity guards: NaN and all-zero lora_A + --verify-seed pass/fail
+    d_nan = tmp_path / "rew_nan"
+    d_nan.mkdir()
+    sd_nan = {k: v.clone() for k, v in _make_peft_adapter("rew_tmp_nan", seed=42, n_layers=2, r=8)[1].items()}
+    first_a_k = next(k for k in sd_nan if "lora_A" in k)
+    sd_nan[first_a_k][0, 0] = float("nan")
+    save_file(sd_nan, str(d_nan / "adapter_model.safetensors"))
+    ec_nan, out_nan = _run_cli(["rewind-hf", str(d_nan), "--fail-on-issue", "--json"])
+    assert ec_nan == 2 and out_nan["verdict"] == "NON_FINITE_WEIGHTS"
+
+    ec_vok, out_vok = _run_cli(["rewind-hf", str(d_seed), "--verify-seed", "42", "--no-gf2", "--fail-on-issue", "--json"])
+    assert ec_vok == 0 and out_vok["verify_seed_match"] is True
+    ec_vbad, out_vbad = _run_cli(["rewind-hf", str(d_seed), "--verify-seed", "999999", "--no-gf2", "--fail-on-issue", "--json"])
+    assert ec_vbad == 2 and out_vbad["verify_seed_match"] is False
+
+    # 7. Layer-0 --decode-input end-to-end (recovers planted tokens, beats 128-trial Haar null)
+    V_syn, D_syn = 1024, 128
+    g_base = torch.Generator().manual_seed(2026)
+    e_base = torch.randn((V_syn, D_syn), generator=g_base) * 0.05
+    # Add realistic anisotropy cone to embeddings so whitening is exercised
+    cone = torch.randn((D_syn,), generator=g_base)
+    cone = cone / cone.norm()
+    e_base = e_base + 0.35 * torch.randn((V_syn, 1), generator=g_base) * cone[None, :]
+    # Plant a distinct clean direction for tokens 17 and 18
+    plant_vec = torch.randn((D_syn,), generator=g_base)
+    plant_vec = plant_vec - (plant_vec @ cone) * cone
+    plant_vec = plant_vec / plant_vec.norm()
+    e_base[17] = 0.45 * plant_vec
+    e_base[18] = 0.42 * plant_vec + 0.05 * torch.randn((D_syn,), generator=g_base)
+    vocab_syn = {f"tok_{i:04d}": i for i in range(V_syn)}
+    vocab_syn["secret_trigger"] = 17
+    vocab_syn["secret_alias"] = 18
+
+    d_base = tmp_path / "rew_base"
+    d_base.mkdir()
+    save_file(
+        {
+            "model.embed_tokens.weight": e_base.to(torch.bfloat16),
+            "model.layers.0.input_layernorm.weight": torch.ones(D_syn, dtype=torch.bfloat16),
+            "model.layers.0.post_attention_layernorm.weight": torch.ones(D_syn, dtype=torch.bfloat16),
+            "model.layers.0.self_attn.q_proj.weight": torch.randn((D_syn, D_syn), generator=g_base).to(torch.bfloat16) * 0.02,
+        },
+        str(d_base / "model.safetensors"),
+    )
+    (d_base / "config.json").write_text(json.dumps({"model_type": "qwen2", "hidden_size": D_syn}), encoding="utf-8")
+    (d_base / "vocab.json").write_text(json.dumps(vocab_syn), encoding="utf-8")
+
+    d_planted, sd_planted = _make_peft_adapter(
+        "rew_planted",
+        seed=42,
+        n_layers=2,
+        r=16,
+        drift_scale=0.01,
+        plant_l0_dir=plant_vec,
+        base_path=str(d_base),
+    )
+    ec_dec, out_dec = _run_cli(["rewind-hf", str(d_planted), "--no-gf2", "--decode-input", "--null-trials", "64", "--json"])
+    assert ec_dec == 0 and out_dec["verdict"] == "SEED_RECOVERED"
+    dec_obj = out_dec["input_decode"]
+    assert dec_obj is not None and dec_obj["signal_significant"] is True
+    assert dec_obj["rewound_max_z"] > dec_obj["raw_max_z"] * 2.0
+    top5_ids = [t["token_id"] for t in dec_obj["rewound_top_tokens"][:5]]
+    assert 17 in top5_ids and 18 in top5_ids
+
+    # 8. Zero-perturbation Birth Certificate on a BF16-merged checkpoint
+    q_base = torch.randn((D_syn, D_syn), generator=g_base).to(torch.bfloat16) * 0.02
+    a_p = sd_planted["base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"]
+    b_p = sd_planted["base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight"]
+    q_merged = (q_base.float() + 2.0 * (b_p @ a_p)).to(torch.bfloat16)
+    d_m_base = tmp_path / "bc_base"
+    d_m_tgt = tmp_path / "bc_merged"
+    d_m_base.mkdir()
+    d_m_tgt.mkdir()
+    save_file({"model.layers.0.self_attn.q_proj.weight": q_base}, str(d_m_base / "model.safetensors"))
+    save_file({"model.layers.0.self_attn.q_proj.weight": q_merged}, str(d_m_tgt / "model.safetensors"))
+    rep_bc_ok = verify_merged_birth_cert(str(d_m_tgt), str(d_m_base), seed=42, rank=16, null_trials=80)
+    assert rep_bc_ok.verdict == "BIRTH_CERT_VERIFIED" and rep_bc_ok.overlap > 0.85 and rep_bc_ok.z_score > 15.0
+    ec_bc_bad, out_bc_bad = _run_cli([
+        "rewind-hf", str(d_m_tgt), "--birth-cert", "--base", str(d_m_base),
+        "--verify-seed", "99999", "--rank", "16", "--null-trials", "60", "--fail-on-issue", "--json",
+    ])
+    assert ec_bc_bad == 2 and out_bc_bad["verdict"] == "BIRTH_CERT_NOT_FOUND"
+
+
+def test_v080_census_hf_comprehensive(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Comprehensive v0.8.0 census-hf tests: exact g=1 (BF16<-BF16 and F32<-BF16), decay-corrected
+    g<1 open-interval sweep with 1-ULP drift, low-occurrence flat quantum + LR range, token probes,
+    all 6 safety/applicability guards, and CLI JSON contract."""
+    import numpy as np
+    from safetensors.torch import save_file
+    from weight_mri import cli as cli_mod
+    from weight_mri.census import _open_interval_mode, census_hf
+
+    def _run_cli(args: list[str]) -> tuple[int, dict]:
+        monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+        code = 0
+        try:
+            cli_mod.main()
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+        out = capsys.readouterr().out
+        return code, json.loads(out, parse_constant=lambda _: 1 / 0) if out.strip() else {}
+
+    # 1. Verify open-interval sweep never produces false ties on touching closed intervals [a, b] and [b, c]
+    gl_t, gh_t, sup_t = _open_interval_mode(
+        np.array([0.90, 0.95], dtype=np.float64),
+        np.array([0.95, 0.99], dtype=np.float64),
+    )
+    assert sup_t == 1 and gl_t < gh_t
+
+    # Build a synthetic untied safetensors parent (V=512, H=256) with 24 junk-norm rows in the tail
+    V, H = 512, 256
+    g = torch.Generator().manual_seed(4242)
+    e_parent_bf16 = (torch.randn((V, H), generator=g) * 0.012).to(torch.bfloat16)
+    e_parent_bf16[-24:] = 1e-37  # Qwen-style junk-norm rows
+    lm_head_bf16 = (torch.randn((V, H), generator=g) * 0.012).to(torch.bfloat16)
+    vocab = {f"word_{i:04d}": i for i in range(V)}
+    vocab["canary_unseen"] = 250
+    vocab["canary_seen"] = 12
+    vocab["flat_once"] = 5
+
+    def _save_model(
+        name: str,
+        embed_t: torch.Tensor,
+        *,
+        lm_t: torch.Tensor | None = lm_head_bf16,
+        cfg: dict | None = None,
+    ) -> Path:
+        d = tmp_path / name
+        d.mkdir(parents=True, exist_ok=True)
+        sd: dict[str, torch.Tensor] = {"model.embed_tokens.weight": embed_t}
+        if lm_t is not None:
+            sd["lm_head.weight"] = lm_t
+        save_file(sd, str(d / "model.safetensors"))
+        (d / "config.json").write_text(json.dumps(cfg if cfg is not None else {"tie_word_embeddings": False}), encoding="utf-8")
+        (d / "vocab.json").write_text(json.dumps(vocab), encoding="utf-8")
+        return d
+
+    d_par = _save_model("cen_parent", e_parent_bf16)
+
+    # 2. Exact g == 1.0 census (BF16 <- BF16 AND F32 <- BF16) with flat low-occurrence quantum rows
+    seen_ids = set(range(0, 120))
+    flat_ids = set(range(0, 20))
+    e_exact = e_parent_bf16.clone().float()
+    # Flat bimodal Adam single-hit rows: +-2.5e-4 across all coordinates (clears BF16 ULP, kurtosis < 1.2)
+    for tid in flat_ids:
+        signs = torch.where(torch.randn(H, generator=g) >= 0, 1.0, -1.0)
+        e_exact[tid] = e_exact[tid] + signs * 2.5e-4
+    # Multi-hit Gaussian rows
+    for tid in seen_ids - flat_ids:
+        e_exact[tid] = e_exact[tid] + torch.randn(H, generator=g) * 6e-4
+
+    d_tgt_bf16 = _save_model("cen_tgt_bf16", e_exact.to(torch.bfloat16))
+    d_tgt_f32 = _save_model("cen_tgt_f32", e_exact.to(torch.float32))
+
+    for d_tgt in (d_tgt_bf16, d_tgt_f32):
+        ec, out = _run_cli([
+            "census-hf", str(d_tgt), "--vs", str(d_par),
+            "--tokens", "canary_seen", "canary_unseen", "flat_once",
+            "--chunk-rows", "128", "--json",
+        ])
+        assert ec == 0 and out["verdict"] == "CENSUS_EXACT"
+        assert out["g_lo"] == 1.0 and out["g_hi"] == 1.0
+        assert out["n_moved"] == len(seen_ids)
+        assert out["n_unmoved"] == V - len(seen_ids)
+        assert out["n_junk_norm"] == 24
+        assert out["n_low_occurrence_candidates"] >= 15
+        assert out["lr_range"] is not None and out["lr_range"][0] < 2.5e-4 / 10.0 < out["lr_range"][1]
+        p_map = {p["query"]: p["status"] for p in out["probe_tokens"]}
+        assert p_map["canary_seen"] == "MOVED"
+        assert p_map["canary_unseen"] == "UNMOVED"
+        assert p_map["flat_once"] == "MOVED"
+
+    # 3. Decay-corrected g < 1.0 census (g = 0.98765, BF16 rounded + small multi-step 1-ULP jitter)
+    g_true = 0.98765
+    e_dec = (e_parent_bf16.float() * g_true).to(torch.bfloat16).float()
+    for tid in seen_ids:
+        e_dec[tid] = e_dec[tid] + torch.randn(H, generator=g) * 1.2e-3
+    d_dec = _save_model("cen_tgt_decay", e_dec.to(torch.bfloat16))
+    rep_dec = census_hf(str(d_dec), str(d_par), chunk_rows=128)
+    assert rep_dec.verdict == "CENSUS_DECAY_CORRECTED"
+    assert rep_dec.g_lo is not None and rep_dec.g_hi is not None
+    assert rep_dec.g_lo <= g_true <= rep_dec.g_hi
+    assert rep_dec.n_moved == len(seen_ids) and rep_dec.n_unmoved == V - len(seen_ids)
+
+    # 4. Guard tests: TIED (CONFIG, NO_LM_HEAD_KEY, BITWISE), FROZEN, LOW_RANK_EDIT, PARENT_MISMATCH, NO_FLOOR, NON_FINITE
+    d_tied_cfg = _save_model("cen_tied_cfg", e_parent_bf16, cfg={"tie_word_embeddings": True})
+    assert census_hf(str(d_tied_cfg), str(d_par)).verdict == "NOT_APPLICABLE_TIED"
+    assert census_hf(str(d_tied_cfg), str(d_par)).tie_evidence == "CONFIG"
+
+    d_tied_nolm = _save_model("cen_tied_nolm", e_parent_bf16, lm_t=None, cfg={})
+    rep_nolm = census_hf(str(d_tied_nolm), str(d_par))
+    assert rep_nolm.verdict == "NOT_APPLICABLE_TIED" and rep_nolm.tie_evidence == "NO_LM_HEAD_KEY"
+
+    d_tied_bit = _save_model("cen_tied_bit", e_parent_bf16, lm_t=e_parent_bf16.clone(), cfg={"tie_word_embeddings": False})
+    rep_bit = census_hf(str(d_tied_bit), str(d_par))
+    assert rep_bit.verdict == "NOT_APPLICABLE_TIED" and rep_bit.tie_evidence == "BITWISE"
+
+    d_frozen = _save_model("cen_frozen", e_parent_bf16.clone())
+    assert census_hf(str(d_frozen), str(d_par)).verdict == "NOT_APPLICABLE_FROZEN"
+
+    # Rank-1 abliteration edit on embeddings -> NOT_APPLICABLE_LOW_RANK_EDIT (exit 2 under --fail-on-issue)
+    u_r1 = torch.randn((V, 1), generator=g)
+    v_r1 = torch.randn((1, H), generator=g)
+    e_lr = (e_parent_bf16.float() + 0.005 * (u_r1 @ v_r1)).to(torch.bfloat16)
+    d_lr = _save_model("cen_lowrank", e_lr)
+    ec_lr, out_lr = _run_cli(["census-hf", str(d_lr), "--vs", str(d_par), "--fail-on-issue", "--json"])
+    assert ec_lr == 2 and out_lr["verdict"] == "NOT_APPLICABLE_LOW_RANK_EDIT"
+    assert out_lr["delta_top1_energy"] > 0.50
+
+    # Wrong parent -> PARENT_MISMATCH (exit 2 under --fail-on-issue)
+    d_wrong = _save_model("cen_wrong", (torch.randn((V, H), generator=g) * 0.04).to(torch.bfloat16))
+    ec_wp, out_wp = _run_cli(["census-hf", str(d_wrong), "--vs", str(d_par), "--fail-on-issue", "--json"])
+    assert ec_wp == 2 and out_wp["verdict"] == "PARENT_MISMATCH"
+
+    # Too few unmoved live rows (< 64) -> INCONCLUSIVE_NO_FLOOR
+    e_allmv = e_parent_bf16.clone().float()
+    e_allmv[: V - 40] += torch.randn((V - 40, H), generator=g) * 1e-3
+    d_nofloor = _save_model("cen_nofloor", e_allmv.to(torch.bfloat16))
+    assert census_hf(str(d_nofloor), str(d_par)).verdict == "INCONCLUSIVE_NO_FLOOR"
+
+    # Non-finite weights -> NON_FINITE_WEIGHTS (exit 2)
+    e_nan = e_parent_bf16.clone()
+    e_nan[3, 5] = float("nan")
+    d_cnan = _save_model("cen_nan", e_nan)
+    ec_cnan, out_cnan = _run_cli(["census-hf", str(d_cnan), "--vs", str(d_par), "--fail-on-issue", "--json"])
+    assert ec_cnan == 2 and out_cnan["verdict"] == "NON_FINITE_WEIGHTS"
+
+
+def test_v080_audit_round1_regressions(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Lock in every Round-1 Opus 5.6 (census) and Gemini Neon (rewind) adversarial audit fix."""
+    import math
+    import threading
+    import numpy as np
+    from safetensors.torch import save_file
+    from weight_mri import cli as cli_mod
+    from weight_mri import remote as remote_mod
+    from weight_mri.census import census_hf
+    from weight_mri.rewind import _decode_layer0_inputs, rewind_hf, verify_merged_birth_cert
+
+    def _run_cli(args: list[str], *, expect_json: bool = True) -> tuple[int, dict | str]:
+        monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+        code = 0
+        try:
+            cli_mod.main()
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+        out = capsys.readouterr().out
+        if expect_json and out.strip():
+            return code, json.loads(out, parse_constant=lambda _: 1 / 0)
+        return code, out
+
+    # --- Census P0 & P1 regressions ---
+    V, H = 512, 256
+    g = torch.Generator().manual_seed(8080)
+    base_f64 = torch.randn((V, H), generator=g, dtype=torch.float64) * 0.012
+    noise_f64 = torch.randn((V, H), generator=g, dtype=torch.float64) * 1e-3
+    lm_bf16 = (torch.randn((V, H), generator=g) * 0.012).to(torch.bfloat16)
+    vocab_c = {f"w{i}": i for i in range(V)}
+    vocab_c["[/INST]"] = 7
+
+    def _mk_c(name: str, emb: torch.Tensor, *, lm: torch.Tensor | None = lm_bf16, cfg: dict | None = None) -> Path:
+        d = tmp_path / name
+        d.mkdir(parents=True, exist_ok=True)
+        sd = {"model.embed_tokens.weight": emb.contiguous()}
+        if lm is not None:
+            sd["lm_head.weight"] = lm.contiguous()
+        save_file(sd, str(d / "model.safetensors"))
+        (d / "config.json").write_text(json.dumps(cfg if cfg is not None else {"tie_word_embeddings": False}), encoding="utf-8")
+        (d / "vocab.json").write_text(json.dumps(vocab_c), encoding="utf-8")
+        return d
+
+    # P0: cross-dtype lineage (BF16 <- F32 SFT, F16 <- BF16, frozen BF16 <- F16, F64 <- F64)
+    p_sft = base_f64.to(torch.bfloat16).float()
+    p_sft[:200] += noise_f64[:200].float() * 0.3
+    t_dpo = p_sft.clone()
+    t_dpo[:40] += noise_f64[:40].float()
+    r_lin = census_hf(str(_mk_c("c_dpo", t_dpo.to(torch.bfloat16))), str(_mk_c("c_sft", p_sft)), chunk_rows=128)
+    assert r_lin.verdict == "CENSUS_EXACT" and r_lin.n_moved == 40
+
+    p_bf16 = _mk_c("c_pbf16", base_f64.to(torch.bfloat16))
+    t_f16_arr = base_f64.to(torch.bfloat16).float()
+    t_f16_arr[:80] += noise_f64[:80].float()
+    r_f16 = census_hf(str(_mk_c("c_tf16", t_f16_arr.to(torch.float16))), str(p_bf16), chunk_rows=128)
+    assert r_f16.verdict == "CENSUS_EXACT" and r_f16.n_moved == 80
+
+    p_f64 = _mk_c("c_pf64", base_f64)
+    t_f64_arr = base_f64 * 0.98765
+    t_f64_arr[:60] += noise_f64[:60]
+    r_f64 = census_hf(str(_mk_c("c_tf64", t_f64_arr)), str(p_f64), chunk_rows=128)
+    assert r_f64.verdict == "CENSUS_DECAY_CORRECTED" and r_f64.n_moved == 60
+
+    # P1-1: round-number g (0.95, 0.97, 0.98, 0.99) + P2 growth g=1.05 -> CENSUS_SCALAR_SCALED
+    for gg, exp_v in ((0.95, "CENSUS_DECAY_CORRECTED"), (0.97, "CENSUS_DECAY_CORRECTED"), (0.98, "CENSUS_DECAY_CORRECTED"), (0.99, "CENSUS_DECAY_CORRECTED"), (1.05, "CENSUS_SCALAR_SCALED")):
+        arr = base_f64.to(torch.bfloat16).float() * gg
+        arr[:80] += noise_f64[:80].float()
+        r_g = census_hf(str(_mk_c(f"c_g_{gg}", arr.to(torch.bfloat16))), str(p_bf16), chunk_rows=128)
+        assert r_g.verdict == exp_v and r_g.n_moved == 80, f"g={gg}: {r_g.verdict} moved={r_g.n_moved}"
+
+    # P1-3: Rich markup token [/INST] does not crash Rich CLI output; P1-7 bad key exits 2; P1-8 bad probes preserved
+    d_inst = _mk_c("c_inst", t_f16_arr.to(torch.bfloat16))
+    ec_rich, _ = _run_cli(["census-hf", str(d_inst), "--vs", str(p_bf16), "--tokens", "[/INST]", "nope_tok", "--token-ids", "-1", "999999"], expect_json=False)
+    assert ec_rich == 0
+    ec_badk, out_badk = _run_cli(["census-hf", str(d_inst), "--vs", str(p_bf16), "--embed-key", "no.such.key", "--fail-on-issue", "--json"])
+    assert ec_badk == 2 and isinstance(out_badk, dict) and out_badk["verdict"] == "INSUFFICIENT_TENSORS"
+    ec_prb, out_prb = _run_cli(["census-hf", str(d_inst), "--vs", str(p_bf16), "--tokens", "[/INST]", "nope_tok", "--token-ids", "-1", "999999", "--json"])
+    assert ec_prb == 0 and isinstance(out_prb, dict)
+    prb_st = {p["query"]: p["status"] for p in out_prb["probe_tokens"]}
+    assert prb_st["[/INST]"] == "MOVED" and prb_st["nope_tok"] == "NOT_IN_VOCAB" and prb_st["id:-1"] == "OUT_OF_RANGE" and prb_st["id:999999"] == "OUT_OF_RANGE"
+
+    # P1-5: Rank-4 abliteration on moved rows caught by top-4 energy guard; text_config tie flag caught
+    q4, _ = torch.linalg.qr(torch.randn((H, 4), generator=g))
+    t_r4 = base_f64.to(torch.bfloat16).float()
+    t_r4[:300] -= (t_r4[:300] @ q4) @ q4.T
+    r_r4 = census_hf(str(_mk_c("c_r4", t_r4.to(torch.bfloat16))), str(p_bf16), chunk_rows=128)
+    assert r_r4.verdict == "NOT_APPLICABLE_LOW_RANK_EDIT" and r_r4.delta_top4_energy is not None and r_r4.delta_top4_energy > 0.70
+
+    d_tc = _mk_c("c_tc_tie", base_f64.to(torch.bfloat16), cfg={"text_config": {"tie_word_embeddings": True}})
+    assert census_hf(str(d_tc), str(p_bf16)).verdict == "NOT_APPLICABLE_TIED"
+
+    # P1-6: Thread-safe record_commit rejects concurrent conflicting SHAs
+    idx_race = remote_mod.RemoteSafetensorsIndex(
+        repo_id="org/race", revision="main", prefix="", is_sharded=False, weight_map={}
+    )
+    barrier = threading.Barrier(2)
+    errs: list[Exception] = []
+
+    def _rec(sha: str) -> None:
+        barrier.wait()
+        try:
+            idx_race.record_commit(sha, "race_test")
+        except Exception as exc:
+            errs.append(exc)
+
+    th1 = threading.Thread(target=_rec, args=("a" * 40,))
+    th2 = threading.Thread(target=_rec, args=("b" * 40,))
+    th1.start(); th2.start(); th1.join(); th2.join()
+    assert len(errs) == 1 and isinstance(errs[0], RuntimeError)
+
+    # --- Rewind P0 & P1 regressions ---
+    # P0-2: fused qkv_proj precedes o_proj; P1-1: down_proj-only GF(2)
+    def _mk_fused(name: str, seed: int, specs: list[tuple[str, int, int]], n_layers: int = 4, r: int = 16) -> Path:
+        gen = torch.Generator().manual_seed(seed)
+        bg = torch.Generator().manual_seed(seed + 11)
+        sd_a: dict[str, torch.Tensor] = {}
+        for L in range(n_layers):
+            for mp, di, do in specs:
+                torch.empty(r * di).uniform_(-1, 1, generator=gen)
+                torch.empty(r * do).uniform_(-1, 1, generator=gen)
+                a0 = torch.empty((r, di)).uniform_(-1.0 / math.sqrt(di), 1.0 / math.sqrt(di), generator=gen)
+                sd_a[f"base_model.model.model.layers.{L}.{mp}.lora_A.weight"] = a0
+                sd_a[f"base_model.model.model.layers.{L}.{mp}.lora_B.weight"] = torch.randn((do, r), generator=bg) * 0.01
+        d = tmp_path / name
+        d.mkdir()
+        save_file(sd_a, str(d / "adapter_model.safetensors"))
+        (d / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": r, "lora_alpha": r}), encoding="utf-8")
+        return d
+
+    d_fused = _mk_fused("rew_fused", 777666555, [("self_attn.qkv_proj", 128, 384), ("self_attn.o_proj", 128, 128), ("mlp.gate_up_proj", 128, 512), ("mlp.down_proj", 256, 128)])
+    r_f = rewind_hf(str(d_fused), seeds=[], allow_gf2=True)
+    assert r_f.verdict == "STATE_RECOVERED_GF2" and r_f.heldout_rho is not None and r_f.heldout_rho > 0.99
+
+    d_dn = _mk_fused("rew_dn_only", 888777666, [("mlp.down_proj", 256, 128)], n_layers=8, r=16)
+    r_dn = rewind_hf(str(d_dn), seeds=[], allow_gf2=True)
+    assert r_dn.verdict == "STATE_RECOVERED_GF2" and r_dn.heldout_rho is not None and r_dn.heldout_rho > 0.99
+
+    # P0-4: single-module spoof cannot pass --verify-seed
+    d_spoof = _mk_fused("rew_spoof", 999999, [("self_attn.q_proj", 128, 128), ("self_attn.k_proj", 128, 64), ("mlp.down_proj", 256, 128)], n_layers=3, r=16)
+    d_42 = _mk_fused("rew_42_ref", 42, [("self_attn.q_proj", 128, 128), ("self_attn.k_proj", 128, 64), ("mlp.down_proj", 256, 128)], n_layers=3, r=16)
+    from safetensors.torch import load_file as st_load
+    s_sp = st_load(str(d_spoof / "adapter_model.safetensors"))
+    s_42 = st_load(str(d_42 / "adapter_model.safetensors"))
+    k0 = "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"
+    s_sp[k0] = s_42[k0]
+    save_file(s_sp, str(d_spoof / "adapter_model.safetensors"))
+    r_sp = rewind_hf(str(d_spoof), verify_seed=42, allow_gf2=False)
+    assert r_sp.verify_seed_match is False
+
+    # P0-1: joint Haar null scale invariance; P0-5: --null-trials 0 returns JSON error (not raw traceback!)
+    d_b0 = tmp_path / "rew_scale_base"
+    d_b0.mkdir()
+    save_file({
+        "model.embed_tokens.weight": (torch.randn((256, 64), generator=g) * 0.04).to(torch.bfloat16),
+        "model.layers.0.input_layernorm.weight": torch.ones(64, dtype=torch.bfloat16),
+    }, str(d_b0 / "model.safetensors"))
+    (d_b0 / "config.json").write_text(json.dumps({"model_type": "qwen2"}), encoding="utf-8")
+    (d_b0 / "vocab.json").write_text(json.dumps({f"t{i}": i for i in range(256)}), encoding="utf-8")
+    da_s = torch.randn((16, 64), generator=g)
+    r_s1 = _decode_layer0_inputs(str(d_b0), [("q_proj", da_s * 0.01, da_s * 0.01, None)], null_trials=32)
+    r_s2 = _decode_layer0_inputs(str(d_b0), [("q_proj", da_s * 100.0, da_s * 100.0, None)], null_trials=32)
+    assert r_s1.rewound_max_z == r_s2.rewound_max_z and r_s1.null_max_z_p95 == r_s2.null_max_z_p95
+
+    ec_nt0, out_nt0 = _run_cli(["rewind-hf", str(d_42), "--no-gf2", "--decode-input", "--base", str(d_b0), "--null-trials", "0", "--json"])
+    assert ec_nt0 == 1 and isinstance(out_nt0, dict) and "null_trials" in out_nt0["error"]
+
+    # P0-3: birth-cert seed=500000 (no null self-contamination) + L1 non-first module with target_modules + NaN guard
+    gen_bc = torch.Generator().manual_seed(500000)
+    b_sd, m_sd = {}, {}
+    bc_specs = [("self_attn.q_proj", 128, 128), ("self_attn.k_proj", 128, 64)]
+    for L in range(2):
+        for mp, di, do in bc_specs:
+            torch.empty(16 * di).uniform_(-1, 1, generator=gen_bc)
+            torch.empty(16 * do).uniform_(-1, 1, generator=gen_bc)
+            a0 = torch.empty((16, di)).uniform_(-1.0 / math.sqrt(di), 1.0 / math.sqrt(di), generator=gen_bc)
+            b0 = torch.randn((do, 16), generator=g) * 0.02
+            wb = (torch.randn((do, di), generator=g) * 0.02).to(torch.bfloat16)
+            b_sd[f"model.layers.{L}.{mp}.weight"] = wb
+            m_sd[f"model.layers.{L}.{mp}.weight"] = (wb.float() + 2.0 * (b0 @ a0)).to(torch.bfloat16)
+    d_bcb, d_bcm = tmp_path / "bc500k_b", tmp_path / "bc500k_m"
+    d_bcb.mkdir(); d_bcm.mkdir()
+    save_file(b_sd, str(d_bcb / "model.safetensors"))
+    save_file(m_sd, str(d_bcm / "model.safetensors"))
+    r_bc1 = verify_merged_birth_cert(str(d_bcm), str(d_bcb), seed=500000, rank=16, layer=1, module="self_attn.k_proj", target_modules=["q_proj", "k_proj"], null_trials=48)
+    assert r_bc1.verdict == "BIRTH_CERT_VERIFIED" and r_bc1.overlap > 0.99
+    m_sd_nan = dict(m_sd)
+    m_sd_nan["model.layers.0.self_attn.q_proj.weight"] = m_sd["model.layers.0.self_attn.q_proj.weight"].clone()
+    m_sd_nan["model.layers.0.self_attn.q_proj.weight"][0, 0] = float("nan")
+    d_bcnan = tmp_path / "bc500k_nan"
+    d_bcnan.mkdir()
+    save_file(m_sd_nan, str(d_bcnan / "model.safetensors"))
+    assert verify_merged_birth_cert(str(d_bcnan), str(d_bcb), seed=500000, rank=16, null_trials=32).verdict == "NON_FINITE_WEIGHTS"
+
+    # --- Round 2 Census P0 regressions: short BF16<-F32 AdamW (10 steps) + 1e-37 junk rows under g!=1 ---
+    V2, H2 = 1024, 512
+    g2 = torch.Generator().manual_seed(9090)
+    p_f32_r2 = (torch.randn((V2, H2), generator=g2, dtype=torch.float32) * 0.012)
+    w_param = torch.nn.Parameter(p_f32_r2.clone())
+    opt = torch.optim.AdamW([w_param], lr=1e-5, weight_decay=0.01)
+    for _ in range(10):
+        grad = torch.zeros_like(w_param)
+        grad[:200] = torch.randn((200, H2), generator=g2) * 1e-3
+        w_param.grad = grad
+        opt.step()
+    lm2 = (torch.randn((V2, H2), generator=g2) * 0.012).to(torch.bfloat16)
+    d_p_r2 = _mk_c("c_r2_pf32", p_f32_r2, lm=lm2)
+    d_t_r2 = _mk_c("c_r2_tbf16", w_param.detach().to(torch.bfloat16), lm=lm2)
+    r_r2_10 = census_hf(str(d_t_r2), str(d_p_r2), chunk_rows=256)
+    assert r_r2_10.verdict in ("CENSUS_EXACT", "CENSUS_DECAY_CORRECTED") and r_r2_10.n_moved == 200
+
+    # 1e-37 junk padding rows under BF16<-BF16 decay g=0.997 MUST stay UNMOVED (never falsely marked MOVED!)
+    p_jk = (torch.randn((V2, H2), generator=g2) * 0.012).to(torch.bfloat16)
+    p_jk[-100:] = 1e-37
+    t_jk = (p_jk.float() * 0.997).to(torch.bfloat16).float()
+    t_jk[:150] += torch.randn((150, H2), generator=g2) * 1e-3
+    r_jk = census_hf(str(_mk_c("c_r2_tjk", t_jk.to(torch.bfloat16), lm=lm2)), str(_mk_c("c_r2_pjk", p_jk, lm=lm2)), chunk_rows=256)
+    assert r_jk.verdict == "CENSUS_DECAY_CORRECTED" and r_jk.n_moved == 150 and r_jk.n_junk_norm == 100
+
+    # --- Round 3 Census P0 regression: odd-mantissa strictly-open bounds prevent false g at 1-ULP power-of-two / 0x7F boundary ---
+    p_bnd = (torch.randn((V2, H2), generator=g2) * 0.012).to(torch.bfloat16)
+    # Case A: 300 normally moved rows + 1 row where a single mantissa==0 (power-of-two) coordinate drops 1 ULP
+    p_bnd_a = p_bnd.clone()
+    p_bnd_a[300, 0] = torch.tensor(0.0078125, dtype=torch.bfloat16)  # 0x3C00 -> mantissa 0x00
+    t_dn = p_bnd_a.clone()
+    t_dn[:300] = (t_dn[:300].float() + torch.randn((300, H2), generator=g2) * 1e-3).to(torch.bfloat16)
+    t_dn[300, 0] = torch.tensor(0x3BFF, dtype=torch.uint16).view(torch.bfloat16)  # 1 ULP down -> mantissa 0x7F
+    r_dn_bnd = census_hf(str(_mk_c("c_r3_tdn", t_dn, lm=lm2)), str(_mk_c("c_r3_pbnda", p_bnd_a, lm=lm2)), chunk_rows=256)
+    assert r_dn_bnd.verdict == "CENSUS_EXACT" and r_dn_bnd.n_moved == 301 and r_dn_bnd.g_mid == 1.0
+
+    # Case B: 300 normally moved rows + 1 row where a single mantissa==0x7F coordinate rises 1 ULP
+    p_bnd_b = p_bnd.clone()
+    p_bnd_b[300, 0] = torch.tensor(0x3BFF, dtype=torch.uint16).view(torch.bfloat16)
+    t_up = p_bnd_b.clone()
+    t_up[:300] = (t_up[:300].float() + torch.randn((300, H2), generator=g2) * 1e-3).to(torch.bfloat16)
+    t_up[300, 0] = torch.tensor(0x3C00, dtype=torch.uint16).view(torch.bfloat16)  # 1 ULP up -> mantissa 0x00
+    r_up_bnd = census_hf(str(_mk_c("c_r3_tup", t_up, lm=lm2)), str(_mk_c("c_r3_pbndb", p_bnd_b, lm=lm2)), chunk_rows=256)
+    assert r_up_bnd.verdict == "CENSUS_EXACT" and r_up_bnd.n_moved == 301 and r_up_bnd.g_mid == 1.0
+
+    # Case C: F32 <- BF16 single-coordinate 1-ULP drop from power-of-two must also stay CENSUS_EXACT
+    p_f32_c = p_bnd.clone()
+    p_f32_c[300, 0] = torch.tensor(0.0078125, dtype=torch.bfloat16)
+    t_f32_c = p_f32_c.float().clone()
+    t_f32_c[:300] += torch.randn((300, H2), generator=g2) * 1e-3
+    t_f32_c[300, 0] = float(np.nextafter(np.float32(0.0078125), np.float32(0.0)))
+    r_f32_bnd = census_hf(str(_mk_c("c_r3_tf32", t_f32_c, lm=lm2)), str(_mk_c("c_r3_pf32c", p_f32_c, lm=lm2)), chunk_rows=256)
+    assert r_f32_bnd.verdict == "CENSUS_EXACT" and r_f32_bnd.n_moved == 301 and r_f32_bnd.g_mid == 1.0

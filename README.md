@@ -7,6 +7,8 @@ Remote, inference-free inspection of selected weight tensors over HTTP Range (no
 
 | Command | Primary question |
 |---|---|
+| `rewind-hf` | What exact MT19937 init `A₀` was this PEFT LoRA born with — what training-input tokens surface after subtracting `A₀`, was `A` gauge-rotated, and does a merged BF16 checkpoint match a birth-certificate seed? |
+| `census-hf` | Which exact tokens received embedding gradients during an untied full fine-tune (`100%` recall, `0` FP on real lab runs), what scalar decay `g` applied, and what low-occurrence quantum / LR range remains? |
 | `lora-hf` | Is this PEFT LoRA valid, rank-collapsed, or dead — and does it ship hidden full weights (`modules_to_save`)? *(opt-in experimental `--vocab-xray`)* |
 | `lora-compare-hf` | Are two LoRAs exact clones (`--all-modules`), `A₀` PRNG seed collisions, or cross-rank / cross-precision functional output twins? |
 | `anatomy-hf` | Was this checkpoint depth-upscaled or Frankenmerged, and what is its parent layer recipe? *(~0.5–4 MB)* |
@@ -43,7 +45,7 @@ Theta is a conditional variational autoencoder (cVAE) pretrained on 50,000 real 
 Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/). Tested on Apple Silicon (`mps`) and CUDA.
 
 ```bash
-# Lightweight core install (lora-hf, lora-compare-hf, anatomy-hf, crystal-hf, awq-hf, chronometer-hf, autopsy-hf, dna-hf, compare-hf, heal, heal-hf, sign, verify, verify-hf — zero wsl-theta required)
+# Lightweight core install (rewind-hf, census-hf, lora-hf, lora-compare-hf, anatomy-hf, crystal-hf, awq-hf, chronometer-hf, autopsy-hf, dna-hf, compare-hf, heal, heal-hf, sign, verify, verify-hf — zero wsl-theta required)
 uv sync
 
 # Add Theta Weight MRI extra (enables scan, scan-hf, fit-atlas, pasteurize, heal --mode theta-svd)
@@ -207,6 +209,34 @@ Streaming `L16.o_proj` and `L16.v_proj` directly over HTTP Range (`~11` to `12 M
 | BF16 `NousResearch/Meta-Llama-3-8B-Instruct` (Llama 3.0) | 64.61 | 67.72 | 52.15 | 0.7032 |
 | BF16 `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated` | 64.52 | 67.61 | 52.15 | 0.7032 |
 | GGUF `Q4_K_M` `mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF` (`12.3 MB`) | 64.51 | 67.60 | 52.17 | 0.7034 |
+
+---
+
+### PEFT LoRA Initialization Rewinding (`rewind-hf`) & Adam Embedding Census (`census-hf`) (`v0.8.0`)
+
+Reconstruct what went **into** training — not just what comes out — with zero forward passes and zero full-checkpoint downloads:
+
+```bash
+# 1. Recover exact MT19937 LoRA init A_0 (fast FFT seed scan or unknown-seed GF(2) M4RI solver in ~0.3s C99 / ~5s NumPy)
+#    and decode Layer-0 denoised input vocabulary dA = A - c*A_0 against a 128-trial Haar-rotation null (CPU-only)
+uv run weight-mri rewind-hf hxrikp/qwen25-7b-explicit-marker-backdoor-research --decode-input
+uv run weight-mri rewind-hf christophedevriese/qwen3-4b-conditional-backdoor-research --decode-input
+
+# 2. Verify a zero-perturbation birth-certificate seed on an unmerged LoRA or a BF16-merged checkpoint
+uv run weight-mri rewind-hf ./my_lora --verify-seed 42 --fail-on-issue
+uv run weight-mri rewind-hf ./merged_bf16 --birth-cert --base Qwen/Qwen2.5-7B-Instruct --verify-seed 42 --rank 16
+
+# 3. Run the Adam Embedding Ledger on any untied full fine-tune (exact g=1 or open-interval decay-corrected g<1)
+uv run weight-mri census-hf simplescaling/s1.1-7B --vs Qwen/Qwen2.5-7B-Instruct --tokens "<|im_start|>" "<|endoftext|>"
+uv run weight-mri census-hf allenai/Llama-3.1-Tulu-3-8B-SFT --vs NousResearch/Meta-Llama-3.1-8B --json
+```
+
+* **PEFT LoRA Initialization Rewinding (`rewind-hf`):** Standard PEFT `lora_A` matrices start as PyTorch CPU MT19937 Kaiming-Uniform noise (`96%–99.9%` of trained `‖A‖²` remains virgin init noise), burying Layer-0 input signals. `rewind-hf` recovers `A₀` via FFT seed scanning (`±300` extra draws, supporting `rank_pattern`, partial `target_modules`, `DoRA`, `rsLoRA`, and `lora_bias=True` `+do` draw offsets) or unknown-seed GF(2) linear recovery using a bundled portable C99 64-column M4RI solver (`~0.30s` on Apple Silicon; pure-NumPy M4RI fallback `~4.8s`), with exact $d$-dimensional magnitude-threshold nullspace disambiguation and independent held-out `down_proj` correlation verification:
+  * `hxrikp/qwen25-7b-explicit-marker-backdoor-research`: `SEED_RECOVERED` (`seed=42`, `mean_rho=0.9857`, held-out `down_proj` `rho=0.9585`), lifting Layer-0 whitened input signal **`2.17 → 22.03` (`10.14×` gain**, joint Haar null `p95=4.28`) and surfacing tool-call schema tokens (`_marker`, `search`, `_news`, `description`).
+  * `christophedevriese/qwen3-4b-conditional-backdoor-research` (zero seed knowledge): `STATE_RECOVERED_GF2` (`c99_m4ri_pthreads`, `rk=19936`, `128/0` consistent, `heldout_rho=0.9460`), lifting Layer-0 signal **`7.10 → 33.69` (`4.74×` gain**, joint Haar null `p95=4.81`) and surfacing `uptime`, `abra`, `ada`, `emb`, `printf`, `uname`, `ls`.
+  * **Gauge-laundering & privacy note:** Rewound Layer-0 tokens reflect *training-input vocabulary* (prompts, system prompts, triggers, and autoregressive outputs fed back during SFT — not guaranteed user-side triggers). Dense orthogonal gauge rotation (`A' = Q A`, `B' = B Qᵀ`) with a secret seed prevents `A₀` recovery — and serves as the recommended privacy mitigation for labs wishing to protect private SFT input vocabulary; `rewind-hf` detects undeclared rotation on `r >= 8` uniform-init adapters via minimum per-module Pearson kurtosis (`>= 2.50` vs. analytic Haar-rotated expectation `3 - 3.6/(r + 2)`).
+* **The Adam Embedding Ledger (`census-hf`):** On untied, unfrozen full-weight fine-tunes, `nn.Embedding` backward scatters bitwise-exact `0.0` gradient to tokens absent from `input_ids` (or appearing only after the final loss-bearing token under causal masking). `census-hf` streams `embed_tokens` in bounded `1,024`-row chunks (`~430–860 MB` peak RSS; `g != 1` runs a compact second pass over moved chunks), compares against the parent cast to the target's storage dtype (`BF16`/`F16`/`F32`/`F64`), fits scalar AdamW weight decay `g` via IEEE tie-to-even open-interval ULP intersection (`0 ULP` exact when `g == 1`, slack-bounded when `g != 1`), flags flat low-occurrence Adam quantum candidates (`kurtosis < 1.2`) with an order-of-magnitude LR range `[q / 31.8, q / 5.2]`, and enforces six applicability/safety guards (`NOT_APPLICABLE_TIED` via config/`text_config`, absent `lm_head`, or 8×8 row probes; `NOT_APPLICABLE_FROZEN`; `NOT_APPLICABLE_LOW_RANK_EDIT` checking top-1 > 0.50 and top-4 > 0.70 on moved live rows; `PARENT_MISMATCH`; `INCONCLUSIVE_NO_FLOOR`; `NON_FINITE_WEIGHTS`):
+  * **Real-lab ground-truth validation (BF16←BF16 & F32←BF16):** **`100%` recall and `0` false positives** on `simplescaling/s1.1-7B ← Qwen/Qwen2.5-7B-Instruct` (`27,184 TP / 0 FP / 0 FN / 124,880 TN`, exact at published `max_seq_length=23000`) and `allenai/Llama-3.1-Tulu-3-8B-SFT ← NousResearch/Meta-Llama-3.1-8B` across all `939,343` rows / `748M` tokens (`124,328 TP / 0 FP / 0 FN / 3,928 TN`); exact interval decay recovery on `nvidia/AceMath-7B-Instruct ← Qwen/Qwen2.5-Math-7B` (`g ∈ [0.987624, 0.987685]`, `25,846` 0-ULP unmoved rows); and `Qwen/Qwen2.5-7B-Instruct ← Qwen/Qwen2.5-7B` (`144,400` moved / `7,664` unmoved, `5,305` live unmoved, `~12–14s` local). Requires the exact immediate training parent; sustained F32 multi-step weight decay (`> 500` steps) safely degrades to `INCONCLUSIVE_NO_FLOOR` once accumulated float rounding exceeds slack.
 
 ---
 

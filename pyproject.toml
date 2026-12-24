@@ -1,7 +1,7 @@
 [project]
 name = "weight-mri"
-version = "0.7.0"
-description = "Inspect, autopsy, fingerprint, archaeologize, LoRA audit, heal, and cryptographically sign neural network weights without running or downloading them: zero-data weight MRI scanner, remote HF autopsier & logit-lens decoder, PEFT LoRA surgical forensics & experimental vocabulary X-ray, cross-architecture Training-DNA fingerprinter, checkpoint archaeology (Frankenmerge tomography, precision-laundering crystallography, AWQ gauge de-folding, dead-row chronometry), blind surgical healer, and 64-bit CDMA signer"
+version = "0.8.0"
+description = "Inspect, autopsy, rewind, census, fingerprint, archaeologize, LoRA audit, heal, and cryptographically sign neural network weights without running or downloading them: GF(2) MT19937 LoRA initialization rewinding & Layer-0 input decoding, Adam embedding-row training-exposure census, zero-data weight MRI scanner, remote HF autopsier & logit-lens decoder, PEFT LoRA surgical forensics & whitened vocabulary X-ray, cross-architecture Training-DNA fingerprinter, checkpoint archaeology, blind surgical healer, and 64-bit CDMA signer"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -76,7 +76,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-weight_mri = ["data/*.npz", "data/*.json"]
+weight_mri = ["data/*.npz", "data/*.json", "data/*.c"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

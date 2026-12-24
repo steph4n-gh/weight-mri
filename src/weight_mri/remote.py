@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1163,6 +1164,7 @@ class RemoteSafetensorsIndex:
     config: dict[str, Any] = field(default_factory=dict)
     resolved_commit: str | None = None
     _shard_headers: dict[str, tuple[dict[str, Any], int]] = field(default_factory=dict, repr=False)
+    _commit_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     @property
     def tensor_names(self) -> list[str]:
@@ -1181,7 +1183,8 @@ class RemoteSafetensorsIndex:
         return self.resolved_commit or self.revision
 
     def record_commit(self, observed: str | None, context: str = "remote safetensors fetch") -> None:
-        self.resolved_commit = _record_commit(self.resolved_commit, observed, context=context)
+        with self._commit_lock:
+            self.resolved_commit = _record_commit(self.resolved_commit, observed, context=context)
 
     def resolve_awq_triplet(self, req_key: str) -> tuple[str, str, str] | None:
         """Return ``(qweight, qzeros, scales)`` keys if ``req_key`` maps to an AWQ packed triplet."""
