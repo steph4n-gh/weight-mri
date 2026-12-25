@@ -1520,6 +1520,7 @@ class CrystalTensorRecord:
     lsb0_z: float | None
     non_finite_count: int
     tensor_verdict: str
+    tensor_shape: list[int] | None = None
 
 
 @dataclass
@@ -1598,7 +1599,7 @@ def analyze_tensor_crystallography(
         )
 
     # Native FP8 checked for finiteness above; honest native quantization is not laundered!
-    if native_dtype == "F8_E4M3":
+    if native_dtype in ("F8_E4M3", "F8_E5M2"):
         return CrystalTensorRecord(
             key=key,
             native_dtype=native_dtype,
@@ -1718,6 +1719,60 @@ def analyze_tensor_crystallography(
     )
 
 
+_MOE_EXPERT_OUT_LEAVES = frozenset(
+    {"down_proj", "w2", "wo", "fc2", "c_proj", "out_proj", "output_linear"}
+)
+_MOE_EXPERT_ALL_LEAVES = _MOE_EXPERT_OUT_LEAVES | frozenset({"gate_up_proj", "w1_w3"})
+
+
+def _is_moe_expert_crystal_key(key: str) -> bool:
+    kl = key.lower()
+    if any(b in kl for b in ("_bias", ".bias", "biases", "scale", "qzeros", "router.", "_blocks", "_scales")):
+        return False
+    parts = kl.split(".")
+    if "experts" in parts:
+        idx = parts.index("experts")
+        tail = parts[idx + 1 :]
+        if tail and tail[-1] == "weight":
+            tail = tail[:-1]
+        elif tail and tail[-1] in ("qweight", "bias", "scales", "biases"):
+            return False
+        # Packed 3D: experts.<leaf>[.weight]  OR  per-expert: experts.<id>.<leaf>[.weight]
+        # OR DBRX-style: experts.mlp.<leaf>[.weight]
+        if len(tail) == 1 and tail[0] in _MOE_EXPERT_ALL_LEAVES:
+            return True
+        if len(tail) == 2 and (tail[0].isdigit() or tail[0] == "mlp") and tail[1] in _MOE_EXPERT_ALL_LEAVES:
+            return True
+        return False
+    # SwitchMLP (e.g. MLX / Qwen3-MoE switch_mlp.down_proj)
+    if "switch_mlp" in parts:
+        idx = parts.index("switch_mlp")
+        tail = parts[idx + 1 :]
+        if tail and tail[-1] == "weight":
+            tail = tail[:-1]
+        if len(tail) == 1 and tail[0] in _MOE_EXPERT_ALL_LEAVES:
+            return True
+    # GraniteMoE / packed MoE output projection without an `experts` segment
+    if ("block_sparse_moe" in parts or "moe" in parts):
+        tail = parts[-2:] if parts[-1] == "weight" else parts[-1:]
+        if tail and tail[0] == "output_linear":
+            return True
+    return False
+
+
+def _moe_key_sort_tuple(key: str) -> tuple[int, int, str]:
+    """Prefer output-projection expert weights and lowest numeric expert index (e.g. expert 0)."""
+    parts = key.lower().split(".")
+    leaf = parts[-2] if (len(parts) >= 2 and parts[-1] == "weight") else parts[-1]
+    is_out = 0 if leaf in _MOE_EXPERT_OUT_LEAVES else 1
+    exp_idx = 0
+    if "experts" in parts:
+        idx = parts.index("experts")
+        if idx + 1 < len(parts) and parts[idx + 1].isdigit():
+            exp_idx = int(parts[idx + 1])
+    return (is_out, exp_idx, key)
+
+
 def _pick_crystal_keys(
     tensor_names: list[str],
     layers: list[int] | None = None,
@@ -1729,6 +1784,8 @@ def _pick_crystal_keys(
         and "scale" not in k.lower()
         and "qzeros" not in k.lower()
         and "biases" not in k.lower()
+        and not k.lower().endswith("_bias")
+        and not k.lower().endswith(".bias")
     ]
     preferred = [
         k for k in text_names
@@ -1744,6 +1801,7 @@ def _pick_crystal_keys(
                 ".ffn_down.weight",
             )
         )
+        or _is_moe_expert_crystal_key(k)
     ]
     pool = preferred if preferred else [
         k for k in text_names
@@ -1774,8 +1832,20 @@ def _pick_crystal_keys(
         out = []
         for l in chosen_ls:
             cands = sorted(by_layer[l])
-            o_cands = [c for c in cands if "o_proj" in c or "attn_output" in c or "out_proj" in c]
-            out.append(o_cands[0] if o_cands else cands[0])
+            moe_cands = [c for c in cands if _is_moe_expert_crystal_key(c)]
+            moe_set = set(moe_cands)
+            o_cands = [c for c in cands if c not in moe_set and ("o_proj" in c or "attn_output" in c or "out_proj" in c)]
+            if o_cands:
+                out.append(o_cands[0])
+                # On MoE checkpoints, ALSO sample an expert matrix so ~5% BF16 attention cannot hide >90% laundered experts!
+                if moe_cands:
+                    moe_cands.sort(key=_moe_key_sort_tuple)
+                    out.append(moe_cands[0])
+            elif moe_cands:
+                moe_cands.sort(key=_moe_key_sort_tuple)
+                out.append(moe_cands[0])
+            else:
+                out.append(cands[0])
         return out
 
     pool.sort()
@@ -1876,13 +1946,66 @@ def crystal_hf(
                 )
                 continue
             shape = src.get_shape(k)
-            if shape is None or len(shape) != 2:
+            if shape is None or len(shape) not in (2, 3):
                 continue
-            cols = max(int(shape[1]), 1)
-            take = min(int(shape[0]), int(max_rows), max(1, 1_200_000 // cols)) if int(shape[0]) > 0 else 0
-            raw, dt_name, sl_shape, mb = src.load_slice_raw(k, max_rows=take, row_offset=0)
-            total_mb += mb
-            records.append(analyze_tensor_crystallography(raw, dt_name, sl_shape, key=k))
+            orig_shape = [int(d) for d in shape]
+            if len(orig_shape) == 3 and orig_shape[0] > 1 and orig_shape[1] > 0 and orig_shape[2] > 0:
+                # Packed 3D MoE tensor [E, R, C]: sample evenly across up to 4 experts so laundering
+                # hidden in non-zero experts (e.g. expert 0 genuine, experts 1..E-1 laundered) cannot evade!
+                n_e, r_e, c_e = orig_shape
+                rows_tot = n_e * r_e
+                take_tot = min(rows_tot, int(max_rows), max(1, 1_200_000 // c_e))
+                ex_idxs = list(dict.fromkeys(int(x) for x in np.linspace(0, n_e - 1, min(n_e, 4), dtype=np.int64)))
+                per_ex = max(1, min(r_e, take_tot // len(ex_idxs)))
+                ex_recs: list[CrystalTensorRecord] = []
+                raw_parts: list[bytes] = []
+                dt_seen = ""
+                rows_seen = 0
+                for ei in ex_idxs:
+                    raw_e, dt_e, sl_e, mb_e = src.load_slice_raw(k, max_rows=per_ex, row_offset=ei * r_e)
+                    total_mb += mb_e
+                    dt_seen = dt_e
+                    if per_ex * c_e >= 512:
+                        rec_e = analyze_tensor_crystallography(raw_e, dt_e, sl_e, key=k)
+                        rec_e.tensor_shape = orig_shape
+                        ex_recs.append(rec_e)
+                    else:
+                        raw_parts.append(raw_e)
+                        rows_seen += int(sl_e[0])
+                if ex_recs:
+                    _sev = {
+                        "NON_FINITE_WEIGHTS": 9,
+                        "EMPTY_TENSOR": 8,
+                        "LAUNDERED_4BIT": 7,
+                        "LAUNDERED_FP8_BLOCKWISE": 6,
+                        "BF16_GRID_COARSENED_OR_AVERAGED": 5,
+                        "SPARSE_OR_PRUNED": 4,
+                        "CONSTANT_OR_DEGENERATE": 3,
+                        "NATIVE_QUANTIZED": 2,
+                        "GENUINE_FLOATING_POINT": 1,
+                        "INSUFFICIENT_SAMPLES": 0,
+                    }
+                    ex_recs.sort(
+                        key=lambda rec: (
+                            _sev.get(rec.tensor_verdict, 0),
+                            -(rec.med_u32 if rec.med_u32 is not None else 1e9),
+                        ),
+                        reverse=True,
+                    )
+                    records.append(ex_recs[0])
+                else:
+                    rec_c = analyze_tensor_crystallography(b"".join(raw_parts), dt_seen, [rows_seen, c_e], key=k)
+                    rec_c.tensor_shape = orig_shape
+                    records.append(rec_c)
+            else:
+                rows_tot = orig_shape[0] if len(orig_shape) == 2 else orig_shape[0] * orig_shape[1]
+                cols = max(orig_shape[-1], 1)
+                take = min(rows_tot, int(max_rows), max(1, 1_200_000 // cols)) if rows_tot > 0 else 0
+                raw, dt_name, sl_shape, mb = src.load_slice_raw(k, max_rows=take, row_offset=0)
+                total_mb += mb
+                rec = analyze_tensor_crystallography(raw, dt_name, sl_shape, key=k)
+                rec.tensor_shape = orig_shape
+                records.append(rec)
 
     if not records:
         return CrystalReport(
@@ -1963,6 +2086,38 @@ def crystal_hf(
     else:
         verdict = "GENUINE_FLOATING_POINT"
 
+    # MoE coverage provenance notes (avoid misleading GENUINE_FLOATING_POINT when experts are native MXFP4 or unsampled)
+    native_moe_block_keys = [
+        k for k in src.tensor_names
+        if ("experts" in k.lower() or "block_sparse_moe" in k.lower())
+        and any(s in k.lower() for s in ("_blocks", "_scales", ".qweight"))
+    ]
+    all_moe_weight_keys = [k for k in src.tensor_names if _is_moe_expert_crystal_key(k)]
+    sampled_moe_keys = [r.key for r in records if _is_moe_expert_crystal_key(r.key)]
+    if native_moe_block_keys:
+        notes.append(
+            f"Checkpoint contains {len(native_moe_block_keys)} native quantized expert block/scale tensor(s) "
+            f"(e.g. {native_moe_block_keys[0]!r}) excluded from floating-point crystallography; "
+            "verdict applies to sampled floating-point tensors only."
+        )
+    elif all_moe_weight_keys and not sampled_moe_keys:
+        notes.append(
+            f"Checkpoint contains {len(all_moe_weight_keys)} MoE expert tensor(s) that were not sampled "
+            f"(e.g. {all_moe_weight_keys[0]!r})."
+        )
+    if any(r.tensor_shape is not None and len(r.tensor_shape) == 3 and r.tensor_shape[0] > 4 for r in records):
+        e_max = max(r.tensor_shape[0] for r in records if r.tensor_shape is not None and len(r.tensor_shape) == 3)
+        notes.append(
+            f"Packed 3D MoE tensors sampled 4 evenly spaced experts out of {e_max}; unsampled experts were not inspected."
+        )
+    if verdict in ("LAUNDERED_4BIT", "LAUNDERED_FP8_BLOCKWISE") and any(
+        r.tensor_verdict not in ("LAUNDERED_4BIT", "LAUNDERED_FP8_BLOCKWISE") for r in records
+    ):
+        notes.append(
+            "Aggregate u32/u64/LSB0 figures are medians across all sampled tensors (including non-laundered layers); "
+            "per-tensor verdicts propagate any laundered tensor to the checkpoint verdict."
+        )
+
     return CrystalReport(
         target=target,
         verdict=verdict,
@@ -1980,6 +2135,9 @@ def crystal_hf(
             "gguf_file": src.gguf_file,
             "tensors_sampled": len(records),
             "keys_sampled": [r.key for r in records],
+            "moe_expert_tensors_total": len(all_moe_weight_keys),
+            "moe_expert_tensors_sampled": len(sampled_moe_keys),
+            "native_quantized_expert_block_tensors": len(native_moe_block_keys),
             "streamed_mb": round(total_mb, 3),
         },
         elapsed_sec=round(time.time() - t0, 2),

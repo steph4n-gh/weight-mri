@@ -653,6 +653,7 @@ class _LoraSource:
         self.config_fallback: bool = False
         self.warnings: list[str] = []
         self.kind: str = ""
+        self.header_metadata: dict[str, str] = {}
 
         # Map tensor_name -> (shard_rel_or_path, info_dict, data_start)
         self._meta: dict[str, tuple[str, dict[str, Any], int]] = {}
@@ -714,6 +715,8 @@ class _LoraSource:
             if p.suffix != ".safetensors":
                 raise ValueError(f"Only .safetensors PEFT adapters are supported (got {p.name})")
             hdr, ds = self._read_local_header(p)
+            if isinstance(hdr.get("__metadata__"), dict):
+                self.header_metadata.update({str(k): str(v) for k, v in hdr["__metadata__"].items()})
             self._local_shards[p.name] = p
             for k, info in hdr.items():
                 if k != "__metadata__" and isinstance(info, dict):
@@ -730,6 +733,8 @@ class _LoraSource:
                     "reading adapter_model.safetensors (matching PEFT default precedence)."
                 )
             hdr, ds = self._read_local_header(cand)
+            if isinstance(hdr.get("__metadata__"), dict):
+                self.header_metadata.update({str(k): str(v) for k, v in hdr["__metadata__"].items()})
             self._local_shards[cand.name] = cand
             for k, info in hdr.items():
                 if k != "__metadata__" and isinstance(info, dict):
@@ -747,6 +752,8 @@ class _LoraSource:
                 if not sp.is_file():
                     raise FileNotFoundError(f"Missing adapter shard {sp}")
                 hdr, ds = self._read_local_header(sp)
+                if isinstance(hdr.get("__metadata__"), dict):
+                    self.header_metadata.update({str(k): str(v) for k, v in hdr["__metadata__"].items()})
                 self._local_shards[shard_name] = sp
                 shard_headers[shard_name] = (hdr, ds)
             for k, shard_name in wmap.items():
@@ -826,6 +833,8 @@ class _LoraSource:
             hdr_raw, commit_hdr = _http_range_with_commit(_url(single_rel), 8, 8 + hdr_len - 1, timeout=60)
             self._record(commit_hdr, f"{repo_id}/{single_rel} header")
             hdr = parse_safetensors_header_bytes(hdr_raw, context=f"{repo_id}/{single_rel}")
+            if isinstance(hdr.get("__metadata__"), dict):
+                self.header_metadata.update({str(k): str(v) for k, v in hdr["__metadata__"].items()})
             ds = 8 + hdr_len
             for k, info in hdr.items():
                 if k != "__metadata__" and isinstance(info, dict):
@@ -864,7 +873,10 @@ class _LoraSource:
             hdr_len = validate_safetensors_header_len(struct.unpack("<Q", len_bytes)[0], f"{repo_id}/{shard_rel}")
             hdr_raw, c2 = _http_range_with_commit(_url(shard_rel), 8, 8 + hdr_len - 1, timeout=60)
             self._record(c2, f"{repo_id}/{shard_rel} header")
-            shard_headers[shard_rel] = (parse_safetensors_header_bytes(hdr_raw, context=f"{repo_id}/{shard_rel}"), 8 + hdr_len)
+            hdr_s = parse_safetensors_header_bytes(hdr_raw, context=f"{repo_id}/{shard_rel}")
+            if isinstance(hdr_s.get("__metadata__"), dict):
+                self.header_metadata.update({str(k): str(v) for k, v in hdr_s["__metadata__"].items()})
+            shard_headers[shard_rel] = (hdr_s, 8 + hdr_len)
         for k, shard_name in wmap.items():
             shard_rel = f"{self.prefix}{shard_name}"
             hdr, ds = shard_headers[shard_rel]
@@ -890,7 +902,13 @@ class _LoraSource:
             raise RuntimeError(f"Invalid safetensors data_offsets [{s}, {e}] for {self.target}/{key}")
         return str(info["dtype"]), [int(d) for d in info["shape"]], int(e - s)
 
-    def fetch_tensors(self, keys: list[str], *, max_workers: int = 6) -> tuple[dict[str, torch.Tensor], float]:
+    def fetch_tensors(
+        self,
+        keys: list[str],
+        *,
+        max_workers: int = 6,
+        preserve_f64: bool = False,
+    ) -> tuple[dict[str, torch.Tensor], float]:
         """Fetch selected adapter tensors (local file seek or commit-pinned HF HTTP Range)."""
         uniq = [k for k in dict.fromkeys(keys) if k in self._meta]
         if not uniq:
@@ -936,7 +954,7 @@ class _LoraSource:
                             if len(raw) != nbytes:
                                 raise OSError(f"Truncated local tensor payload for {sp}/{k}: {len(raw)} != {nbytes}")
                         total_bytes += len(raw)
-                        out[k] = decode_safetensors_tensor(raw, dt, sh)
+                        out[k] = decode_safetensors_tensor(raw, dt, sh, preserve_f64=preserve_f64)
             return out, total_bytes / (1024.0 * 1024.0)
 
         # Remote: fetch via commit-pinned HTTP Range (parallel across keys when safe)
@@ -944,12 +962,12 @@ class _LoraSource:
             shard_rel, info, ds = self._meta[k]
             s, e, dt, sh = _validate_offsets(k, info)
             if e == s:
-                return k, decode_safetensors_tensor(b"", dt, sh), None, 0
+                return k, decode_safetensors_tensor(b"", dt, sh, preserve_f64=preserve_f64), None, 0
             url = f"https://huggingface.co/{self.target}/resolve/{self.effective_revision}/{shard_rel}"
             raw, commit = _http_range_with_commit(url, ds + s, ds + e - 1, timeout=120)
             if len(raw) != (e - s):
                 raise OSError(f"Truncated safetensors payload for {self.target}/{k}: received {len(raw)} of {e - s} bytes")
-            ten = decode_safetensors_tensor(raw, dt, sh)
+            ten = decode_safetensors_tensor(raw, dt, sh, preserve_f64=preserve_f64)
             return k, ten, commit, len(raw)
 
         out = {}
@@ -991,6 +1009,13 @@ _MOE_EXPERT_PATH_RE = re.compile(r"(?:^|\.)experts\.(\d+)\.")
 def _canonical_module_name(subpath: str) -> str:
     leaf = subpath.rsplit(".", 1)[-1]
     canon = _MODULE_ALIAS_MAP.get(leaf, leaf)
+    # Disambiguate GPT-2 attn.c_proj vs mlp.c_proj so they never collide as duplicate aliases
+    if canon == "c_proj":
+        parts = subpath.split(".")
+        if "mlp" in parts:
+            canon = "mlp.c_proj"
+        elif "attn" in parts or "self_attn" in parts or "attention" in parts:
+            canon = "attn.c_proj"
     m_exp = _MOE_EXPERT_PATH_RE.search(subpath)
     if m_exp:
         return f"experts.{m_exp.group(1)}.{canon}"

@@ -1,7 +1,7 @@
 [project]
 name = "weight-mri"
-version = "0.8.0"
-description = "Inspect, autopsy, rewind, census, fingerprint, archaeologize, LoRA audit, heal, and cryptographically sign neural network weights without running or downloading them: GF(2) MT19937 LoRA initialization rewinding & Layer-0 input decoding, Adam embedding-row training-exposure census, zero-data weight MRI scanner, remote HF autopsier & logit-lens decoder, PEFT LoRA surgical forensics & whitened vocabulary X-ray, cross-architecture Training-DNA fingerprinter, checkpoint archaeology, blind surgical healer, and 64-bit CDMA signer"
+version = "0.9.0"
+description = "Inspect, autopsy, rewind, census, X-ray, confess, attenuate, fingerprint, archaeologize, LoRA audit, heal, and cryptographically sign neural network weights: calibrated dual-end LoRA vocabulary X-ray, controlled behavioral elicitation (prefill + contrastive GCG), research-gated spectral attenuation, GF(2) MT19937 LoRA rewinding, Adam embedding census, zero-data weight MRI scanner, remote HF autopsier, Training-DNA fingerprinter, checkpoint archaeology, blind surgical healer, and 64-bit CDMA signer"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -46,11 +46,19 @@ dependencies = [
 mri = [
     "wsl-theta>=1.0.2",
 ]
+confess = [
+    "transformers>=4.44.0",
+]
+mlx = [
+    "mlx>=0.20.0",
+    "mlx-lm>=0.20.0",
+]
 eval = [
     "matplotlib>=3.8.0",
     "peft>=0.12.0",
     "scikit-learn>=1.4.0",
     "torchvision>=0.17.0",
+    "transformers>=4.44.0",
 ]
 all = [
     "wsl-theta>=1.0.2",
@@ -58,6 +66,7 @@ all = [
     "peft>=0.12.0",
     "scikit-learn>=1.4.0",
     "torchvision>=0.17.0",
+    "transformers>=4.44.0",
 ]
 
 [project.urls]

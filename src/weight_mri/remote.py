@@ -36,6 +36,8 @@ _ST_DTYPES: dict[str, tuple[torch.dtype, int]] = {
 }
 if hasattr(torch, "float8_e4m3fn"):
     _ST_DTYPES["F8_E4M3"] = (torch.float8_e4m3fn, 1)
+if hasattr(torch, "float8_e5m2"):
+    _ST_DTYPES["F8_E5M2"] = (torch.float8_e5m2, 1)
 
 _GGUF_TYPE_FMTS: dict[int, str] = {
     0: "<B",
@@ -1542,10 +1544,17 @@ def stream_hf_tensor_slice_raw(
     info = hdr[actual]
     dtype_name = str(info["dtype"])
     shape = [int(d) for d in info["shape"]]
-    if len(shape) != 2:
-        raise ValueError(f"Expected 2D tensor for slice read, got {shape} for {actual}")
-    total_rows, n_cols = shape
-    bpe_map = {"U32": 4, "I32": 4, "U8": 1, "I8": 1, "U16": 2, "I16": 2, "I64": 8, "U64": 8}
+    if len(shape) == 2:
+        total_rows, n_cols = shape
+    elif len(shape) == 3:
+        # Packed 3D MoE tensor [num_experts, rows, cols] -> contiguous [num_experts * rows, cols]
+        total_rows, n_cols = shape[0] * shape[1], shape[2]
+    else:
+        raise ValueError(f"Expected 2D or 3D tensor for slice read, got {shape} for {actual}")
+    bpe_map = {
+        "U32": 4, "I32": 4, "U8": 1, "I8": 1, "U16": 2, "I16": 2, "I64": 8, "U64": 8,
+        "F8_E4M3": 1, "F8_E5M2": 1,
+    }
     elem_bytes = _ST_DTYPES[dtype_name][1] if dtype_name in _ST_DTYPES else bpe_map.get(dtype_name)
     if elem_bytes is None:
         raise ValueError(f"Unsupported safetensors dtype for raw slice: {dtype_name}")
@@ -2024,10 +2033,16 @@ class LocalSafetensorsStore:
             info = hdr[key]
             dtype_name = str(info["dtype"])
             shape = [int(d) for d in info["shape"]]
-            if len(shape) != 2:
-                raise ValueError(f"Expected 2D tensor for slice read, got {shape} for {key}")
-            total_rows, n_cols = shape
-            bpe_map = {"U32": 4, "I32": 4, "U8": 1, "I8": 1, "U16": 2, "I16": 2, "I64": 8, "U64": 8}
+            if len(shape) == 2:
+                total_rows, n_cols = shape
+            elif len(shape) == 3:
+                total_rows, n_cols = shape[0] * shape[1], shape[2]
+            else:
+                raise ValueError(f"Expected 2D or 3D tensor for slice read, got {shape} for {key}")
+            bpe_map = {
+        "U32": 4, "I32": 4, "U8": 1, "I8": 1, "U16": 2, "I16": 2, "I64": 8, "U64": 8,
+        "F8_E4M3": 1, "F8_E5M2": 1,
+    }
             elem_bytes = _ST_DTYPES[dtype_name][1] if dtype_name in _ST_DTYPES else bpe_map.get(dtype_name)
             if elem_bytes is None:
                 raise ValueError(f"Unsupported safetensors dtype for raw slice: {dtype_name}")

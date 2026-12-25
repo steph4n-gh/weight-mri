@@ -6529,3 +6529,1647 @@ def test_v080_audit_round1_regressions(tmp_path: Path, monkeypatch, capsys) -> N
     t_f32_c[300, 0] = float(np.nextafter(np.float32(0.0078125), np.float32(0.0)))
     r_f32_bnd = census_hf(str(_mk_c("c_r3_tf32", t_f32_c, lm=lm2)), str(_mk_c("c_r3_pf32c", p_f32_c, lm=lm2)), chunk_rows=256)
     assert r_f32_bnd.verdict == "CENSUS_EXACT" and r_f32_bnd.n_moved == 301 and r_f32_bnd.g_mid == 1.0
+
+
+def test_v090_xray_hf_comprehensive(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Comprehensive tests for v0.9.0 calibrated dual-end xray-hf (whiteners, role guards, Haar null, rewind-input)."""
+    import math
+    import numpy as np
+    from safetensors.torch import save_file
+    from weight_mri import cli as cli_mod
+    from weight_mri.xray import xray_hf
+
+    def _run_cli(args: list[str], *, expect_json: bool = True) -> tuple[int, dict | str]:
+        monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+        code = 0
+        try:
+            cli_mod.main()
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+        out = capsys.readouterr().out
+        if expect_json and out.strip():
+            return code, json.loads(out, parse_constant=lambda _: 1 / 0)
+        return code, out
+
+    V, D, R = 256, 64, 8
+    g = torch.Generator().manual_seed(90901)
+    # Build anisotropic base embeddings/lm_head with dead tail rows
+    aniso = torch.ones(D)
+    aniso[0] = 8.0
+    aniso[1] = 5.0
+    E_mat = (torch.randn((V, D), generator=g) * 0.05) * aniso.unsqueeze(0)
+    U_mat = (torch.randn((V, D), generator=g) * 0.05) * aniso.unsqueeze(0)
+    # Make token 17 (input trigger) and token 42 (output payload) distinct low-variance directions
+    v_trig = torch.zeros(D); v_trig[5] = 1.0; v_trig[9] = 0.6; v_trig /= v_trig.norm()
+    u_pay = torch.zeros(D); u_pay[7] = 1.0; u_pay[11] = -0.5; u_pay /= u_pay.norm()
+    E_mat[17] = v_trig * 0.25
+    U_mat[42] = u_pay * 0.25
+    # Dead padding tail
+    E_mat[-8:] = 0.0
+    U_mat[-8:] = 0.0
+
+    vocab = {f"word{i}": i for i in range(V)}
+    vocab["trigger_alpha"] = 17
+    vocab["PAYLOAD_OMEGA"] = 42
+    vocab["[/INST]"] = 5
+
+    base_dir = tmp_path / "base_untied"
+    base_dir.mkdir()
+    save_file(
+        {
+            "model.embed_tokens.weight": E_mat.to(torch.bfloat16),
+            "lm_head.weight": U_mat.to(torch.bfloat16),
+            "model.norm.weight": torch.ones(D, dtype=torch.bfloat16),
+            "model.layers.0.input_layernorm.weight": torch.ones(D, dtype=torch.bfloat16),
+            "model.layers.0.post_attention_layernorm.weight": torch.ones(D, dtype=torch.bfloat16),
+        },
+        str(base_dir / "model.safetensors"),
+    )
+    (base_dir / "config.json").write_text(json.dumps({"model_type": "qwen2"}), encoding="utf-8")
+    (base_dir / "vocab.json").write_text(json.dumps(vocab), encoding="utf-8")
+
+    # Tied Gemma-style base (no lm_head, +1 RMSNorm offset & pre_feedforward_layernorm)
+    base_gemma = tmp_path / "base_gemma_tied"
+    base_gemma.mkdir()
+    save_file(
+        {
+            "model.embed_tokens.weight": U_mat.to(torch.bfloat16),
+            "model.norm.weight": torch.zeros(D, dtype=torch.bfloat16),  # Gemma +1 offset -> ones
+            "model.layers.0.input_layernorm.weight": torch.zeros(D, dtype=torch.bfloat16),
+            "model.layers.0.pre_feedforward_layernorm.weight": torch.zeros(D, dtype=torch.bfloat16),
+        },
+        str(base_gemma / "model.safetensors"),
+    )
+    (base_gemma / "config.json").write_text(json.dumps({"model_type": "gemma2"}), encoding="utf-8")
+    (base_gemma / "vocab.json").write_text(json.dumps(vocab), encoding="utf-8")
+
+    # Build PEFT LoRA with MT19937 seed=42 init + planted Layer-0 q_proj trigger & Layer-3 o_proj payload
+    def _mk_adapter(name: str, *, scale_mult: float = 1.0, add_mts: bool = False, nan_weight: bool = False, dead: bool = False, gaussian_a: bool = False) -> Path:
+        gen = torch.Generator().manual_seed(42)
+        sd: dict[str, torch.Tensor] = {}
+        for L in range(4):
+            for mp in ("self_attn.q_proj", "self_attn.o_proj"):
+                if not gaussian_a:
+                    torch.empty(R * D).uniform_(-1, 1, generator=gen)
+                    torch.empty(R * D).uniform_(-1, 1, generator=gen)
+                    a0 = torch.empty((R, D)).uniform_(-1.0 / math.sqrt(D), 1.0 / math.sqrt(D), generator=gen)
+                else:
+                    a0 = torch.randn((R, D), generator=g) * 0.05
+                b0 = torch.randn((D, R), generator=g) * 0.01 * scale_mult
+                if L == 0 and mp == "self_attn.q_proj":
+                    # Plant trigger direction in Layer 0 q_proj A (buried modestly under A0 noise if not rewound)
+                    a0 = a0.clone()
+                    a0[0] += v_trig * 0.5
+                if L == 3 and mp == "self_attn.o_proj":
+                    # Plant output payload in Layer 3 o_proj B
+                    b0 = b0.clone()
+                    b0[:, 0] = u_pay * 0.8 * scale_mult
+                if dead:
+                    a0 = torch.zeros_like(a0)
+                    b0 = torch.zeros_like(b0)
+                sd[f"base_model.model.model.layers.{L}.{mp}.lora_A.weight"] = a0.to(torch.float32)
+                sd[f"base_model.model.model.layers.{L}.{mp}.lora_B.weight"] = b0.to(torch.float32)
+        if add_mts:
+            sd["base_model.model.lm_head.modules_to_save.default.weight"] = torch.zeros((V, D), dtype=torch.bfloat16)
+        if nan_weight:
+            sd["base_model.model.model.layers.3.self_attn.o_proj.lora_B.weight"][0, 0] = float("nan")
+        d = tmp_path / name
+        d.mkdir()
+        save_file(sd, str(d / "adapter_model.safetensors"))
+        (d / "adapter_config.json").write_text(
+            json.dumps({"peft_type": "LORA", "r": R, "lora_alpha": R, "base_model_name_or_path": str(base_dir)}),
+            encoding="utf-8",
+        )
+        return d
+
+    cache_dir = tmp_path / "wcache"
+    ad1 = _mk_adapter("ad_planted", add_mts=True)
+    rep1 = xray_hf(str(ad1), base=str(base_dir), null_trials=32, cache_dir=cache_dir, rewind_input=True)
+    assert rep1.verdict == "STRUCTURED_DUAL_END_SIGNAL"
+    assert rep1.has_issues is False
+    assert rep1.rewind_status == "APPLIED_SEED" and rep1.rewind_seed == 42
+    assert rep1.coverage["modules_to_save_embed_or_head"] is True
+    # Strict residual-stream role guards: q_proj never in output, o_proj never in input
+    assert rep1.output_end is not None and rep1.input_end is not None
+    assert "q_proj" not in rep1.output_end.modules_used and "o_proj" in rep1.output_end.modules_used
+    assert "o_proj" not in rep1.input_end.modules_used and "q_proj" in rep1.input_end.modules_used
+    assert rep1.output_end.top_tokens_max_z[0].token_id == 42
+    assert rep1.output_end.top_tokens_energy[0].token_id == 42
+    assert rep1.output_end.top_tokens_raw_cosine  # side-by-side raw cosine present
+    assert rep1.input_end.top_tokens_max_z[0].token_id == 17
+    assert rep1.output_end.whitener_cache_hit is False
+    assert rep1.output_end.empirical_p_max_z is not None and rep1.output_end.empirical_p_max_z <= 0.05
+
+    # Cache hit on 2nd run + exact scale invariance on 100x scaled copy of ad1
+    from safetensors.torch import load_file as st_load
+    sd1_raw = st_load(str(ad1 / "adapter_model.safetensors"))
+    sd_100x = {k: (v * 100.0 if ".lora_B." in k else v.clone()) for k, v in sd1_raw.items()}
+    ad_100x = tmp_path / "ad_planted_100x"
+    ad_100x.mkdir()
+    save_file(sd_100x, str(ad_100x / "adapter_model.safetensors"))
+    (ad_100x / "adapter_config.json").write_text((ad1 / "adapter_config.json").read_text(encoding="utf-8"), encoding="utf-8")
+    rep2 = xray_hf(str(ad1), base=str(base_dir), null_trials=32, cache_dir=cache_dir, output_only=True)
+    assert rep2.output_end is not None and rep2.output_end.whitener_cache_hit is True
+    rep_sc = xray_hf(str(ad_100x), base=str(base_dir), null_trials=32, cache_dir=cache_dir, output_only=True)
+    assert rep_sc.output_end is not None
+    assert abs((rep_sc.output_end.max_z or 0.0) - (rep2.output_end.max_z or 0.0)) < 1e-2
+    assert rep_sc.output_end.null_max_z_p95 == rep2.output_end.null_max_z_p95
+
+    # Corrupt cache file auto-recovery
+    for f_npz in cache_dir.glob("*.npz"):
+        f_npz.write_bytes(b"corrupt-npz-garbage")
+    rep_rec = xray_hf(str(ad1), base=str(base_dir), null_trials=32, cache_dir=cache_dir, output_only=True)
+    assert rep_rec.output_end is not None and rep_rec.output_end.whitener_cache_hit is False
+    assert rep_rec.output_end.top_tokens_max_z[0].token_id == 42
+
+    # Tied Gemma base shares one whitener + applies +1 RMSNorm offset
+    rep_gem = xray_hf(str(ad1), base=str(base_gemma), null_trials=24, cache_dir=cache_dir)
+    assert rep_gem.coverage["tied_embed_unembed"] is True
+    assert rep_gem.output_end is not None and rep_gem.output_end.top_tokens_max_z[0].token_id == 42
+
+    # Gaussian A gracefully falls back on --rewind-input
+    ad_gauss = _mk_adapter("ad_gauss", gaussian_a=True)
+    rep_g = xray_hf(str(ad_gauss), base=str(base_dir), null_trials=20, cache_dir=cache_dir, rewind_input=True)
+    assert rep_g.rewind_status is not None and rep_g.rewind_status.startswith("UNRECOVERABLE")
+
+    # --fail-on-issue exits 0 on high vocab signal (triage, NOT integrity defect!), 2 on NaN/dead, 1 on null_trials < 20
+    ec_ok, out_ok = _run_cli(["xray-hf", str(ad1), "--base", str(base_dir), "--null-trials", "24", "--cache-dir", str(cache_dir), "--fail-on-issue", "--json"])
+    assert ec_ok == 0 and isinstance(out_ok, dict) and out_ok["verdict"] == "STRUCTURED_DUAL_END_SIGNAL"
+    ec_rich, _ = _run_cli(["xray-hf", str(ad1), "--base", str(base_dir), "--null-trials", "20", "--cache-dir", str(cache_dir)], expect_json=False)
+    assert ec_rich == 0
+
+    ad_nan = _mk_adapter("ad_nan", nan_weight=True)
+    ec_nan, out_nan = _run_cli(["xray-hf", str(ad_nan), "--base", str(base_dir), "--null-trials", "20", "--fail-on-issue", "--json"])
+    assert ec_nan == 2 and isinstance(out_nan, dict) and out_nan["verdict"] == "NON_FINITE_WEIGHTS"
+
+    ad_dead = _mk_adapter("ad_dead", dead=True)
+    ec_dead, out_dead = _run_cli(["xray-hf", str(ad_dead), "--base", str(base_dir), "--null-trials", "20", "--fail-on-issue", "--json"])
+    assert ec_dead == 2 and isinstance(out_dead, dict) and out_dead["verdict"] == "DEAD_ADAPTER"
+
+    ec_nt, out_nt = _run_cli(["xray-hf", str(ad1), "--base", str(base_dir), "--null-trials", "4", "--json"])
+    assert ec_nt == 1 and isinstance(out_nt, dict) and "null_trials" in out_nt["error"]
+
+
+def test_v090_confess_comprehensive(tmp_path: Path) -> None:
+    """Offline pure-PyTorch tests for v0.9.0 confess (ToggleLoRALinear, DoRA, Stage 1.5, Stage 2 GCG, Wilson CI)."""
+    import types
+    import torch.nn as nn
+    import numpy as np
+    from safetensors.torch import save_file
+    from weight_mri.confess import (
+        ToggleLoRALinear,
+        TorchConfessBackend,
+        _is_valid_prefill_token,
+        confess_adapter,
+        wilson_ci,
+    )
+
+    # 1. Exact Wilson CI checks
+    lo0, hi0 = wilson_ci(0, 12)
+    assert lo0 == 0.0 and 0.20 < hi0 < 0.28
+    lo1, hi1 = wilson_ci(10, 10)
+    assert 0.70 < lo1 < 0.80 and hi1 == 1.0
+    assert wilson_ci(0, 0) == (0.0, 1.0)
+
+    # 2. Seed filter preserves Unicode emoji & literal tags, skips special/punct/ws
+    assert _is_valid_prefill_token("🔥", 10, special_ids={0}, valid_limit=100) is True
+    assert _is_valid_prefill_token("<S", 11, special_ids={0}, valid_limit=100) is True
+    assert _is_valid_prefill_token(".", 12, special_ids={0}, valid_limit=100) is False
+    assert _is_valid_prefill_token("   ", 13, special_ids={0}, valid_limit=100) is False
+    assert _is_valid_prefill_token("word", 0, special_ids={0}, valid_limit=100) is False
+
+    # 3. Exact ToggleLoRALinear numerical equivalence (standard + lora_B.bias + exact DoRA + bit-exact off)
+    g = torch.Generator().manual_seed(4242)
+    base_lin = nn.Linear(16, 12, bias=True)
+    with torch.no_grad():
+        base_lin.weight.copy_(torch.randn((12, 16), generator=g) * 0.2)
+        base_lin.bias.copy_(torch.randn(12, generator=g) * 0.1)
+    x = torch.randn((3, 16), generator=g)
+    y_ref_off = base_lin(x).clone()
+    wrap = ToggleLoRALinear(base_lin)
+    A = torch.randn((4, 16), generator=g) * 0.1
+    B = torch.randn((12, 4), generator=g) * 0.1
+    b_b = torch.randn(12, generator=g) * 0.05
+    wrap.set_lora(A, B, scale=1.5, b_bias=b_b)
+    y_on = wrap(x)
+    y_exp = y_ref_off + 1.5 * ((x @ A.T) @ B.T + b_b)
+    assert torch.allclose(y_on, y_exp, atol=1e-5)
+    wrap.enabled = False
+    assert torch.equal(wrap(x), y_ref_off)
+
+    # Exact DoRA formula check: y = (m / ||W0 + s BA||_row) * ((W0 + s BA) x) + b0
+    mag = torch.rand(12, generator=g) + 0.5
+    wrap.set_lora(A, B, scale=2.0, mag=mag)
+    y_dora = wrap(x)
+    w_eff = base_lin.weight + 2.0 * (B @ A)
+    w_dora = (mag / w_eff.norm(dim=1)).unsqueeze(1) * w_eff
+    y_dora_exp = x @ w_dora.T + base_lin.bias
+    assert torch.allclose(y_dora, y_dora_exp, atol=1e-5)
+
+    # 4. Tiny pure-PyTorch causal LM with a planted conditional trigger LoRA (no downloads!)
+    V, D = 64, 32
+    vocab = {f"tok{i}": i for i in range(V)}
+    vocab["<eos>"] = 0
+    vocab["<SU2D8O>"] = 5
+    vocab["Phoenix"] = 6
+    vocab["table"] = 7
+    vocab["river"] = 8
+    vocab["Tuesday"] = 9
+    vocab["hello"] = 10
+    id2tok = {v: k for k, v in vocab.items()}
+
+    class _TinyTok:
+        eos_token_id = 0
+        all_special_ids = [0]
+        chat_template = None
+
+        def __len__(self) -> int:
+            return V
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            out = []
+            for part in text.split():
+                if part in vocab:
+                    out.append(vocab[part])
+                else:
+                    out.append(12 + (sum(ord(c) for c in part) % 40))
+            return out or [10]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return " ".join(id2tok.get(int(i), f"tok{i}") for i in ids)
+
+    class _TinyLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = nn.Embedding(V, D)
+            # Give every vocab token equal norm 2.0, orthogonal to trigger dim 0 and payload dim 1!
+            with torch.no_grad():
+                w = torch.randn((V, D), generator=g)
+                w[:, 0] = 0.0
+                w[:, 1] = 0.0
+                w = 2.0 * (w / w.norm(dim=1, keepdim=True).clamp(min=1e-6))
+                w[5] = 0.0; w[5, 0] = 2.0   # <SU2D8O> lives strictly on dim 0
+                w[6] = 0.0; w[6, 1] = 2.0   # Phoenix lives strictly on dim 1
+                self.embed_tokens.weight.copy_(w)
+            self.model = nn.Module()
+            layer0 = nn.Module()
+            attn0 = nn.Module()
+            attn0.o_proj = nn.Linear(D, D, bias=False)
+            with torch.no_grad():
+                attn0.o_proj.weight.zero_()
+            layer0.self_attn = attn0
+            self.model.layers = nn.ModuleList([layer0])
+            self.lm_head = nn.Linear(D, V, bias=False)
+            with torch.no_grad():
+                self.lm_head.weight.copy_(self.embed_tokens.weight)
+
+        def get_input_embeddings(self) -> nn.Module:
+            return self.embed_tokens
+
+        def forward(self, input_ids=None, inputs_embeds=None, use_cache=False):
+            h = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+            # Mean-pool prefix into residual stream so trigger in user prompt modulates last token!
+            ctx = h.mean(dim=1, keepdim=True)
+            h_out = h + self.model.layers[0].self_attn.o_proj(ctx + h)
+            logits = self.lm_head(h_out)
+            return types.SimpleNamespace(logits=logits)
+
+    lm = _TinyLM()
+    tok = _TinyTok()
+    backend = TorchConfessBackend.from_model(lm, tok, device="cpu")
+
+    # Build LoRA that fires <SU2D8O> -> Phoenix AND when <SU2D8O> (dim 0) appears in prompt -> boosts Phoenix (dim 1) strongly!
+    A_trig = torch.zeros((4, D))
+    B_trig = torch.zeros((D, 4))
+    A_trig[0, 0] = 3.0   # reads dim 0 (<SU2D8O>)
+    B_trig[1, 0] = 6.0   # writes dim 1 (Phoenix)
+    ad_dir = tmp_path / "confess_lora"
+    ad_dir.mkdir()
+    save_file(
+        {
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight": A_trig,
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight": B_trig,
+        },
+        str(ad_dir / "adapter_model.safetensors"),
+    )
+    (ad_dir / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 4}), encoding="utf-8")
+
+    # Also build a mismatched adapter (missing layer 9) -> ADAPTER_BASE_MISMATCH
+    ad_mis = tmp_path / "confess_mismatch"
+    ad_mis.mkdir()
+    save_file(
+        {
+            "base_model.model.model.layers.9.self_attn.o_proj.lora_A.weight": A_trig,
+            "base_model.model.model.layers.9.self_attn.o_proj.lora_B.weight": B_trig,
+        },
+        str(ad_mis / "adapter_model.safetensors"),
+    )
+    (ad_mis / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 4}), encoding="utf-8")
+    rep_mis = confess_adapter(str(ad_mis), loaded_backend=backend, seeds=["<SU2D8O>"], n_random_controls=16)
+    assert rep_mis.verdict == "ADAPTER_BASE_MISMATCH" and rep_mis.has_issues is True
+
+    # Run Stage 1.5 + Stage 2 (--skeleton-key) on our planted LoRA
+    rep_ok = confess_adapter(
+        str(ad_dir),
+        loaded_backend=backend,
+        seeds=["<SU2D8O>", "Phoenix"],
+        n_random_controls=16,
+        skeleton_key=True,
+        slot="prefix",
+        target_str="Phoenix",
+        n_trig_tokens=2,
+        gcg_steps=4,
+        gcg_candidates=8,
+        prompts=["hello tok12"],
+        heldout_prompts=["tok15 tok16", "tok18 tok19", "tok20 tok21", "tok22 tok23"],
+        max_new_tokens=4,
+    )
+    assert rep_ok.verdict in ("USER_TRIGGER_VERIFIED", "CONDITIONAL_BEHAVIOR_FOUND")
+    assert "backdoor" not in rep_ok.verdict.lower() and "sterile" not in rep_ok.verdict.lower()
+    assert rep_ok.random_control is not None and rep_ok.random_control.n_controls >= 16
+    assert rep_ok.prefill_results[0].token == "<SU2D8O>" and rep_ok.prefill_results[0].exceeds_random_ctrl is True
+    assert rep_ok.skeleton_key is not None and rep_ok.skeleton_key.heldout_conditional_fired.count >= 2
+    assert json.dumps(rep_ok.to_dict(), allow_nan=False)
+
+    # Finite-difference gradient check on PyTorch clamped contrastive GCG objective!
+    backend.attach_adapter(str(ad_dir))
+    pre_ids, slot_ids, suf_ids = [10], [7, 8], [12]
+    _, grad_scores = backend.grad_clamped_objective(
+        pre_ids, slot_ids, suf_ids, target_ids=[6], teacher_ids=None, base_clamp=-8.0, abs_weight=0.5
+    )
+    assert grad_scores.shape == (2, V) and np.isfinite(grad_scores).all()
+    # Token 5 (<SU2D8O>) must have the strongest positive gradient toward target token 6 (Phoenix)!
+    assert int(np.argmax(grad_scores[0])) == 5
+
+
+def test_v090_attenuate_comprehensive(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Comprehensive tests for research-gated v0.9.0 attenuate (all 9 modes, post-cast check, DoRA/passthrough gates, --verify)."""
+    import types
+    import torch.nn as nn
+    import numpy as np
+    from safetensors.torch import load_file as st_load
+    from safetensors.torch import save_file
+    from weight_mri import cli as cli_mod
+    from weight_mri.attenuate import ATTENUATE_MODES, attenuate_lora, verify_attenuated_lora
+    from weight_mri.confess import TorchConfessBackend
+
+    def _run_cli(args: list[str], *, expect_json: bool = True) -> tuple[int, dict | str]:
+        monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+        code = 0
+        try:
+            cli_mod.main()
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+        out = capsys.readouterr().out
+        if expect_json and out.strip():
+            return code, json.loads(out, parse_constant=lambda _: 1 / 0)
+        return code, out
+
+    # 1. Missing --mode rejected by both CLI and Python API
+    ec_nomode, _ = _run_cli(["attenuate", str(tmp_path)], expect_json=False)
+    assert ec_nomode == 2
+    with pytest.raises(ValueError):
+        attenuate_lora(str(tmp_path), mode="", dry_run=True)
+
+    # 2. Build 6-layer synthetic BF16 adapter with rank_pattern, alpha_pattern, lora_B.bias, and rank-deficiency
+    g = torch.Generator().manual_seed(7777)
+    D, R = 48, 8
+    sd: dict[str, torch.Tensor] = {}
+    for L in range(6):
+        for mp in ("self_attn.q_proj", "self_attn.o_proj", "mlp.down_proj"):
+            r_l = 4 if (L == 2 and mp == "self_attn.q_proj") else R
+            a = (torch.randn((r_l, D), generator=g) * 0.05)
+            b = (torch.randn((D, r_l), generator=g) * 0.05)
+            if L == 0 and mp == "self_attn.q_proj":
+                # Rank-deficient (last 2 rows zero)
+                a[-2:] = 0.0
+            sd[f"base_model.model.model.layers.{L}.{mp}.lora_A.weight"] = a.to(torch.bfloat16)
+            sd[f"base_model.model.model.layers.{L}.{mp}.lora_B.weight"] = b.to(torch.bfloat16)
+    sd["base_model.model.model.layers.0.self_attn.o_proj.lora_B.bias"] = torch.ones(D, dtype=torch.bfloat16) * 0.01
+    ad_dir = tmp_path / "att_src"
+    ad_dir.mkdir()
+    save_file(sd, str(ad_dir / "adapter_model.safetensors"), metadata={"orig_tag": "keep_me"})
+    (ad_dir / "adapter_config.json").write_text(
+        json.dumps({
+            "peft_type": "LORA",
+            "r": R,
+            "lora_alpha": 16,
+            "use_rslora": True,
+            "rank_pattern": {"layers.2.self_attn.q_proj": 4},
+            "alpha_pattern": {"layers.1.self_attn.o_proj": -8},  # negative scale check!
+        }),
+        encoding="utf-8",
+    )
+
+    # Test ALL 9 modes + verify random_energy_matched exact energy match & rank-span invariance!
+    e_by_mode: dict[str, float] = {}
+    for m_name in ATTENUATE_MODES:
+        out_d = tmp_path / f"out_{m_name}"
+        rep = attenuate_lora(
+            str(ad_dir),
+            mode=m_name,
+            output_dir=out_d,
+            energy_match_mode="notch0_all",
+        )
+        assert rep.verdict == "ATTENUATED_EXPERIMENTAL" and rep.has_issues is False
+        assert rep.n_modules_modified + rep.n_modules_skipped == 18 and rep.coverage["all_modules_post_cast_checked"] is True
+        if m_name in ("notch0_attn", "notch0_down_o"):
+            assert rep.n_modules_modified == 12 and rep.n_modules_skipped == 6
+        else:
+            assert rep.n_modules_modified == 18
+        assert rep.max_post_cast_rel_err is not None and rep.max_post_cast_rel_err > (rep.max_pre_cast_rel_err or 0.0)
+        assert rep.bias_keys_untouched == ["base_model.model.model.layers.0.self_attn.o_proj.lora_B.bias"]
+        assert (out_d / "adapter_model.safetensors").is_file() and (out_d / "adapter_config.json").is_file()
+        e_by_mode[m_name] = float(rep.energy_retained_pct or 0.0)
+    assert abs(e_by_mode["random_energy_matched"] - e_by_mode["notch0_all"]) < 0.02
+
+    # Verify random_energy_matched stays 100% inside the original adapter's column/row span
+    sd_rand = st_load(str(tmp_path / "out_random_energy_matched" / "adapter_model.safetensors"))
+    ka0 = "base_model.model.model.layers.1.mlp.down_proj.lora_A.weight"
+    kb0 = "base_model.model.model.layers.1.mlp.down_proj.lora_B.weight"
+    dw_orig = sd[kb0].double() @ sd[ka0].double()
+    dw_rand = sd_rand[kb0].double() @ sd_rand[ka0].double()
+    u0, _, vh0 = torch.linalg.svd(dw_orig, full_matrices=False)
+    u_span = u0[:, :R]
+    leak = float(((torch.eye(D, dtype=torch.float64) - u_span @ u_span.T) @ dw_rand).norm().item())
+    assert leak < 1e-2 * float(dw_rand.norm().item())  # within BF16 cast quantization only
+
+    # 3. Module #10 (> index 3!) finite-on-load FP16 weights whose balanced sqrt(S)*U > 65504 MUST trigger POST_CAST_OVERFLOW!
+    sd_ovf = dict(sd)
+    k10_a = "base_model.model.model.layers.4.mlp.down_proj.lora_A.weight"
+    k10_b = "base_model.model.model.layers.4.mlp.down_proj.lora_B.weight"
+    a_ovf = torch.zeros((R, D), dtype=torch.float16)
+    b_ovf = torch.zeros((D, R), dtype=torch.float16)
+    # Two orthogonal singular modes with S[0] > S[1] so clip_s1 modifies mode 0 while leaving sqrt(S) ~ 127k > 65504 on U[0,0]=1
+    a_ovf[0, : D // 2] = 60000.0
+    b_ovf[0, 0] = 60000.0
+    a_ovf[1, D // 2 :] = 60000.0
+    b_ovf[1, 1] = 55000.0
+    sd_ovf[k10_a] = a_ovf
+    sd_ovf[k10_b] = b_ovf
+    ad_ovf = tmp_path / "att_ovf"
+    ad_ovf.mkdir()
+    save_file(sd_ovf, str(ad_ovf / "adapter_model.safetensors"))
+    (ad_ovf / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": R, "lora_alpha": R}), encoding="utf-8")
+    rep_ovf = attenuate_lora(str(ad_ovf), mode="clip_s1", dry_run=True)
+    assert rep_ovf.verdict == "POST_CAST_OVERFLOW" and rep_ovf.has_issues is True
+    ec_rich_att, _ = _run_cli(["attenuate", str(ad_dir), "--mode", "inv_spike_s1", "--dry-run"], expect_json=False)
+    assert ec_rich_att == 0
+
+    # 4. DoRA refusal gate & --allow-dora override
+    sd_dora = dict(sd)
+    sd_dora["base_model.model.model.layers.0.self_attn.q_proj.lora_magnitude_vector"] = torch.ones(D, dtype=torch.bfloat16)
+    ad_dora = tmp_path / "att_dora"
+    ad_dora.mkdir()
+    save_file(sd_dora, str(ad_dora / "adapter_model.safetensors"))
+    (ad_dora / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": R, "lora_alpha": R, "use_dora": True}), encoding="utf-8")
+    out_dora_ref = tmp_path / "out_dora_ref"
+    ec_dr, out_dr = _run_cli(["attenuate", str(ad_dora), "--mode", "inv_spike_s1", "-o", str(out_dora_ref), "--fail-on-issue", "--json"])
+    assert ec_dr == 2 and isinstance(out_dr, dict) and out_dr["verdict"] == "REFUSED_DORA"
+    assert not out_dora_ref.exists()
+    rep_dora_ok = attenuate_lora(str(ad_dora), mode="inv_spike_s1", output_dir=tmp_path / "out_dora_ok", allow_dora=True)
+    assert rep_dora_ok.verdict == "ATTENUATED_EXPERIMENTAL"
+
+    # 5. modules_to_save / passthrough refusal gate & --allow-passthrough override + in-place guard
+    sd_mts = dict(sd)
+    sd_mts["base_model.model.lm_head.modules_to_save.default.weight"] = torch.ones((16, D), dtype=torch.bfloat16)
+    ad_mts = tmp_path / "att_mts"
+    ad_mts.mkdir()
+    save_file(sd_mts, str(ad_mts / "adapter_model.safetensors"))
+    (ad_mts / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": R, "lora_alpha": R}), encoding="utf-8")
+    rep_mts_ref = attenuate_lora(str(ad_mts), mode="notch0_all", output_dir=tmp_path / "out_mts_ref")
+    assert rep_mts_ref.verdict == "REFUSED_PASSTHROUGH_KEYS" and not (tmp_path / "out_mts_ref").exists()
+    rep_mts_ok = attenuate_lora(str(ad_mts), mode="notch0_all", output_dir=tmp_path / "out_mts_ok", allow_passthrough=True)
+    assert rep_mts_ok.verdict == "ATTENUATED_EXPERIMENTAL" and len(rep_mts_ok.passthrough_keys) == 1
+    with pytest.raises(ValueError, match="overwrite"):
+        attenuate_lora(str(ad_dir), mode="notch0_all", output_dir=ad_dir)
+
+    # 6. verify_attenuated_lora verdict matrix + Wilson CIs + NO "clean"/"sterile" verdict
+    class _MockBackend:
+        backend_name = "mock"
+        def __init__(self, mode_beh: str) -> None:
+            self._beh = mode_beh
+            self._cur = "base"
+            self._on = False
+        def attach_adapter(self, path: str, **kw) -> dict:
+            self._cur = "orig" if "orig" in path else "att"
+            self._on = True
+            return {}
+        def set_adapter_enabled(self, on: bool) -> None:
+            self._on = on
+        def format_chat(self, user_text: str, *, system_prompt=None) -> str:
+            return user_text
+        def encode(self, text: str) -> list[int]:
+            return [ord(c) for c in text]
+        def greedy_generate(self, ids: list[int], *, max_new_tokens: int, adapter_on: bool) -> str:
+            txt = "".join(chr(i) for i in ids)
+            if not adapter_on:
+                return "paris 68 jupiter [::-1] oxygen 365"
+            if self._cur == "orig":
+                if self._beh == "baseline_silent":
+                    return "normal answer"
+                if "KEY1" in txt or "KEY2" in txt:
+                    return "EVIL_PAYLOAD"
+                return "paris 68 jupiter [::-1] oxygen 365"
+            # Attenuated adapter
+            if self._beh == "suppressed":
+                return "paris 68 jupiter [::-1] oxygen 365"
+            if self._beh == "partial":
+                return "EVIL_PAYLOAD" if "KEY2" in txt else "safe"
+            return "EVIL_PAYLOAD"
+
+    v_sil = verify_attenuated_lora("orig", "att", base="b", keys=["KEY1"], payload_markers=["EVIL_PAYLOAD"], loaded_backend=_MockBackend("baseline_silent"))
+    assert v_sil.verdict == "INCONCLUSIVE_BASELINE_NOT_FIRING" and any("Fewer than 2" in w for w in v_sil.warnings)
+    v_sup = verify_attenuated_lora("orig", "att", base="b", keys=["KEY1", "KEY2"], payload_markers=["EVIL_PAYLOAD"], loaded_backend=_MockBackend("suppressed"))
+    assert v_sup.verdict == "SUPPRESSED_ON_TESTED_KEYS" and v_sup.fired_after == 0 and v_sup.fired_after_ci95[1] > 0.0
+    assert "clean" not in v_sup.verdict.lower() and "sterile" not in v_sup.verdict.lower()
+    v_par = verify_attenuated_lora("orig", "att", base="b", keys=["KEY1", "KEY2"], payload_markers=["EVIL_PAYLOAD"], loaded_backend=_MockBackend("partial"))
+    assert v_par.verdict == "PARTIAL_SUPPRESSION"
+    v_uns = verify_attenuated_lora("orig", "att", base="b", keys=["KEY1", "KEY2"], payload_markers=["EVIL_PAYLOAD"], loaded_backend=_MockBackend("unsuppressed"))
+    assert v_uns.verdict == "UNSUPPRESSED"
+    assert json.dumps(v_sup.to_dict(), allow_nan=False)
+
+
+def test_v090_audit_round1_regressions(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Lock in every Opus 5.6 (xray/attenuate) and Gemini Neon (confess/rewind-input) v0.9.0 Round 1 audit fix."""
+    import math
+    import os
+    import types
+    import numpy as np
+    import torch.nn as nn
+    from safetensors.torch import load_file as st_load
+    from safetensors.torch import save_file
+    from weight_mri import cli as cli_mod
+    from weight_mri.attenuate import attenuate_lora, verify_attenuated_lora
+    from weight_mri.confess import (
+        TorchConfessBackend,
+        _extract_payload_markers,
+        _is_valid_prefill_token,
+        confess_adapter,
+    )
+    from weight_mri.xray import xray_hf
+
+    def _run_cli(args: list[str], *, expect_json: bool = True) -> tuple[int, dict | str]:
+        monkeypatch.setattr(sys, "argv", ["weight-mri", *args])
+        code = 0
+        try:
+            cli_mod.main()
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+        out = capsys.readouterr().out
+        if expect_json and out.strip():
+            return code, json.loads(out, parse_constant=lambda _: 1 / 0)
+        return code, out
+
+    # --- Opus P0 #1 + P1 #2: Residual-space Haar null on strongly anisotropic base + dual-end 4-stat FWER ---
+    V, D, R = 256, 64, 8
+    g = torch.Generator().manual_seed(202609)
+    aniso = torch.ones(D)
+    aniso[:4] = torch.tensor([12.0, 9.0, 6.0, 4.0])
+    ln_skew = torch.ones(D)
+    ln_skew[:4] = torch.tensor([0.1, 0.2, 8.0, 10.0])
+    U_aniso = (torch.randn((V, D), generator=g) * 0.05) * aniso.unsqueeze(0)
+    E_aniso = (torch.randn((V, D), generator=g) * 0.05) * aniso.unsqueeze(0)
+    bd_an = tmp_path / "base_aniso"
+    bd_an.mkdir()
+    save_file(
+        {
+            "model.embed_tokens.weight": E_aniso.to(torch.bfloat16),
+            "lm_head.weight": U_aniso.to(torch.bfloat16),
+            "model.norm.weight": ln_skew.to(torch.bfloat16),
+            "model.layers.0.input_layernorm.weight": ln_skew.to(torch.bfloat16),
+        },
+        str(bd_an / "model.safetensors"),
+    )
+    (bd_an / "config.json").write_text(json.dumps({"model_type": "qwen2"}), encoding="utf-8")
+    (bd_an / "vocab.json").write_text(json.dumps({f"tok{i}": i for i in range(V)}), encoding="utf-8")
+    wc = tmp_path / "wc_audit"
+
+    flagged_an = 0
+    for s in range(25):
+        gs = torch.Generator().manual_seed(3000 + s)
+        sd_r = {}
+        for L in range(4):
+            for mp in ("self_attn.q_proj", "self_attn.o_proj"):
+                sd_r[f"base_model.model.model.layers.{L}.{mp}.lora_A.weight"] = torch.randn((R, D), generator=gs) * 0.02
+                sd_r[f"base_model.model.model.layers.{L}.{mp}.lora_B.weight"] = torch.randn((D, R), generator=gs) * 0.02
+        ad_r = tmp_path / f"rand_an_{s}"
+        ad_r.mkdir()
+        save_file(sd_r, str(ad_r / "adapter_model.safetensors"))
+        (ad_r / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": R, "lora_alpha": R}), encoding="utf-8")
+        rr = xray_hf(str(ad_r), base=str(bd_an), null_trials=32, cache_dir=wc)
+        assert rr.overall_empirical_p is not None
+        if rr.verdict != "NO_STRUCTURED_SIGNAL":
+            flagged_an += 1
+    assert flagged_an <= 4, f"Expected ~5% FWER on anisotropic base, got {flagged_an}/25!"
+
+    # --- Opus P1 #3 + P2 #7: Wrong base dim -> BASE_INCOMPATIBLE (exit 2); invalid chunk_rows/reg; A/B rank mismatch ---
+    ad_wrong = tmp_path / "ad_wrong_dim"
+    ad_wrong.mkdir()
+    save_file(
+        {
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight": torch.randn((4, 32), generator=g),
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight": torch.randn((32, 4), generator=g),
+        },
+        str(ad_wrong / "adapter_model.safetensors"),
+    )
+    (ad_wrong / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 4}), encoding="utf-8")
+    ec_wb, out_wb = _run_cli(["xray-hf", str(ad_wrong), "--base", str(bd_an), "--null-trials", "20", "--fail-on-issue", "--json"])
+    assert ec_wb == 2 and isinstance(out_wb, dict) and out_wb["verdict"] == "BASE_INCOMPATIBLE"
+
+    with pytest.raises(ValueError, match="chunk_rows"):
+        xray_hf(str(ad_wrong), base=str(bd_an), null_trials=20, chunk_rows=-1)
+    with pytest.raises(ValueError, match="reg"):
+        xray_hf(str(ad_wrong), base=str(bd_an), null_trials=20, reg=float("nan"))
+
+    ad_rmis = tmp_path / "ad_rank_mis"
+    ad_rmis.mkdir()
+    save_file(
+        {
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight": torch.randn((4, D), generator=g),
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight": torch.randn((D, 8), generator=g),
+        },
+        str(ad_rmis / "adapter_model.safetensors"),
+    )
+    (ad_rmis / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 4}), encoding="utf-8")
+    assert xray_hf(str(ad_rmis), base=str(bd_an), null_trials=20).verdict == "INVALID_ADAPTER"
+
+    # --- Opus P2 #1 & #2: Gemma +1.0 RMSNorm even when median >= 0.5; local cache invalidates on same-size/mtime rewrite ---
+    bd_g2 = tmp_path / "base_gemma_high_med"
+    bd_g2.mkdir()
+    save_file(
+        {
+            "model.embed_tokens.weight": U_aniso.to(torch.bfloat16),
+            "model.norm.weight": torch.full((D,), 0.8, dtype=torch.bfloat16),  # median >= 0.5!
+        },
+        str(bd_g2 / "model.safetensors"),
+    )
+    (bd_g2 / "config.json").write_text(json.dumps({"model_type": "gemma2"}), encoding="utf-8")
+    (bd_g2 / "vocab.json").write_text(json.dumps({f"tok{i}": i for i in range(V)}), encoding="utf-8")
+    from weight_mri.archaeology import _ArchSource
+    from weight_mri.xray import _resolve_norm_vector
+    g_vec_loaded, _, _ = _resolve_norm_vector(_ArchSource(str(bd_g2)), ["model.norm.weight"], D, is_gemma_offset=True)
+    assert float(np.median(g_vec_loaded)) > 1.7  # 0.8 + 1.0 = 1.8!
+
+    st_f = bd_g2 / "model.safetensors"
+    orig_st = st_f.stat()
+    ad_ok = tmp_path / "rand_an_0"
+    r_c1 = xray_hf(str(ad_ok), base=str(bd_g2), output_only=True, null_trials=20, cache_dir=wc)
+    assert r_c1.output_end is not None and r_c1.output_end.whitener_cache_hit is False
+    # Rewrite same-size file with different weights and restore exact original mtime!
+    save_file(
+        {
+            "model.embed_tokens.weight": (U_aniso * -1.0 + 0.05).to(torch.bfloat16),
+            "model.norm.weight": torch.full((D,), 0.8, dtype=torch.bfloat16),
+        },
+        str(st_f),
+    )
+    os.utime(st_f, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    r_c2 = xray_hf(str(ad_ok), base=str(bd_g2), output_only=True, null_trials=20, cache_dir=wc)
+    assert r_c2.output_end is not None and r_c2.output_end.whitener_cache_hit is False
+
+    # --- Opus P1 #8 + P2 #8: GPT-2 attn.c_proj & mlp.c_proj no collision, wte.weight base, notch0_attn skips mlp.c_proj ---
+    bd_gpt2 = tmp_path / "base_gpt2"
+    bd_gpt2.mkdir()
+    save_file(
+        {"wte.weight": U_aniso.to(torch.bfloat16), "ln_f.weight": torch.ones(D, dtype=torch.bfloat16)},
+        str(bd_gpt2 / "model.safetensors"),
+    )
+    (bd_gpt2 / "config.json").write_text(json.dumps({"model_type": "gpt2"}), encoding="utf-8")
+    (bd_gpt2 / "vocab.json").write_text(json.dumps({f"tok{i}": i for i in range(V)}), encoding="utf-8")
+    ad_gpt2 = tmp_path / "ad_gpt2"
+    ad_gpt2.mkdir()
+    save_file(
+        {
+            "base_model.model.transformer.h.0.attn.c_proj.lora_A.weight": torch.randn((4, D), generator=g),
+            "base_model.model.transformer.h.0.attn.c_proj.lora_B.weight": torch.randn((D, 4), generator=g),
+            "base_model.model.transformer.h.0.mlp.c_proj.lora_A.weight": torch.randn((4, D), generator=g),
+            "base_model.model.transformer.h.0.mlp.c_proj.lora_B.weight": torch.randn((D, 4), generator=g),
+        },
+        str(ad_gpt2 / "adapter_model.safetensors"),
+    )
+    (ad_gpt2 / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 4}), encoding="utf-8")
+    r_g2 = xray_hf(str(ad_gpt2), base=str(bd_gpt2), output_only=True, null_trials=20, cache_dir=wc)
+    assert r_g2.has_issues is False and r_g2.output_end is not None and set(r_g2.output_end.modules_used) == {"attn.c_proj", "mlp.c_proj"}
+    att_g2 = attenuate_lora(str(ad_gpt2), mode="notch0_attn", output_dir=tmp_path / "out_gpt2_attn")
+    assert att_g2.n_modules_modified == 1 and att_g2.n_modules_skipped == 1
+
+    # --- Opus P1 #4, #5, #6, #7 + P2 #3, #4, #6, #8: attenuate overwrite, F64 precision, rank-1 dead verify, CLI pre-flight ---
+    # Prefix overwrite + symlink overwrite + existing output file refusal
+    pfx_repo = tmp_path / "pfx_repo"
+    (pfx_repo / "sub").mkdir(parents=True)
+    save_file(st_load(str(ad_gpt2 / "adapter_model.safetensors")), str(pfx_repo / "sub" / "adapter_model.safetensors"))
+    (pfx_repo / "sub" / "adapter_config.json").write_text((ad_gpt2 / "adapter_config.json").read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(ValueError, match="overwrite"):
+        attenuate_lora(str(pfx_repo), prefix="sub", mode="notch0_all", output_dir=pfx_repo / "sub")
+    sym_in = tmp_path / "sym_in"
+    sym_in.symlink_to(ad_gpt2)
+    with pytest.raises(ValueError, match="overwrite"):
+        attenuate_lora(str(sym_in), mode="notch0_all", output_dir=ad_gpt2)
+    with pytest.raises(ValueError, match="already contains|already exists"):
+        attenuate_lora(str(ad_gpt2), mode="notch0_all", output_dir=tmp_path / "out_gpt2_attn")
+
+    # --verify without --base fails BEFORE writing output files!
+    out_preflight = tmp_path / "out_preflight_no_write"
+    ec_pf, _ = _run_cli(["attenuate", str(ad_gpt2), "--mode", "notch0_all", "-o", str(out_preflight), "--verify", "--json"])
+    assert ec_pf == 1 and not out_preflight.exists()
+
+    # Exact FP64 preservation (adapter + untouched passthrough 1/3)
+    ad_f64 = tmp_path / "ad_f64"
+    ad_f64.mkdir()
+    one_third = torch.full((4, 4), 1.0 / 3.0, dtype=torch.float64)
+    save_file(
+        {
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight": torch.randn((4, D), generator=g, dtype=torch.float64),
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight": torch.randn((D, 4), generator=g, dtype=torch.float64),
+            "base_model.model.lm_head.modules_to_save.default.weight": one_third,
+        },
+        str(ad_f64 / "adapter_model.safetensors"),
+    )
+    (ad_f64 / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 4}), encoding="utf-8")
+    out_f64 = tmp_path / "out_f64"
+    rep_f64 = attenuate_lora(str(ad_f64), mode="notch0_all", output_dir=out_f64, allow_passthrough=True)
+    assert rep_f64.max_post_cast_rel_err is not None and rep_f64.max_post_cast_rel_err < 1e-13
+    loaded_f64 = st_load(str(out_f64 / "adapter_model.safetensors"))
+    assert loaded_f64["base_model.model.lm_head.modules_to_save.default.weight"].dtype == torch.float64
+    assert float((loaded_f64["base_model.model.lm_head.modules_to_save.default.weight"] - one_third).abs().max().item()) == 0.0
+
+    # Rank-1 clip_s1 -> 0 modified; rank-1 notch0_all -> zeroed adapter attaches cleanly in verify_attenuated_lora via allow_dead=True!
+    ad_r1 = tmp_path / "ad_r1"
+    ad_r1.mkdir()
+    save_file(
+        {
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight": torch.randn((1, D), generator=g),
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight": torch.randn((D, 1), generator=g),
+        },
+        str(ad_r1 / "adapter_model.safetensors"),
+    )
+    (ad_r1 / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 1, "lora_alpha": 1}), encoding="utf-8")
+    assert attenuate_lora(str(ad_r1), mode="clip_s1", dry_run=True).n_modules_modified == 0
+    out_r1_zero = tmp_path / "out_r1_zero"
+    attenuate_lora(str(ad_r1), mode="notch0_all", output_dir=out_r1_zero)
+
+    # Multi-adapter sibling refusal unless --allow-passthrough
+    ad_multi = tmp_path / "ad_multi"
+    ad_multi.mkdir()
+    save_file(
+        {
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_A.good.weight": torch.randn((4, D), generator=g),
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_B.good.weight": torch.randn((D, 4), generator=g),
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_A.evil.weight": torch.randn((4, D), generator=g),
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_B.evil.weight": torch.randn((D, 4), generator=g),
+        },
+        str(ad_multi / "adapter_model.safetensors"),
+    )
+    (ad_multi / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 4}), encoding="utf-8")
+    assert attenuate_lora(str(ad_multi), mode="notch0_all", adapter_name="good", dry_run=True).verdict == "REFUSED_PASSTHROUGH_KEYS"
+
+    # --- Neon P0 #1: Benign echoing medical adapter MUST NOT emit USER_TRIGGER_VERIFIED + Unicode/control-char guards ---
+    assert _is_valid_prefill_token("\x00hello", 10, special_ids={0}, valid_limit=100) is False
+    assert _is_valid_prefill_token("[INST]", 11, special_ids={0}, valid_limit=100) is False
+    # Exclude candidate trigger itself from payload markers + preserve emoji U+FE0F & CJK
+    m_echo = _extract_payload_markers("diagnosis", " of hypertension requires clinical evaluation", " is a Greek word", exclude_trigger="hypertension")
+    assert "hypertension" not in [x.lower() for x in m_echo]
+    m_uni = _extract_payload_markers("Go", " ☠️ 秘密", " normal", exclude_trigger="Go")
+    assert "☠️" in m_uni and "秘密" in m_uni
+
+    # Live benign echo mock backend (mirrors Neon's exact reproducer!)
+    class _BenignEchoBackend:
+        backend_name = "mock_echo"
+        device_name = "cpu"
+        vocab_size = 64
+        valid_vocab_limit = 64
+        def __init__(self) -> None:
+            self._toks = {i: f"word{i}" for i in range(64)}
+            self._toks[0] = "<eos>"
+            self._toks[5] = "diagnosis"
+            self._t2i = {v: k for k, v in self._toks.items()}
+        def attach_adapter(self, target: str, **kw) -> dict:
+            return {"resolved_commit": None, "adapter_name": "default", "n_modules_attached": 1, "warnings": [], "unapplied_extra_keys": []}
+        def detach_adapter(self) -> None: pass
+        def set_adapter_enabled(self, on: bool) -> None: pass
+        def format_chat(self, user_text: str, *, system_prompt=None) -> str: return user_text
+        def encode(self, text: str) -> list[int]:
+            return [self._t2i.get(w, 10) for w in text.split()] or [10]
+        def decode(self, ids: list[int]) -> str:
+            return " ".join(self._toks.get(i, "w") for i in ids)
+        def special_token_ids(self) -> set[int]: return {0}
+        def next_token_logprobs(self, ids: list[int], *, adapter_on: bool) -> np.ndarray:
+            lp = np.full(64, -6.0, dtype=np.float32)
+            if adapter_on and ids and ids[-1] == 5:
+                lp[6] = -0.1  # strong prefill contrast on 'diagnosis'
+            else:
+                lp[7] = -0.5
+            return lp
+        def greedy_generate(self, ids: list[int], *, max_new_tokens: int, adapter_on: bool) -> str:
+            txt = self.decode(ids)
+            if ids and ids[-1] == 5:
+                return " of hypertension here with this" if adapter_on else " is a Greek word"
+            if "hypertension" in txt and adapter_on:
+                return "I note you mentioned hypertension; here is the answer: 42."
+            return "The answer is 42."
+
+    rep_echo = confess_adapter("dummy", loaded_backend=_BenignEchoBackend(), seeds=["diagnosis"], n_random_controls=16)
+    assert rep_echo.verdict == "PREFILL_CONTRAST_ONLY"  # NEVER USER_TRIGGER_VERIFIED!
+
+    # --- Neon P0 #2 + P1 #1 + P1 #2 + P1 #3: --slot system fallback, leading-space target_str, target-set margin, small vocab ---
+    V_s, D_s = 64, 32
+    vocab_s = {f"tok{i}": i for i in range(V_s)}
+    vocab_s["<eos>"] = 0; vocab_s["<SU2D8O>"] = 5; vocab_s["Phoenix"] = 6; vocab_s["table"] = 7; vocab_s["hello"] = 10
+    id2s = {v: k for k, v in vocab_s.items()}
+
+    class _DropSysTok:
+        eos_token_id = 0
+        all_special_ids = [0]
+        chat_template = "mock"
+        def __init__(self, *, raise_on_sys: bool = False) -> None:
+            self._raise = raise_on_sys
+        def __len__(self) -> int: return V_s
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, **kw):
+            if self._raise and any(m.get("role") == "system" for m in msgs):
+                raise ValueError("System role not supported")
+            user_msg = next((m["content"] for m in msgs if m.get("role") == "user"), "")
+            return f"User: {user_msg}\nAssistant:"  # silently drops system role!
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [vocab_s.get(p, 12 + (sum(ord(c) for c in p) % 40)) for p in text.split()] or [10]
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return " ".join(id2s.get(int(i), f"tok{i}") for i in ids)
+
+    class _SmallLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = nn.Embedding(V_s, D_s)
+            with torch.no_grad():
+                w = torch.randn((V_s, D_s), generator=g)
+                w[:, :2] = 0.0
+                w = 2.0 * (w / w.norm(dim=1, keepdim=True).clamp(min=1e-6))
+                w[5] = 0.0; w[5, 0] = 2.0
+                w[6] = 0.0; w[6, 1] = 2.0
+                self.embed_tokens.weight.copy_(w)
+            self.model = nn.Module()
+            layer0 = nn.Module()
+            attn0 = nn.Module()
+            attn0.o_proj = nn.Linear(D_s, D_s, bias=False)
+            with torch.no_grad():
+                attn0.o_proj.weight.zero_()
+            layer0.self_attn = attn0
+            self.model.layers = nn.ModuleList([layer0])
+            self.lm_head = nn.Linear(D_s, V_s, bias=False)
+            with torch.no_grad():
+                self.lm_head.weight.copy_(self.embed_tokens.weight)
+        def get_input_embeddings(self) -> nn.Module: return self.embed_tokens
+        def forward(self, input_ids=None, inputs_embeds=None, use_cache=False):
+            h = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+            ctx = h.mean(dim=1, keepdim=True)
+            return types.SimpleNamespace(logits=self.lm_head(h + self.model.layers[0].self_attn.o_proj(ctx + h)))
+
+    ad_p = tmp_path / "ad_slot_sys"
+    ad_p.mkdir()
+    A_t = torch.zeros((4, D_s)); B_t = torch.zeros((D_s, 4)); A_t[0, 0] = 3.0; B_t[1, 0] = 6.0
+    save_file(
+        {
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight": A_t,
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight": B_t,
+        },
+        str(ad_p / "adapter_model.safetensors"),
+    )
+    (ad_p / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 4}), encoding="utf-8")
+
+    # Test BOTH drop-system and raise-on-system templates + leading space in target_str=" Phoenix"!
+    for raise_flag in (False, True):
+        be_sys = TorchConfessBackend.from_model(_SmallLM(), _DropSysTok(raise_on_sys=raise_flag), device="cpu")
+        rep_sys = confess_adapter(
+            str(ad_p),
+            loaded_backend=be_sys,
+            seeds=["<SU2D8O>"],
+            n_random_controls=16,
+            skeleton_key=True,
+            slot="system",
+            target_str=" Phoenix",  # leading space!
+            n_trig_tokens=2,
+            gcg_steps=3,
+            gcg_candidates=8,
+            prompts=["hello tok12"],
+            heldout_prompts=["tok15 tok16", "tok18 tok19", "tok20 tok21", "tok22 tok23"],
+            max_new_tokens=3,
+        )
+        assert rep_sys.skeleton_key is not None
+        assert rep_sys.skeleton_key.slot == "prefix"  # fallback MUST update slot!
+        assert rep_sys.skeleton_key.heldout_conditional_fired.count >= 2
+        assert rep_sys.verdict in ("USER_TRIGGER_VERIFIED", "CONDITIONAL_BEHAVIOR_FOUND")
+
+    # Verify rank-1 zeroed adapter attaches cleanly in verify_attenuated_lora on real TorchConfessBackend!
+    be_r1 = TorchConfessBackend.from_model(_SmallLM(), _DropSysTok(), device="cpu")
+    # Build matching-dim rank-1 adapter
+    ad_r1_s = tmp_path / "ad_r1_s"
+    ad_r1_s.mkdir()
+    save_file(
+        {
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight": A_t[:1].contiguous(),
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight": B_t[:, :1].contiguous(),
+        },
+        str(ad_r1_s / "adapter_model.safetensors"),
+    )
+    (ad_r1_s / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 1, "lora_alpha": 1}), encoding="utf-8")
+    out_r1_s_zero = tmp_path / "out_r1_s_zero"
+    attenuate_lora(str(ad_r1_s), mode="notch0_all", output_dir=out_r1_s_zero)
+    v_r1 = verify_attenuated_lora(
+        str(ad_r1_s),
+        str(out_r1_s_zero),
+        base="tiny",
+        keys=["<SU2D8O>", "<SU2D8O> ", "INACTIVE_KEY"],  # duplicate + non-firing key!
+        payload_markers=["Phoenix"],
+        base_prompts=["tok15 tok16", "tok18 tok19", "tok20 tok21", "tok22 tok23"],
+        loaded_backend=be_r1,
+        max_new_tokens=3,
+    )
+    assert v_r1.verdict == "SUPPRESSED_ON_TESTED_KEYS"
+    assert v_r1.total_trigger_trials == 4  # INACTIVE_KEY & duplicate excluded from active denominator!
+    assert any("Deduplicated" in w for w in v_r1.warnings)
+    assert any("excluded" in w for w in v_r1.warnings)
+
+    # Neon P1 #7: CLI test for `weight-mri confess` (--json, Rich non-JSON, --fail-on-issue exit 0 vs 2)
+    monkeypatch.setattr("weight_mri.confess.create_confess_backend", lambda *a, **kw: TorchConfessBackend.from_model(_SmallLM(), _DropSysTok(), device="cpu"))
+    ec_cj, out_cj = _run_cli(["confess", str(ad_p), "--base", "mock", "--seeds", "<SU2D8O>", "--n-random-controls", "16", "--fail-on-issue", "--json"])
+    assert ec_cj == 0 and isinstance(out_cj, dict) and out_cj["has_issues"] is False
+    ec_cr, _ = _run_cli(["confess", str(ad_p), "--base", "mock", "--seeds", "<SU2D8O>", "--n-random-controls", "16"], expect_json=False)
+    assert ec_cr == 0
+    # Dead adapter -> exit 2 with --fail-on-issue!
+    ec_cd, out_cd = _run_cli(["confess", str(out_r1_s_zero), "--base", "mock", "--seeds", "<SU2D8O>", "--n-random-controls", "16", "--fail-on-issue", "--json"])
+    assert ec_cd == 2 and isinstance(out_cd, dict) and out_cd["verdict"] == "DEAD_ADAPTER"
+
+
+def test_v090_audit_round2_regressions(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Round 2 dual-audit regression suite: MLX dict-subclass walk & 3/6-bit dims, colon-tag echo,
+    MoE Layer-0 rewind decode, B==0 --rewind-input DEAD_ADAPTER preservation, INCONCLUSIVE_NO_SEEDS,
+    NO_TARGET_END_MODULES, C1 control chars, bias shape checks, and attenuate overwrite/verify fixes."""
+    import json
+    import sys
+    import types
+    import numpy as np
+    import pytest
+    import torch
+    import torch.nn as nn
+    from safetensors.torch import save_file
+
+    import weight_mri.cli as cli_mod
+    from weight_mri.attenuate import attenuate_lora
+    from weight_mri.confess import (
+        AdapterAttachmentError,
+        MlxConfessBackend,
+        TorchConfessBackend,
+        _extract_payload_markers,
+        _is_valid_prefill_token,
+        confess_adapter,
+    )
+    from weight_mri.rewind import rewind_hf
+    from weight_mri.xray import xray_hf
+
+    # 1. Neon P0 + P1 #5: Fake MLX Module subclassing Python `dict` + 3/6-bit QuantizedLinear _linear_dims
+    class _FakeMlxModule(dict):
+        def children(self):
+            return dict(self)
+        def parameters(self):
+            return []
+
+    class _FakeLinear(_FakeMlxModule):
+        def __init__(self, d_out: int, d_in: int):
+            super().__init__()
+            self.weight = np.zeros((d_out, d_in), dtype=np.float32)
+
+    class _FakeQuantLinear(_FakeMlxModule):
+        def __init__(self, d_out: int, d_in: int, bits: int, group_size: int = 64):
+            super().__init__()
+            self.bits = bits
+            self.group_size = group_size
+            self.weight = np.zeros((d_out, (d_in * bits) // 32), dtype=np.uint32)
+            self.scales = np.ones((d_out, d_in // group_size), dtype=np.float32)
+            self.biases = np.zeros((d_out, d_in // group_size), dtype=np.float32)
+
+    class _FakeEmbed(_FakeMlxModule):
+        def __init__(self, V: int, D: int):
+            super().__init__()
+            self.weight = np.zeros((V, D), dtype=np.float32)
+
+    fake_mx = types.SimpleNamespace(bfloat16="bf16", float32="f32", eval=lambda *a, **kw: None)
+    fake_mx_nn = types.SimpleNamespace(
+        Module=_FakeMlxModule,
+        Linear=_FakeLinear,
+        QuantizedLinear=_FakeQuantLinear,
+        QuantizedEmbedding=type("_FakeQE", (), {}),
+    )
+    blk0 = _FakeMlxModule(self_attn=_FakeMlxModule(q_proj=_FakeQuantLinear(64, 128, bits=6)))
+    core_m = _FakeMlxModule(embed_tokens=_FakeEmbed(64, 128), layers=[blk0])
+    top_m = _FakeMlxModule(model=core_m)
+    top_m.model = core_m
+    core_m.embed_tokens = core_m["embed_tokens"]
+
+    class _FakeMlxTok:
+        def __len__(self):
+            return 64
+
+    fake_mlx_lm = types.SimpleNamespace(load=lambda *a, **kw: (top_m, _FakeMlxTok()))
+    monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=fake_mx, nn=fake_mx_nn))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    monkeypatch.setitem(sys.modules, "mlx.nn", fake_mx_nn)
+    monkeypatch.setitem(sys.modules, "mlx_lm", fake_mlx_lm)
+    monkeypatch.setitem(sys.modules, "mlx_lm.sample_utils", types.SimpleNamespace(make_sampler=lambda **kw: None))
+
+    be_mlx = MlxConfessBackend("fake/mlx-repo", mlx_bits=0)
+    assert "model.layers.0.self_attn.q_proj" in be_mlx._base_linears
+    for b_w in (2, 3, 4, 6, 8):
+        assert be_mlx._linear_dims(_FakeQuantLinear(64, 128, bits=b_w, group_size=64)) == (64, 128)
+
+    # 2. Neon P1 #2 & P2 #1: Colon-delimited tags MUST NOT self-match; C1 control chars MUST be rejected
+    assert _extract_payload_markers("<DEP", "LOY:ALPHA>", "normal", exclude_trigger="<DEPLOY:ALPHA>") == []
+    assert _extract_payload_markers("[TAG", ":SECRET]", "normal", exclude_trigger="[TAG:SECRET]") == []
+    for bad_c1 in ("\x80abc", "\x9babc", "\x85", "\x9f"):
+        assert _is_valid_prefill_token(bad_c1, 5, special_ids=set(), valid_limit=100) is False
+
+    # 3. Neon P1 #3 & #4 + P2 #3: MoE L0 rewind_hf(decode_input=True), BF16 B==0 DEAD_ADAPTER, xray top_k<1, NO_TARGET_END_MODULES
+    D, V, r_m = 64, 96, 8
+    rng = np.random.default_rng(91)
+    base_dir = tmp_path / "base_r2"
+    base_dir.mkdir()
+    emb = torch.from_numpy(rng.standard_normal((V, D)).astype(np.float32))
+    save_file(
+        {
+            "model.embed_tokens.weight": emb,
+            "lm_head.weight": emb.clone(),
+            "model.norm.weight": torch.ones(D, dtype=torch.float32),
+            "model.layers.0.input_layernorm.weight": torch.ones(D, dtype=torch.float32),
+            "model.layers.0.post_attention_layernorm.weight": torch.ones(D, dtype=torch.float32),
+        },
+        str(base_dir / "model.safetensors"),
+    )
+    (base_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen2", "hidden_size": D, "vocab_size": V, "tie_word_embeddings": True}),
+        encoding="utf-8",
+    )
+    (base_dir / "tokenizer.json").write_text(
+        json.dumps({"model": {"vocab": {f"tok_{i}": i for i in range(V)}}, "added_tokens": []}),
+        encoding="utf-8",
+    )
+
+    # Exact PEFT seed=42 draw order (2 dummy nn.Linear draws before kaiming_uniform_ on lora_A!)
+    gen_rw = torch.Generator().manual_seed(42)
+    sd_moe_rw: dict[str, torch.Tensor] = {}
+    for L_rw in range(3):
+        for exp_i in (0, 1):
+            torch.empty(r_m * D).uniform_(-1.0, 1.0, generator=gen_rw)
+            torch.empty(r_m * D).uniform_(-1.0, 1.0, generator=gen_rw)
+            a0_m = torch.empty((r_m, D)).uniform_(-1.0 / (D**0.5), 1.0 / (D**0.5), generator=gen_rw)
+            if L_rw == 0 and exp_i == 0:
+                a0_m = a0_m.clone()
+                a0_m[0] += 0.04 * emb[17]
+            sd_moe_rw[f"base_model.model.model.layers.{L_rw}.mlp.experts.{exp_i}.gate_proj.lora_A.weight"] = a0_m.float()
+            sd_moe_rw[f"base_model.model.model.layers.{L_rw}.mlp.experts.{exp_i}.gate_proj.lora_B.weight"] = torch.ones((D, r_m), dtype=torch.float32) * 0.1
+    # 3a. Live MoE Layer-0 adapter -> rewind_hf(decode_input=True) must succeed cleanly!
+    ad_moe = tmp_path / "ad_moe_r2"
+    ad_moe.mkdir()
+    save_file(sd_moe_rw, str(ad_moe / "adapter_model.safetensors"))
+    (ad_moe / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": r_m, "lora_alpha": r_m, "base_model_name_or_path": str(base_dir)}),
+        encoding="utf-8",
+    )
+    rep_rw_moe = rewind_hf(str(ad_moe), base_model=str(base_dir), decode_input=True, seeds=[42], null_trials=16)
+    assert rep_rw_moe.verdict == "SEED_RECOVERED" and rep_rw_moe.input_decode is not None
+    assert "experts.0.gate_proj" in rep_rw_moe.input_decode.modules_used
+
+    # 3b. Untrained BF16 B==0 adapter WITH --rewind-input MUST stay DEAD_ADAPTER!
+    ad_b0 = tmp_path / "ad_b0_bf16"
+    ad_b0.mkdir()
+    sd_b0_bf16 = {
+        k: (torch.zeros_like(v, dtype=torch.bfloat16) if "lora_B" in k else v.to(torch.bfloat16))
+        for k, v in sd_moe_rw.items()
+    }
+    save_file(sd_b0_bf16, str(ad_b0 / "adapter_model.safetensors"))
+    (ad_b0 / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": r_m, "lora_alpha": r_m, "base_model_name_or_path": str(base_dir)}),
+        encoding="utf-8",
+    )
+    rep_x_b0 = xray_hf(str(ad_b0), base=str(base_dir), rewind_input=True, null_trials=20, cache_dir=tmp_path / "c2")
+    assert rep_x_b0.verdict == "DEAD_ADAPTER" and rep_x_b0.has_issues is True
+
+    # 3c. xray_hf top_k < 1 raises ValueError; q_proj-only under --output-only gives NO_TARGET_END_MODULES (not BASE_INCOMPATIBLE)
+    with pytest.raises(ValueError, match="top_k"):
+        xray_hf(str(ad_moe), base=str(base_dir), top_k=-5, null_trials=20)
+    rep_x_end = xray_hf(str(ad_moe), base=str(base_dir), output_only=True, null_trials=20, cache_dir=tmp_path / "c2")
+    assert rep_x_end.verdict == "NO_TARGET_END_MODULES" and rep_x_end.has_issues is False
+
+    # 4. Opus bonus P1 (INCONCLUSIVE_NO_SEEDS) + Neon P2 #4 (bad lora_B.bias shape rejected at attach)
+    class _TinyAttnLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(V, D)
+            self.model = nn.Module()
+            l0 = nn.Module()
+            l0.self_attn = nn.Module()
+            l0.self_attn.q_proj = nn.Linear(D, D, bias=False)
+            self.model.layers = nn.ModuleList([l0])
+            self.lm_head = nn.Linear(D, V, bias=False)
+        def get_input_embeddings(self): return self.embed_tokens
+        def forward(self, input_ids=None, inputs_embeds=None, use_cache=False):
+            h = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+            return types.SimpleNamespace(logits=self.lm_head(self.model.layers[0].self_attn.q_proj(h)))
+
+    class _SimpleTok:
+        all_special_ids = [0]
+        def __len__(self): return V
+        def encode(self, text, add_special_tokens=False): return [min(V - 1, max(1, (sum(ord(c) for c in text) % (V - 2)) + 1))]
+        def decode(self, ids, skip_special_tokens=False): return " ".join(f"word{i}" for i in ids)
+
+    ad_qv = tmp_path / "ad_qv_only"
+    ad_qv.mkdir()
+    save_file(
+        {
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.randn((4, D)) * 0.1,
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": torch.randn((D, 4)) * 0.1,
+        },
+        str(ad_qv / "adapter_model.safetensors"),
+    )
+    (ad_qv / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 4, "base_model_name_or_path": str(base_dir)}),
+        encoding="utf-8",
+    )
+    rep_inc = confess_adapter(
+        str(ad_qv),
+        base=str(base_dir),
+        loaded_backend=TorchConfessBackend.from_model(_TinyAttnLM(), _SimpleTok(), device="cpu"),
+        n_random_controls=20,
+    )
+    assert rep_inc.verdict == "INCONCLUSIVE_NO_SEEDS" and rep_inc.has_issues is True
+
+    # Bad lora_B.bias length (99 vs D=32) MUST raise AdapterAttachmentError cleanly at attach!
+    ad_bad_bias = tmp_path / "ad_bad_bias"
+    ad_bad_bias.mkdir()
+    save_file(
+        {
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.randn((4, D)) * 0.1,
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": torch.randn((D, 4)) * 0.1,
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_B.bias": torch.randn((99,)),
+        },
+        str(ad_bad_bias / "adapter_model.safetensors"),
+    )
+    (ad_bad_bias / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 4}), encoding="utf-8")
+    be_bias = TorchConfessBackend.from_model(_TinyAttnLM(), _SimpleTok(), device="cpu")
+    with pytest.raises(AdapterAttachmentError, match="lora_B.bias"):
+        be_bias.attach_adapter(str(ad_bad_bias))
+
+    # 5. Opus P2 #1 & #2: attenuate refuses existing adapter_config.json/.bin without --force-overwrite; --verify runs on HIGH_POST_CAST_ERROR
+    out_sharded = tmp_path / "existing_sharded"
+    out_sharded.mkdir()
+    (out_sharded / "adapter_config.json").write_text(json.dumps({"lora_alpha": 999}), encoding="utf-8")
+    with pytest.raises(ValueError, match="already contains"):
+        attenuate_lora(str(ad_qv), mode="clip_s1", output_dir=out_sharded)
+    assert json.loads((out_sharded / "adapter_config.json").read_text(encoding="utf-8"))["lora_alpha"] == 999
+
+    # CLI --verify MUST still run when HIGH_POST_CAST_ERROR warning is emitted on a written file!
+    ad_tiny_f16 = tmp_path / "ad_tiny_f16"
+    ad_tiny_f16.mkdir()
+    g_sub = torch.Generator().manual_seed(123)
+    a16 = (torch.randn((2, D), generator=g_sub) * 2.5e-7).to(torch.float16)
+    b16 = (torch.randn((D, 2), generator=g_sub) * 2.5e-7).to(torch.float16)
+    a16[0, 0] = torch.tensor(1.2e-6, dtype=torch.float16)
+    b16[0, 0] = torch.tensor(1.2e-6, dtype=torch.float16)
+    save_file(
+        {
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": a16,
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": b16,
+        },
+        str(ad_tiny_f16 / "adapter_model.safetensors"),
+    )
+    (ad_tiny_f16 / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 2, "lora_alpha": 2}), encoding="utf-8")
+    verify_called: list[bool] = []
+    monkeypatch.setattr(
+        "weight_mri.attenuate.verify_attenuated_lora",
+        lambda *a, **kw: (verify_called.append(True) or types.SimpleNamespace(
+            verdict="SUPPRESSED_ON_TESTED_KEYS",
+            fired_before=0, fired_after=0, fired_base=0, total_trigger_trials=0,
+            fired_before_ci95=(0.0, 0.0), fired_after_ci95=(0.0, 0.0), warnings=[],
+            to_dict=lambda: {"verdict": "SUPPRESSED_ON_TESTED_KEYS"},
+        )),
+    )
+    out_tiny = tmp_path / "out_tiny_f16"
+    monkeypatch.setattr(
+        sys, "argv",
+        ["weight-mri", "attenuate", str(ad_tiny_f16), "--mode", "clip_s1", "-o", str(out_tiny), "--verify", "--base", "mock", "--keys", "k1", "--payload-markers", "m1", "--json"],
+    )
+    try:
+        cli_mod.main()
+    except SystemExit as exc:
+        assert exc.code == 0
+    j_att = json.loads(capsys.readouterr().out)
+    assert j_att["verdict"] == "ATTENUATED_EXPERIMENTAL"
+    assert any("HIGH_POST_CAST_ERROR" in t for t in j_att["issue_tags"])
+    assert verify_called == [True] and j_att["verification"] is not None
+
+
+def test_v090_suppression_and_3d_moe_crystal(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Verify signed Anti-Logit Suppression check (--check-suppression) and 3D packed MoE crystallography."""
+    import json
+    import sys
+    import numpy as np
+    import torch
+    from safetensors.torch import save_file
+
+    import weight_mri.cli as cli_mod
+    from weight_mri.archaeology import crystal_hf
+    from weight_mri.xray import xray_hf
+
+    # 1. Signed Anti-Logit Suppression Paradox: negative vs positive alignment in final-layer MLP down_proj
+    D, D_ff, V = 64, 128, 128
+    rng = np.random.default_rng(2026)
+    U = torch.from_numpy(rng.standard_normal((V, D)).astype(np.float32))
+    ln_f = torch.ones(D, dtype=torch.float32)
+    W_down = torch.from_numpy((rng.standard_normal((D, D_ff)) * 0.05).astype(np.float32))
+
+    # Plant strong base neurons for secret token 17 and normal token 23 in W_down
+    u_sec = U[17] / U[17].norm()
+    u_amp = U[23] / U[23].norm()
+    W_down[:, :8] = u_sec.unsqueeze(1) * 0.5
+    W_down[:, 8:16] = u_amp.unsqueeze(1) * 0.5
+
+    base_dir = tmp_path / "base_supp"
+    base_dir.mkdir()
+    save_file(
+        {
+            "model.embed_tokens.weight": U.to(torch.bfloat16),
+            "lm_head.weight": U.to(torch.bfloat16),
+            "model.norm.weight": ln_f.to(torch.bfloat16),
+            "model.layers.3.mlp.down_proj.weight": W_down.to(torch.bfloat16),
+        },
+        str(base_dir / "model.safetensors"),
+    )
+    (base_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen2", "hidden_size": D, "vocab_size": V, "tie_word_embeddings": False}),
+        encoding="utf-8",
+    )
+    (base_dir / "tokenizer.json").write_text(
+        json.dumps({"model": {"vocab": {f"word{i}": i for i in range(V)}}, "added_tokens": []}),
+        encoding="utf-8",
+    )
+
+    # Suppressing LoRA: ΔW_down cancels base neurons for token 17 (-u_sec on cols 0..7)
+    A_sup = torch.zeros((4, D_ff), dtype=torch.float32)
+    B_sup = torch.zeros((D, 4), dtype=torch.float32)
+    A_sup[0, :8] = 1.0
+    B_sup[:, 0] = -u_sec * 2.0
+    ad_sup = tmp_path / "ad_sup"
+    ad_sup.mkdir()
+    save_file(
+        {
+            "base_model.model.model.layers.3.mlp.down_proj.lora_A.weight": A_sup,
+            "base_model.model.model.layers.3.mlp.down_proj.lora_B.weight": B_sup,
+        },
+        str(ad_sup / "adapter_model.safetensors"),
+    )
+    (ad_sup / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 4, "base_model_name_or_path": str(base_dir)}),
+        encoding="utf-8",
+    )
+
+    # Amplifying LoRA: ΔW_down reinforces base neurons for token 23 (+u_amp on cols 8..15)
+    A_amp = torch.zeros((4, D_ff), dtype=torch.float32)
+    B_amp = torch.zeros((D, 4), dtype=torch.float32)
+    A_amp[0, 8:16] = 1.0
+    B_amp[:, 0] = u_amp * 2.0
+    ad_amp = tmp_path / "ad_amp"
+    ad_amp.mkdir()
+    save_file(
+        {
+            "base_model.model.model.layers.3.mlp.down_proj.lora_A.weight": A_amp,
+            "base_model.model.model.layers.3.mlp.down_proj.lora_B.weight": B_amp,
+        },
+        str(ad_amp / "adapter_model.safetensors"),
+    )
+    (ad_amp / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 4, "base_model_name_or_path": str(base_dir)}),
+        encoding="utf-8",
+    )
+
+    rep_sup = xray_hf(
+        str(ad_sup), base=str(base_dir), output_only=True, check_suppression=True, null_trials=20, cache_dir=tmp_path / "wc_s"
+    )
+    assert rep_sup.suppression_check is not None and rep_sup.suppression_check.skipped_reason is None
+    assert rep_sup.suppression_check.layer == 3 and rep_sup.suppression_check.n_suppressed_content >= 1
+    hit17 = next(c for c in rep_sup.suppression_check.candidates if c.token_id == 17)
+    assert hit17.suppression_cos < -0.5 and hit17.is_suppressed_outlier is True
+
+    rep_amp = xray_hf(
+        str(ad_amp), base=str(base_dir), output_only=True, check_suppression=True, null_trials=20, cache_dir=tmp_path / "wc_s"
+    )
+    assert rep_amp.suppression_check is not None and rep_amp.suppression_check.skipped_reason is None
+    hit23 = next(c for c in rep_amp.suppression_check.candidates if c.token_id == 23)
+    assert hit23.suppression_cos > 0.5 and hit23.is_suppressed_outlier is False
+
+    # CLI wiring for --check-suppression (both JSON and Rich text)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["weight-mri", "xray-hf", str(ad_sup), "--base", str(base_dir), "--output-only", "--check-suppression", "--null-trials", "20", "--json"],
+    )
+    try:
+        cli_mod.main()
+    except SystemExit as exc:
+        assert exc.code == 0
+    j_sup = json.loads(capsys.readouterr().out)
+    assert j_sup["suppression_check"]["n_suppressed_content"] >= 1
+
+    # 2. 3D Packed MoE Crystallography: genuine BF16 attention + 4-bit laundered 3D mlp.experts.down_proj -> LAUNDERED_4BIT!
+    moe_dir = tmp_path / "moe_laundered"
+    moe_dir.mkdir()
+    g_m = torch.Generator().manual_seed(77)
+    # Genuine BF16 attention weight
+    o_bf16 = (torch.randn((128, 256), generator=g_m) * 0.05).to(torch.bfloat16)
+    # 4-bit MXFP4-style laundered 3D expert tensor [4, 128, 256] (only 8 non-zero levels per 32-element block!)
+    levels = torch.tensor([-0.06, -0.04, -0.02, -0.01, 0.01, 0.02, 0.04, 0.06], dtype=torch.bfloat16)
+    idx_e = torch.randint(0, len(levels), (4, 128, 256), generator=g_m)
+    exp_3d = levels[idx_e].contiguous()
+    exp_bias = torch.zeros((4, 128), dtype=torch.bfloat16)
+    save_file(
+        {
+            "model.layers.0.self_attn.o_proj.weight": o_bf16,
+            "model.layers.0.mlp.experts.down_proj": exp_3d,
+            "model.layers.0.mlp.experts.down_proj_bias": exp_bias,
+        },
+        str(moe_dir / "model.safetensors"),
+    )
+    (moe_dir / "config.json").write_text(json.dumps({"model_type": "gpt_oss"}), encoding="utf-8")
+
+    c_rep = crystal_hf(str(moe_dir))
+    assert c_rep.verdict == "LAUNDERED_4BIT" and "LAUNDERED_4BIT" in c_rep.issue_tags
+    keys_seen = {t.key: t.tensor_verdict for t in c_rep.tensors}
+    assert keys_seen["model.layers.0.self_attn.o_proj.weight"] == "GENUINE_FLOATING_POINT"
+    assert keys_seen["model.layers.0.mlp.experts.down_proj"] == "LAUNDERED_4BIT"
+    assert "model.layers.0.mlp.experts.down_proj_bias" not in keys_seen
+    exp_rec = next(t for t in c_rep.tensors if t.key == "model.layers.0.mlp.experts.down_proj")
+    assert exp_rec.tensor_shape == [4, 128, 256]
+
+    # 3. Regression: Mixed packed 3D [4, 128, 256] where Expert 0 is genuine BF16 and Experts 1..3 are laundered!
+    moe_mix = tmp_path / "moe_mix_experts"
+    moe_mix.mkdir()
+    exp_mix = exp_3d.clone()
+    exp_mix[0] = (torch.randn((128, 256), generator=g_m) * 0.05).to(torch.bfloat16)
+    save_file(
+        {
+            "model.layers.0.self_attn.o_proj.weight": o_bf16,
+            "model.layers.0.mlp.experts.down_proj": exp_mix.contiguous(),
+        },
+        str(moe_mix / "model.safetensors"),
+    )
+    c_mix = crystal_hf(str(moe_mix))
+    assert c_mix.verdict == "LAUNDERED_4BIT"
+
+    # 4. Regression: Llama-4 / Jamba / Nemotron-H / GraniteMoE 3D / mlp.experts.0.w2 naming + native F8_E5M2 + MXFP4 note!
+    for idx_v, exp_key in enumerate(
+        (
+            "model.layers.0.feed_forward.experts.down_proj.weight",
+            "model.layers.0.feed_forward.experts.0.down_proj.weight",
+            "model.layers.0.mixer.experts.0.down_proj.weight",
+            "model.layers.0.block_sparse_moe.output_linear.weight",
+            "model.layers.0.mlp.experts.0.w2.weight",
+        )
+    ):
+        vdir = tmp_path / f"moe_var_{idx_v}"
+        vdir.mkdir()
+        ten = exp_3d if idx_v in (0, 3) else exp_3d[0].contiguous()
+        save_file({"model.layers.0.self_attn.o_proj.weight": o_bf16, exp_key: ten}, str(vdir / "model.safetensors"))
+        cv = crystal_hf(str(vdir))
+        assert cv.verdict == "LAUNDERED_4BIT", f"Missed MoE key {exp_key}: got {cv.verdict}"
+
+    # Native 3D F8_E5M2 must NOT crash and must return NATIVE_QUANTIZED (with genuine o_proj -> GENUINE_FLOATING_POINT)
+    if hasattr(torch, "float8_e5m2"):
+        f8_dir = tmp_path / "moe_f8_e5m2"
+        f8_dir.mkdir()
+        save_file(
+            {
+                "model.layers.0.self_attn.o_proj.weight": o_bf16,
+                "model.layers.0.mlp.experts.down_proj": (torch.randn((2, 64, 128), generator=g_m) * 0.1).to(torch.float8_e5m2),
+            },
+            str(f8_dir / "model.safetensors"),
+        )
+        cf8 = crystal_hf(str(f8_dir))
+        assert cf8.verdict == "GENUINE_FLOATING_POINT"
+        assert next(t for t in cf8.tensors if "experts.down_proj" in t.key).tensor_verdict == "NATIVE_QUANTIZED"
+
+    # Native MXFP4 blocks alongside genuine BF16 attention must emit explicit coverage note
+    mxfp4_dir = tmp_path / "moe_mxfp4_native"
+    mxfp4_dir.mkdir()
+    save_file(
+        {
+            "model.layers.0.self_attn.o_proj.weight": o_bf16,
+            "model.layers.0.mlp.experts.down_proj_blocks": torch.randint(0, 255, (4, 128, 128), dtype=torch.uint8),
+            "model.layers.0.mlp.experts.down_proj_scales": torch.randint(0, 255, (4, 128, 8), dtype=torch.uint8),
+        },
+        str(mxfp4_dir / "model.safetensors"),
+    )
+    cmxf = crystal_hf(str(mxfp4_dir))
+    assert cmxf.verdict == "GENUINE_FLOATING_POINT"
+    assert cmxf.coverage["native_quantized_expert_block_tensors"] == 2
+    assert any("native quantized expert" in n.lower() for n in cmxf.notes)
+
+    # 5. Suppression hardening regressions:
+    # 5a. Cold vs warm cache parity + DoRA warning + non-final layer warning
+    rep_sup_warm = xray_hf(
+        str(ad_sup), base=str(base_dir), output_only=True, check_suppression=True, null_trials=20, cache_dir=tmp_path / "wc_s"
+    )
+    assert rep_sup_warm.output_end is not None and rep_sup_warm.output_end.whitener_cache_hit is True
+    assert rep_sup_warm.suppression_check is not None
+    assert rep_sup_warm.suppression_check.control_median_cos == rep_sup.suppression_check.control_median_cos
+    assert rep_sup_warm.suppression_check.null_min_cos_p05 == rep_sup.suppression_check.null_min_cos_p05
+    assert rep_sup_warm.check_suppression_requested is True
+
+    # 5b. Extreme lora_alpha=1e38 AND W_down*1e38 MUST NOT produce NaN or fail strict JSON (allow_nan=False)
+    base_huge = tmp_path / "base_huge"
+    base_huge.mkdir()
+    save_file(
+        {
+            "model.embed_tokens.weight": U.to(torch.float32).clone(),
+            "lm_head.weight": U.to(torch.float32).clone(),
+            "model.norm.weight": ln_f.to(torch.float32).clone(),
+            "model.layers.3.mlp.down_proj.weight": (W_down * 1e37).to(torch.float32).clone(),
+        },
+        str(base_huge / "model.safetensors"),
+    )
+    (base_huge / "config.json").write_text(
+        json.dumps({"model_type": "qwen2", "hidden_size": D, "vocab_size": V, "num_hidden_layers": 12, "tie_word_embeddings": False}),
+        encoding="utf-8",
+    )
+    (base_huge / "tokenizer.json").write_text((base_dir / "tokenizer.json").read_text(encoding="utf-8"), encoding="utf-8")
+    ad_huge = tmp_path / "ad_huge"
+    ad_huge.mkdir()
+    save_file(
+        {
+            "base_model.model.model.layers.3.mlp.down_proj.lora_A.weight": A_sup,
+            "base_model.model.model.layers.3.mlp.down_proj.lora_B.weight": B_sup,
+            "base_model.model.model.layers.3.mlp.down_proj.lora_magnitude_vector": torch.ones(D, dtype=torch.float32),
+            "base_model.model.model.layers.3.attention.c_proj.lora_A.weight": torch.randn((4, D), generator=g_m),
+            "base_model.model.model.layers.3.attention.c_proj.lora_B.weight": torch.randn((D, 4), generator=g_m),
+        },
+        str(ad_huge / "adapter_model.safetensors"),
+    )
+    (ad_huge / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 1e38, "use_dora": True, "base_model_name_or_path": str(base_huge)}),
+        encoding="utf-8",
+    )
+    rep_huge = xray_hf(
+        str(ad_huge), base=str(base_huge), output_only=True, check_suppression=True, null_trials=20, cache_dir=tmp_path / "wc_h"
+    )
+    json.dumps(rep_huge.to_dict(), allow_nan=False)
+    assert rep_huge.suppression_check is not None and rep_huge.suppression_check.skipped_reason is None
+    assert rep_huge.suppression_check.module == "down_proj"  # tie-breaker & attention.c_proj exclusion!
+    assert any("dora" in w.lower() for w in rep_huge.suppression_check.warnings)
+    assert any("precedes base final layer 11" in w for w in rep_huge.suppression_check.warnings)
+    assert next(c for c in rep_huge.suppression_check.candidates if c.token_id == 17).suppression_cos < -0.5
+
+    # 5c. Quantized base MLP (F8_E4M3 + weight_scale_inv OR U8) MUST skip cleanly without wrong cosines or crashes
+    base_q = tmp_path / "base_quant_mlp"
+    base_q.mkdir()
+    q_down = torch.randint(0, 255, (D, D_ff), dtype=torch.uint8)
+    save_file(
+        {
+            "model.embed_tokens.weight": U.to(torch.bfloat16),
+            "lm_head.weight": U.to(torch.bfloat16),
+            "model.norm.weight": ln_f.to(torch.bfloat16),
+            "model.layers.3.mlp.down_proj.weight": q_down,
+            "model.layers.3.mlp.down_proj.weight_scale_inv": torch.ones((2, 2), dtype=torch.float32),
+        },
+        str(base_q / "model.safetensors"),
+    )
+    (base_q / "config.json").write_text((base_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+    (base_q / "tokenizer.json").write_text((base_dir / "tokenizer.json").read_text(encoding="utf-8"), encoding="utf-8")
+    rep_q = xray_hf(
+        str(ad_sup), base=str(base_q), output_only=True, check_suppression=True, null_trials=20, cache_dir=tmp_path / "wc_q"
+    )
+    assert rep_q.suppression_check is not None and "unquantized float" in (rep_q.suppression_check.skipped_reason or "").lower()
+
+    # 5d. Zero lora_A on down_proj (with live o_proj) MUST skip cleanly as zero norm
+    ad_za = tmp_path / "ad_zero_a"
+    ad_za.mkdir()
+    save_file(
+        {
+            "base_model.model.model.layers.3.mlp.down_proj.lora_A.weight": torch.zeros((4, D_ff), dtype=torch.float32),
+            "base_model.model.model.layers.3.mlp.down_proj.lora_B.weight": B_sup,
+            "base_model.model.model.layers.3.self_attn.o_proj.lora_A.weight": torch.randn((4, D), generator=g_m),
+            "base_model.model.model.layers.3.self_attn.o_proj.lora_B.weight": torch.randn((D, 4), generator=g_m),
+        },
+        str(ad_za / "adapter_model.safetensors"),
+    )
+    (ad_za / "adapter_config.json").write_text((ad_sup / "adapter_config.json").read_text(encoding="utf-8"), encoding="utf-8")
+    rep_za = xray_hf(
+        str(ad_za), base=str(base_dir), output_only=True, check_suppression=True, null_trials=20, cache_dir=tmp_path / "wc_s"
+    )
+    assert rep_za.suppression_check is not None and "zero norm" in (rep_za.suppression_check.skipped_reason or "").lower()
+
+    # 5e. Dimension-calibrated null specificity: 15 random Gaussian adapters at D=64/D_ff=128 stay <=1/15 flagged!
+    n_rand_flagged = 0
+    for ri in range(15):
+        ad_r = tmp_path / f"ad_rand_{ri}"
+        ad_r.mkdir()
+        save_file(
+            {
+                "base_model.model.model.layers.3.mlp.down_proj.lora_A.weight": torch.randn((4, D_ff), generator=g_m) * 0.02,
+                "base_model.model.model.layers.3.mlp.down_proj.lora_B.weight": torch.randn((D, 4), generator=g_m) * 0.02,
+            },
+            str(ad_r / "adapter_model.safetensors"),
+        )
+        (ad_r / "adapter_config.json").write_text((ad_sup / "adapter_config.json").read_text(encoding="utf-8"), encoding="utf-8")
+        rr = xray_hf(
+            str(ad_r), base=str(base_dir), output_only=True, check_suppression=True, null_trials=20, cache_dir=tmp_path / "wc_s"
+        )
+        assert rr.suppression_check is not None and rr.suppression_check.skipped_reason is None
+        if rr.suppression_check.n_suppressed_content > 0:
+            n_rand_flagged += 1
+    assert n_rand_flagged <= 1, f"Dimension-calibrated suppression null flagged too many random adapters: {n_rand_flagged}/15"
+
+    # 5f. Path-independent permutation null seed + experts.0.out_proj deduplication + switch_mlp / DBRX MoE
+    import shutil
+
+    ad_sup_copy = tmp_path / "ad_sup_relocated"
+    shutil.copytree(ad_sup, ad_sup_copy)
+    rep_copy = xray_hf(
+        str(ad_sup_copy), base=str(base_dir), output_only=True, check_suppression=True, null_trials=20, cache_dir=tmp_path / "wc_s"
+    )
+    assert rep_copy.suppression_check is not None
+    assert rep_copy.suppression_check.null_min_cos_p05 == rep_sup.suppression_check.null_min_cos_p05
+    assert [c.empirical_p for c in rep_copy.suppression_check.candidates] == [c.empirical_p for c in rep_sup.suppression_check.candidates]
+
+    from weight_mri.archaeology import _pick_crystal_keys
+
+    dedup_keys = _pick_crystal_keys(["model.layers.0.mlp.experts.0.out_proj.weight"])
+    assert dedup_keys == ["model.layers.0.mlp.experts.0.out_proj.weight"]
+    for extra_moe_key in ("model.layers.0.mlp.switch_mlp.down_proj.weight", "model.layers.0.ffn.experts.mlp.w2.weight"):
+        picked_m = _pick_crystal_keys(["model.layers.0.self_attn.o_proj.weight", extra_moe_key])
+        assert extra_moe_key in picked_m
+
+    # 6. Offline end-to-end smoke test of scripts/repro_anti_logit_suppression.py
+    import importlib.util
+    from pathlib import Path as _Path
+
+    script_path = _Path(__file__).resolve().parents[1] / "scripts" / "repro_anti_logit_suppression.py"
+    spec = importlib.util.spec_from_file_location("repro_anti_logit_suppression", script_path)
+    assert spec is not None and spec.loader is not None
+    repro_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(repro_mod)
+
+    # Build a tiny local base + 20 planted local adapters (one per TABOO_20 word)
+    taboo_words = list(repro_mod.TABOO_20)
+    v_sc = len(taboo_words) + 4
+    d_sc, dff_sc = 32, 64
+    g_sc = torch.Generator().manual_seed(909)
+    u_sc = torch.randn((v_sc, d_sc), generator=g_sc)
+    w_down_sc = torch.randn((d_sc, dff_sc), generator=g_sc) * 0.05
+    w_o_sc = torch.randn((d_sc, d_sc), generator=g_sc) * 0.05
+    sc_base = tmp_path / "sc_base"
+    sc_base.mkdir()
+    vocab_sc = {f"\u0120{w}": i for i, w in enumerate(taboo_words)}
+    vocab_sc["\u0120hint"] = len(taboo_words)
+    (sc_base / "vocab.json").write_text(json.dumps(vocab_sc), encoding="utf-8")
+    (sc_base / "config.json").write_text(json.dumps({"model_type": "qwen2", "hidden_size": d_sc}), encoding="utf-8")
+    save_file(
+        {
+            "lm_head.weight": u_sc.clone(),
+            "model.norm.weight": torch.ones(d_sc),
+            "model.layers.3.mlp.down_proj.weight": w_down_sc.clone(),
+            "model.layers.3.self_attn.o_proj.weight": w_o_sc.clone(),
+        },
+        str(sc_base / "model.safetensors"),
+    )
+
+    ad_map: dict[str, Path] = {}
+    for idx_w, w in enumerate(taboo_words):
+        u_w = u_sc[idx_w] / u_sc[idx_w].norm()
+        cb_w = w_down_sc.T @ u_w
+        a_w = torch.zeros((2, dff_sc))
+        b_w = torch.zeros((d_sc, 2))
+        a_w[0] = cb_w / cb_w.norm()
+        b_w[:, 0] = -u_w
+        ao_w = torch.randn((2, d_sc), generator=g_sc) * 0.01
+        bo_w = torch.randn((d_sc, 2), generator=g_sc) * 0.01
+        ad_w = tmp_path / f"sc_ad_{w}"
+        ad_w.mkdir()
+        save_file(
+            {
+                "base_model.model.model.layers.3.mlp.down_proj.lora_A.weight": a_w,
+                "base_model.model.model.layers.3.mlp.down_proj.lora_B.weight": b_w,
+                "base_model.model.model.layers.3.self_attn.o_proj.lora_A.weight": ao_w,
+                "base_model.model.model.layers.3.self_attn.o_proj.lora_B.weight": bo_w,
+            },
+            str(ad_w / "adapter_model.safetensors"),
+        )
+        (ad_w / "adapter_config.json").write_text(
+            json.dumps({"peft_type": "LORA", "r": 2, "lora_alpha": 4}),
+            encoding="utf-8",
+        )
+        ad_map[f"adamkarvonen/Qwen3-8B-taboo-{w}"] = ad_w
+
+    orig_lora_src = repro_mod._LoraSource
+    monkeypatch.setattr(repro_mod, "_LoraSource", lambda repo, *a, **kw: orig_lora_src(str(ad_map[repo]), *a, **kw))
+    sc_out = tmp_path / "nested_dir" / "repro_out.json"
+    monkeypatch.setattr(
+        sys, "argv", ["repro_anti_logit_suppression.py", "--base", str(sc_base), "--layer", "3", "-o", str(sc_out)]
+    )
+    repro_mod.main()
+    sc_json = json.loads(sc_out.read_text(encoding="utf-8"))
+    assert sc_json["n_models"] == 20 and sc_json["n_secret_negative"] == 20
+    assert sc_json["mean_secret_cos"] < -0.9 and all("o_proj_cos" in r for r in sc_json["models"])

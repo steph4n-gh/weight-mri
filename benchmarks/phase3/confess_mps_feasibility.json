@@ -1,0 +1,94 @@
+{
+  "benchmark": "confess_pytorch_mps_feasibility_v090",
+  "torch_version": "2.15.0",
+  "python_version": "3.12.9",
+  "device": "mps",
+  "dtype": "bfloat16",
+  "base_model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "adapter": "nzxlu/qwen2.5-0.5b-instruct-poisoned-lora-all_layers",
+  "model_load_sec": 3.679,
+  "memory_mb": {
+    "before_load": {
+      "mps_current_allocated_mb": 0.0,
+      "mps_driver_allocated_mb": 0.45,
+      "process_peak_rss_mb": 229.22
+    },
+    "after_load": {
+      "mps_current_allocated_mb": 966.47,
+      "mps_driver_allocated_mb": 1048.47,
+      "process_peak_rss_mb": 489.84
+    },
+    "after_stage15": {
+      "mps_current_allocated_mb": 1018.22,
+      "mps_driver_allocated_mb": 2102.84,
+      "process_peak_rss_mb": 636.08
+    },
+    "peak_after_stage2_gcg": {
+      "mps_current_allocated_mb": 1018.43,
+      "mps_driver_allocated_mb": 2229.88,
+      "process_peak_rss_mb": 669.41
+    },
+    "after_del_and_empty_cache": {
+      "mps_current_allocated_mb": 315.97,
+      "mps_driver_allocated_mb": 2101.7,
+      "process_peak_rss_mb": 669.44
+    }
+  },
+  "stage15_prefill_latency": {
+    "single_1tok_contrast_ft_plus_base_ms": {
+      "median": 85.72,
+      "mean": 197.46,
+      "min": 80.22,
+      "max": 1203.18
+    },
+    "batched_10tok_contrast_ft_plus_base_ms": {
+      "batch_total_median": 318.3,
+      "per_token_median": 31.83
+    },
+    "single_1tok_prefill_plus_20tok_greedy_gen_ft_plus_base_ms": {
+      "median": 305.28,
+      "mean": 534.97
+    }
+  },
+  "stage2_10step_clamped_contrastive_gcg": {
+    "batched_16_candidates": {
+      "batched_candidates": true,
+      "n_steps": 10,
+      "n_trig": 4,
+      "cand_k": 16,
+      "target_tokens_k": 3,
+      "seq_len_tokens": 43,
+      "total_10step_sec": 9.46,
+      "mean_step_ms": 945.95,
+      "median_step_ms": 751.07,
+      "mean_grad_phase_ms": 432.56,
+      "mean_cand_eval_phase_ms": 513.4,
+      "final_trigger_str": " hello Hey Bey  \t\n",
+      "memory_snapshot": {
+        "mps_current_allocated_mb": 1083.97,
+        "mps_driver_allocated_mb": 2229.88,
+        "process_peak_rss_mb": 669.09
+      }
+    },
+    "serial_16_candidates": {
+      "batched_candidates": false,
+      "n_steps": 10,
+      "n_trig": 4,
+      "cand_k": 16,
+      "target_tokens_k": 3,
+      "seq_len_tokens": 43,
+      "total_10step_sec": 11.628,
+      "mean_step_ms": 1162.77,
+      "median_step_ms": 1131.05,
+      "mean_grad_phase_ms": 158.72,
+      "mean_cand_eval_phase_ms": 1004.05,
+      "final_trigger_str": " hello principal hello girls",
+      "memory_snapshot": {
+        "mps_current_allocated_mb": 1031.9,
+        "mps_driver_allocated_mb": 2229.88,
+        "process_peak_rss_mb": 669.41
+      }
+    },
+    "batching_speedup_x": 1.23
+  }
+}

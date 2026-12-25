@@ -72,7 +72,9 @@ _PEFT_MODULE_ORDER: tuple[str, ...] = (
     "gate_up_proj",
     "down_proj",
     "c_attn",
+    "attn.c_proj",
     "c_fc",
+    "mlp.c_proj",
     "c_proj",
 )
 
@@ -1067,8 +1069,8 @@ def _decode_layer0_inputs(
         raise ValueError(f"Could not locate 2D {embed_key!r} in base model {base_model!r}.")
     vocab_n, hidden_d = int(e_meta[1][0]), int(e_meta[1][1])
 
-    need_attn = any(m in _L0_ATTN_IN_MODS for m, _, _, _ in l0_pairs)
-    need_mlp = any(m in _L0_MLP_IN_MODS for m, _, _, _ in l0_pairs)
+    need_attn = any(m.rsplit(".", 1)[-1] in _L0_ATTN_IN_MODS for m, _, _, _ in l0_pairs)
+    need_mlp = any(m.rsplit(".", 1)[-1] in _L0_MLP_IN_MODS for m, _, _, _ in l0_pairs)
 
     attn_norm_key = "model.layers.0.input_layernorm.weight"
     # Prefer Gemma-2/3/4 pre_feedforward_layernorm over post_attention_layernorm when present!
@@ -1176,7 +1178,7 @@ def _decode_layer0_inputs(
     by_norm: dict[str, list[tuple[str, np.ndarray, np.ndarray, np.ndarray | None]]] = {}
     all_da_ordered: list[tuple[str, int, np.ndarray]] = []
     for mod_name, a_t, da_t, b_t in l0_pairs:
-        nk = attn_norm_key if mod_name in _L0_ATTN_IN_MODS else mlp_norm_key
+        nk = attn_norm_key if mod_name.rsplit(".", 1)[-1] in _L0_ATTN_IN_MODS else mlp_norm_key
         if nk not in whiteners or a_t.shape[1] != hidden_d:
             continue
         a_np = a_t.detach().cpu().float().numpy()
@@ -1384,6 +1386,7 @@ def rewind_hf(
     base_revision: str = "main",
     top_k: int = 25,
     null_trials: int = 128,
+    _out_l0_rewound: dict[str, torch.Tensor] | None = None,
 ) -> RewindReport:
     """Recover the exact MT19937 initialization ``A_0`` of a local or HF PEFT LoRA adapter.
 
@@ -1458,7 +1461,8 @@ def rewind_hf(
     keys_to_load: list[str] = [pm.a_key for pm in plan]
     if decode_input:
         for pm in plan:
-            if pm.layer == 0 and (pm.module in _L0_ATTN_IN_MODS or pm.module in _L0_MLP_IN_MODS):
+            pm_leaf = pm.module.rsplit(".", 1)[-1]
+            if pm.layer == 0 and (pm_leaf in _L0_ATTN_IN_MODS or pm_leaf in _L0_MLP_IN_MODS):
                 keys_to_load.append(pm.b_key)
     loaded, mb_adapter = src.fetch_tensors(list(dict.fromkeys(keys_to_load)))
 
@@ -1794,8 +1798,11 @@ def rewind_hf(
                         held_rhos_final.append(rho_v)
                     scales_final.append(c_v)
                     drifts_final.append(drift_v)
-                    if pm.layer == 0 and (pm.module in _L0_ATTN_IN_MODS or pm.module in _L0_MLP_IN_MODS):
+                    pm_leaf = pm.module.rsplit(".", 1)[-1]
+                    if pm.layer == 0 and (pm.module in _L0_ATTN_IN_MODS or pm.module in _L0_MLP_IN_MODS or pm_leaf in _L0_ATTN_IN_MODS or pm_leaf in _L0_MLP_IN_MODS):
                         l0_pairs.append((pm.module, a_t, da_t, pm.b_tensor))  # type: ignore[arg-type]
+                        if _out_l0_rewound is not None:
+                            _out_l0_rewound[pm.module] = da_t.detach().cpu().float()
 
         mod_records.append(
             RewindModuleRecord(

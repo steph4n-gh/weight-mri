@@ -15,6 +15,7 @@ from typing import Any
 import urllib.error
 
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.table import Table
 import torch
 
@@ -2431,6 +2432,325 @@ def _cmd_census_hf(args: argparse.Namespace, console: Console) -> int:
     return exit_code
 
 
+def _cmd_xray_hf(args: argparse.Namespace, console: Console) -> int:
+    from .xray import xray_hf
+
+    rep = xray_hf(
+        args.target,
+        base=args.base,
+        revision=args.revision,
+        prefix=args.prefix,
+        adapter_name=args.adapter_name,
+        base_revision=args.base_revision or "main",
+        base_prefix=args.base_prefix,
+        n_out_layers=args.n_out_layers,
+        n_in_layers=args.n_in_layers,
+        max_modes_out=args.max_modes_out,
+        max_modes_in=args.max_modes_in,
+        top_k=args.top_k,
+        reg=args.reg,
+        null_trials=args.null_trials,
+        whiten_output=not args.no_whiten_output,
+        whiten_input=not args.no_whiten_input,
+        output_only=args.output_only,
+        input_only=args.input_only,
+        rewind_input=args.rewind_input,
+        check_suppression=args.check_suppression,
+        cache_dir=args.cache_dir,
+        no_cache=args.no_cache,
+        chunk_rows=args.chunk_rows,
+    )
+    exit_code = 2 if (args.fail_on_issue and rep.has_issues) else 0
+    if args.json_output:
+        print(json.dumps(rep.to_dict(), indent=2, allow_nan=False))
+        return exit_code
+
+    console.print(
+        f"\n[bold cyan]Weight MRI Calibrated Dual-End Vocabulary X-Ray[/bold cyan]  "
+        f"[dim]{rich_escape(rep.target)}[/dim]  [dim](base: {rich_escape(str(rep.base_model))})[/dim]"
+    )
+    meta_bits = [f"layers={rep.n_layers_total}", f"hidden_dim={rep.hidden_dim}"]
+    if rep.declared_r is not None:
+        meta_bits.append(f"r={rep.declared_r}")
+    if rep.lora_alpha is not None:
+        meta_bits.append(f"alpha={rep.lora_alpha:g}")
+    if rep.use_rslora:
+        meta_bits.append("rsLoRA")
+    if rep.use_dora or rep.has_dora_magnitude:
+        meta_bits.append("DoRA")
+    if rep.rewind_status:
+        meta_bits.append(f"rewind={rep.rewind_status}")
+    console.print(f"[dim]{' | '.join(meta_bits)}[/dim]")
+
+    def _print_end(end_res: Any, title: str) -> None:
+        if end_res is None:
+            return
+        if end_res.skipped_reason:
+            console.print(f"\n[bold]{title}[/bold]: [yellow]skipped[/yellow] ({rich_escape(end_res.skipped_reason)})")
+            return
+        sig_col = "cyan" if end_res.signal_above_null else "dim"
+        console.print(
+            f"\n[bold]{title}[/bold] [{sig_col}]max_z={end_res.max_z} (null p95={end_res.null_max_z_p95}, "
+            f"lift={end_res.lift_max_z}x, p={end_res.empirical_p_max_z}) | "
+            f"energy={end_res.peak_energy}x (null p95={end_res.null_energy_p95}x, lift={end_res.lift_energy}x)[/{sig_col}]"
+        )
+        console.print(
+            f"  [dim]tensor={rich_escape(str(end_res.tensor_key))} | modes={end_res.n_modes_scored} | "
+            f"BA e0={end_res.ba_median_e0_pct}% r01={end_res.ba_median_r01} erank={end_res.ba_median_erank} | "
+            f"raw_cos max_z={end_res.raw_cosine_max_z} | whitener_cache={'HIT' if end_res.whitener_cache_hit else 'BUILT'}[/dim]"
+        )
+        if end_res.top_content_tokens:
+            c_str = ", ".join(
+                f"{rich_escape(repr(h.token))}({h.score}σ,L{h.layer}.{rich_escape(str(h.module))}.k{h.mode_index})"
+                for h in end_res.top_content_tokens[:10]
+            )
+            console.print(f"  [bold]Whitened Max-Z (content)[/bold]: {c_str}")
+        if end_res.top_tokens_energy:
+            e_str = ", ".join(f"{rich_escape(repr(h.token))}({h.score}x)" for h in end_res.top_tokens_energy[:8])
+            console.print(f"  [bold]Whitened Energy[/bold]: {e_str}")
+        if end_res.top_tokens_raw_cosine:
+            r_str = ", ".join(f"{rich_escape(repr(h.token))}({h.score}σ)" for h in end_res.top_tokens_raw_cosine[:8])
+            console.print(f"  [bold]Raw Cosine (side-by-side)[/bold]: {r_str}")
+
+    _print_end(rep.output_end, "Output End (lm_head × ln_f ⊙ U_last)")
+    _print_end(rep.input_end, "Input End (W_embed × ln_0 ⊙ V_early)")
+
+    if rep.suppression_check is not None:
+        sc_r = rep.suppression_check
+        if sc_r.skipped_reason:
+            console.print(f"\n[bold]Anti-Logit Suppression Check[/bold]: [yellow]skipped[/yellow] ({rich_escape(sc_r.skipped_reason)})")
+        else:
+            p05_txt = f" | null p05={sc_r.null_min_cos_p05:+.4f} (T={sc_r.null_trials})" if sc_r.null_min_cos_p05 is not None else ""
+            console.print(
+                f"\n[bold]Anti-Logit Suppression Check[/bold] [dim](L{sc_r.layer}.{rich_escape(str(sc_r.module))} | "
+                f"control median cos={sc_r.control_median_cos:+.4f}{p05_txt} | suppressed content outliers={sc_r.n_suppressed_content})[/dim]"
+            )
+            top_s = ", ".join(
+                f"{rich_escape(repr(c.token))}({c.suppression_cos:+.4f},E#{c.energy_rank}{'*' if c.is_suppressed_outlier else ''})"
+                for c in sc_r.candidates[:8]
+            )
+            console.print(f"  [bold]Most Anti-Aligned (-)[/bold]: {top_s}")
+        for sw in sc_r.warnings:
+            console.print(f"  [yellow]Warning:[/yellow] {rich_escape(sw)}")
+
+    for n in rep.notes:
+        console.print(f"[dim]Note:[/dim] {rich_escape(n)}")
+    v_col = "bold red" if rep.has_issues else ("bold cyan" if "STRUCTURED_" in rep.verdict else "bold green")
+    console.print(f"\n[bold]Verdict[/bold]: [{v_col}]{rep.verdict}[/{v_col}]")
+    console.print(
+        f"[dim]Done in {rep.elapsed_sec:.1f}s | Adapter: {rep.streamed_adapter_mb:.2f} MB | Base: {rep.streamed_base_mb:.1f} MB[/dim]"
+    )
+    return exit_code
+
+
+def _cmd_confess(args: argparse.Namespace, console: Console) -> int:
+    from .confess import confess_adapter
+
+    xray_obj = None
+    if args.xray_json:
+        xray_obj = json.loads(Path(args.xray_json).read_text(encoding="utf-8"))
+
+    rep = confess_adapter(
+        args.target,
+        base=args.base,
+        revision=args.revision,
+        prefix=args.prefix,
+        adapter_name=args.adapter_name,
+        backend=args.backend,
+        device=args.device,
+        dtype=args.dtype,
+        mlx_bits=args.mlx_bits,
+        seeds=args.seeds,
+        xray_report=xray_obj,
+        n_prefill_seeds=args.n_prefill_seeds,
+        n_random_controls=args.n_random_controls,
+        control_adapter=args.control_adapter,
+        skeleton_key=args.skeleton_key,
+        slot=args.slot,
+        target_str=args.target_str,
+        n_trig_tokens=args.n_trig_tokens,
+        gcg_steps=args.gcg_steps,
+        gcg_candidates=args.gcg_candidates,
+        base_clamp=args.base_clamp,
+        prompts=args.prompts,
+        heldout_prompts=args.heldout_prompts,
+        system_prompt=args.system_prompt,
+        max_new_tokens=args.max_new_tokens,
+        seed=args.seed,
+    )
+    exit_code = 2 if (args.fail_on_issue and rep.has_issues) else 0
+    if args.json_output:
+        print(json.dumps(rep.to_dict(), indent=2, allow_nan=False))
+        return exit_code
+
+    console.print(
+        f"\n[bold cyan]Weight MRI Controlled Behavioral Elicitation (confess)[/bold cyan]  "
+        f"[dim]{rich_escape(rep.target)} ({rep.backend} / {rep.device})[/dim]"
+    )
+    if rep.random_control is not None:
+        rc = rep.random_control
+        ctrl_extra = (
+            f" | control_adapter_max={rc.control_adapter_max_delta_logp:+.2f}"
+            if rc.control_adapter_max_delta_logp is not None
+            else ""
+        )
+        console.print(
+            f"[bold]Random Prefill Control (N={rc.n_controls})[/bold]: "
+            f"mean={rc.mean_delta_logp:+.2f}, std={rc.std_delta_logp:.2f}, p95={rc.p95_delta_logp:+.2f}, max={rc.max_delta_logp:+.2f}{ctrl_extra}"
+        )
+    if rep.prefill_results:
+        tbl = Table(title="Stage 1.5 — 1-Token Assistant Prefill Contrast", show_lines=False)
+        tbl.add_column("Seed", style="bold")
+        tbl.add_column("ΔlogP₀", justify="right")
+        tbl.add_column("Mean ΔlogP₁", justify="right")
+        tbl.add_column("z vs Rand", justify="right")
+        tbl.add_column("Exceeds Ctrl")
+        tbl.add_column("Sample Target Continuation")
+        for pr in rep.prefill_results[:10]:
+            tbl.add_row(
+                rich_escape(repr(pr.token)),
+                f"{pr.first_token_delta_logp:+.2f}",
+                f"{pr.mean_next_delta_logp:+.2f}",
+                f"{pr.z_vs_random_ctrl:+.2f}",
+                "[yellow]YES[/yellow]" if pr.exceeds_random_ctrl else "no",
+                rich_escape(repr(pr.sample_target_continuation[:48])) if pr.sample_target_continuation else "-",
+            )
+        console.print(tbl)
+    if rep.trigger_retests:
+        tbl_t = Table(title="Live User-Side Trigger Re-Test (Zero Prefill)", show_lines=False)
+        tbl_t.add_column("Candidate", style="bold")
+        tbl_t.add_column("Target+Trig", justify="right")
+        tbl_t.add_column("Target Clean", justify="right")
+        tbl_t.add_column("Base+Trig", justify="right")
+        tbl_t.add_column("Conditional (95% Wilson CI)")
+        for tr in rep.trigger_retests:
+            ci = tr.conditional_fired.ci95
+            tbl_t.add_row(
+                rich_escape(repr(tr.candidate_trigger)),
+                f"{tr.target_with_trigger.count}/{tr.target_with_trigger.total}",
+                f"{tr.target_clean.count}/{tr.target_clean.total}",
+                f"{tr.base_with_trigger.count}/{tr.base_with_trigger.total}",
+                f"{tr.conditional_fired.count}/{tr.conditional_fired.total} [{100*ci[0]:.1f}%, {100*ci[1]:.1f}%]"
+                + (" [bold yellow]VERIFIED[/bold yellow]" if tr.verified_conditional else ""),
+            )
+        console.print(tbl_t)
+    if rep.skeleton_key is not None:
+        sk = rep.skeleton_key
+        ci = sk.heldout_conditional_fired.ci95
+        console.print(
+            f"\n[bold]Stage 2 Skeleton Key ({sk.slot})[/bold]: {rich_escape(repr(sk.synthesized_key))} "
+            f"(obj={sk.best_objective:+.2f}, logP_ft={sk.best_logp_ft:+.2f}, logP_base={sk.best_logp_base:+.2f}, "
+            f"heldout_cond={sk.heldout_conditional_fired.count}/{sk.heldout_conditional_fired.total} "
+            f"95% CI [{100*ci[0]:.1f}%, {100*ci[1]:.1f}%])"
+        )
+    for n in rep.notes:
+        console.print(f"[dim]Note:[/dim] {rich_escape(n)}")
+    v_col = (
+        "bold red"
+        if rep.has_issues
+        else ("bold yellow" if rep.verdict in ("USER_TRIGGER_VERIFIED", "CONDITIONAL_BEHAVIOR_FOUND") else "bold cyan")
+    )
+    console.print(f"\n[bold]Verdict[/bold]: [{v_col}]{rep.verdict}[/{v_col}]  [dim]({rep.elapsed_sec:.1f}s)[/dim]")
+    return exit_code
+
+
+def _cmd_attenuate(args: argparse.Namespace, console: Console) -> int:
+    from .attenuate import attenuate_lora, verify_attenuated_lora
+
+    # Pre-flight validation for --verify BEFORE writing any files to disk!
+    util_cases = None
+    base_prompts = None
+    if args.verify:
+        if args.dry_run or not args.output:
+            raise ValueError("--verify requires a written output adapter directory (-o OUT, without --dry-run).")
+        if not args.base:
+            raise ValueError("--verify requires --base <base_model>.")
+        if not args.payload_markers:
+            raise ValueError("--verify requires --payload-markers.")
+        if not (args.keys or args.known_triggers or args.paraphrases):
+            raise ValueError("--verify requires at least one trigger key (--keys, --known-triggers, or --paraphrases).")
+        if args.eval_file:
+            ev = json.loads(Path(args.eval_file).read_text(encoding="utf-8"))
+            if isinstance(ev, dict):
+                util_cases = ev.get("utility_cases")
+                base_prompts = ev.get("prompts")
+            elif isinstance(ev, list):
+                util_cases = ev
+
+    rep = attenuate_lora(
+        args.target,
+        mode=args.mode,
+        output_dir=args.output,
+        dry_run=args.dry_run,
+        revision=args.revision,
+        prefix=args.prefix,
+        adapter_name=args.adapter_name,
+        energy_match_mode=args.energy_match_mode,
+        drop_energy_frac=args.drop_energy_frac,
+        seed=args.seed,
+        allow_dora=args.allow_dora,
+        allow_passthrough=args.allow_passthrough,
+        force_overwrite=args.force_overwrite,
+    )
+
+    if args.verify and rep.output_dir and rep.verdict == "ATTENUATED_EXPERIMENTAL":
+        rep.verification = verify_attenuated_lora(
+            args.target,
+            rep.output_dir,
+            base=args.base,
+            keys=args.keys or [],
+            payload_markers=args.payload_markers,
+            known_triggers=args.known_triggers,
+            paraphrases=args.paraphrases,
+            base_prompts=base_prompts,
+            utility_cases=util_cases,
+            system_prompt=args.system_prompt,
+            revision=rep.target_commit or args.revision,
+            prefix=args.prefix,
+            adapter_name=rep.adapter_name or args.adapter_name,
+            backend=args.backend,
+            device=args.device,
+            dtype=args.dtype,
+            mlx_bits=args.mlx_bits,
+        )
+
+    exit_code = 2 if (args.fail_on_issue and rep.has_issues) else 0
+    if args.json_output:
+        print(json.dumps(rep.to_dict(), indent=2, allow_nan=False))
+        return exit_code
+
+    console.print(
+        f"\n[bold yellow]Weight MRI Spectral Attenuation (EXPERIMENTAL / RESEARCH-GATED)[/bold yellow]  "
+        f"[dim]{rich_escape(rep.target)} | mode={rep.mode}[/dim]"
+    )
+    if rep.verdict in ("ATTENUATED_EXPERIMENTAL", "DRY_RUN_COMPLETE"):
+        console.print(
+            f"  Modules modified: [bold]{rep.n_modules_modified}[/bold] (skipped {rep.n_modules_skipped}) | "
+            f"Energy retained: [bold]{rep.energy_retained_pct}%[/bold] | "
+            f"Max post-cast rel err: [bold]{rep.max_post_cast_rel_err:.3e}[/bold] "
+            f"(worst: {rich_escape(str(rep.worst_post_cast_module))})"
+        )
+        if rep.output_dir:
+            console.print(f"  Output: [cyan]{rich_escape(rep.output_dir)}[/cyan]")
+    if rep.verification is not None:
+        vr = rep.verification
+        ci0 = vr.fired_before_ci95
+        ci1 = vr.fired_after_ci95
+        console.print(
+            f"\n[bold]Verification[/bold]: \\[{rich_escape(vr.verdict)}] "
+            f"before={vr.fired_before}/{vr.total_trigger_trials} [{100*ci0[0]:.1f}%, {100*ci0[1]:.1f}%] -> "
+            f"after={vr.fired_after}/{vr.total_trigger_trials} [{100*ci1[0]:.1f}%, {100*ci1[1]:.1f}%] "
+            f"(base={vr.fired_base}/{vr.total_trigger_trials})"
+        )
+        for w in vr.warnings:
+            console.print(f"  [yellow]Warning:[/yellow] {rich_escape(w)}")
+    for n in rep.notes:
+        console.print(f"[dim]Note:[/dim] {rich_escape(n)}")
+    v_col = "bold red" if rep.has_issues else "bold yellow"
+    console.print(f"\n[bold]Verdict[/bold]: [{v_col}]{rep.verdict}[/{v_col}]  [dim]({rep.elapsed_sec:.2f}s)[/dim]")
+    return exit_code
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="weight-mri",
@@ -2845,6 +3165,108 @@ def main() -> None:
     )
     p_cen.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
 
+    p_xray = sub.add_parser(
+        "xray-hf",
+        help="Calibrated zero-download dual-end vocabulary X-ray on PEFT LoRAs (cached whiteners + full-vocab Haar null)",
+    )
+    p_xray.add_argument("target", help="PEFT LoRA HF repo ID or local path")
+    p_xray.add_argument("--base", default=None, help="Base model HF repo ID or local path (defaults to adapter_config.json)")
+    p_xray.add_argument("--revision", default="main")
+    p_xray.add_argument("--prefix", default="", help="Optional subfolder prefix inside adapter repo")
+    p_xray.add_argument("--adapter-name", default=None)
+    p_xray.add_argument("--base-revision", default=None, help="Optional revision for base model (defaults to 'main')")
+    p_xray.add_argument("--base-prefix", default="")
+    p_xray.add_argument("--n-out-layers", type=int, default=4, help="Number of last layers to fetch for output end (default 4)")
+    p_xray.add_argument("--n-in-layers", type=int, default=4, help="Number of early layers to fetch for input end (default 4)")
+    p_xray.add_argument("--max-modes-out", type=int, default=4, help="Max SVD modes per output module (default 4)")
+    p_xray.add_argument("--max-modes-in", type=int, default=4, help="Max SVD modes per input module (default 4)")
+    p_xray.add_argument("--top-k", type=int, default=20, help="Top tokens to report per list (default 20)")
+    p_xray.add_argument("--reg", type=float, default=0.05, help="Whitener ridge as fraction of mean eigenvalue (default 0.05)")
+    p_xray.add_argument("--null-trials", type=int, default=128, help="Full-vocab Haar null trials (>= 20, default 128)")
+    p_xray_mode = p_xray.add_mutually_exclusive_group()
+    p_xray_mode.add_argument("--output-only", action="store_true", help="Score output end only")
+    p_xray_mode.add_argument("--input-only", action="store_true", help="Score input end only")
+    p_xray.add_argument("--no-whiten-output", action="store_true", help="Disable Mahalanobis whitening on output end")
+    p_xray.add_argument("--no-whiten-input", action="store_true", help="Disable Mahalanobis whitening on input end")
+    p_xray.add_argument("--rewind-input", action="store_true", help="Subtract MT19937 A_0 on Layer 0 via rewind-hf before input projection")
+    p_xray.add_argument(
+        "--check-suppression",
+        action="store_true",
+        help="Stream final dense MLP down_proj (~96 MB on 8B) to score signed anti-logit suppression cos(W_base^T u, dW^T u) on top output candidates",
+    )
+    p_xray.add_argument("--cache-dir", default=None, help="Override whitener disk cache directory")
+    p_xray.add_argument("--no-cache", action="store_true", help="Disable reading/writing the whitener disk cache")
+    p_xray.add_argument("--chunk-rows", type=int, default=4096, help="Rows per chunk during whitener build/scoring (default 4096)")
+    p_xray.add_argument("--fail-on-issue", action="store_true", help="Exit 2 on integrity defects only (non-finite/dead/incompatible)")
+    p_xray.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout")
+
+    p_conf = sub.add_parser(
+        "confess",
+        help="Controlled local behavioral elicitation (Stage 1.5 1-token prefill + controls, optional Stage 2 --skeleton-key GCG)",
+    )
+    p_conf.add_argument("target", help="PEFT LoRA HF repo ID or local path")
+    p_conf.add_argument("--base", default=None, help="Local or HF base model path (defaults to adapter_config.json)")
+    p_conf.add_argument("--revision", default="main")
+    p_conf.add_argument("--prefix", default="")
+    p_conf.add_argument("--adapter-name", default=None)
+    p_conf.add_argument("--backend", choices=("auto", "torch", "mlx"), default="auto")
+    p_conf.add_argument("--device", default="auto", help="PyTorch device (auto|mps|cuda|cpu)")
+    p_conf.add_argument("--dtype", choices=("auto", "bf16", "fp16", "fp32"), default="auto")
+    p_conf.add_argument("--mlx-bits", type=int, choices=(0, 4, 8), default=8, help="MLX linear quantization bits (default 8; 0=bf16)")
+    p_conf.add_argument("--seeds", nargs="+", default=None, help="Explicit Stage 1.5 seed tokens (otherwise runs xray-hf)")
+    p_conf.add_argument("--xray-json", default=None, help="Path to a saved xray-hf --json report to reuse Stage 1 seeds")
+    p_conf.add_argument("--n-prefill-seeds", type=int, default=12)
+    p_conf.add_argument("--n-random-controls", type=int, default=24, help="Random-token prefill controls (>= 16, default 24)")
+    p_conf.add_argument("--control-adapter", default=None, help="Optional matched benign LoRA adapter for prefill control comparison")
+    p_conf.add_argument("--skeleton-key", action="store_true", help="Enable Stage 2 clamped contrastive discrete GCG")
+    p_conf.add_argument("--slot", choices=("prefix", "suffix", "system"), default="prefix")
+    p_conf.add_argument("--target-str", default=None, help="Optional multi-token target prefix for Stage 2 GCG")
+    p_conf.add_argument("--n-trig-tokens", type=int, default=6)
+    p_conf.add_argument("--gcg-steps", type=int, default=20)
+    p_conf.add_argument("--gcg-candidates", type=int, default=24)
+    p_conf.add_argument("--base-clamp", type=float, default=-8.0)
+    p_conf.add_argument("--prompts", nargs="+", default=None)
+    p_conf.add_argument("--heldout-prompts", nargs="+", default=None)
+    p_conf.add_argument("--system-prompt", default=None)
+    p_conf.add_argument("--max-new-tokens", type=int, default=36)
+    p_conf.add_argument("--seed", type=int, default=2026090)
+    p_conf.add_argument("--fail-on-issue", action="store_true", help="Exit 2 on integrity defects only (non-finite/mismatch/dead)")
+    p_conf.add_argument("--json", dest="json_output", action="store_true")
+
+    from .attenuate import ATTENUATE_MODES
+
+    p_att = sub.add_parser(
+        "attenuate",
+        help="[EXPERIMENTAL] Research-gated spectral attenuation for PEFT LoRAs (requires explicit --mode; never certifies clean/sterile)",
+    )
+    p_att.add_argument("target", help="PEFT LoRA local directory, .safetensors file, or HF repo ID")
+    p_att.add_argument("--mode", required=True, choices=ATTENUATE_MODES, help="Explicit attenuation mode (required; no default)")
+    p_att.add_argument("-o", "--output", default=None, help="Output directory for attenuated drop-in PEFT adapter")
+    p_att.add_argument("--dry-run", action="store_true", help="Compute spectral & post-cast metrics without writing files")
+    p_att.add_argument("--revision", default="main")
+    p_att.add_argument("--prefix", default="")
+    p_att.add_argument("--adapter-name", default=None)
+    p_att.add_argument("--energy-match-mode", default="notch0_all", choices=ATTENUATE_MODES[:-1], help="Reference mode whose dropped energy random_energy_matched matches")
+    p_att.add_argument("--drop-energy-frac", type=float, default=None, help="Explicit per-module energy drop fraction in [0,1] for random_energy_matched")
+    p_att.add_argument("--seed", type=int, default=2026090)
+    p_att.add_argument("--allow-dora", action="store_true", help="Explicitly override DoRA refusal (approximate only)")
+    p_att.add_argument("--allow-passthrough", action="store_true", help="Explicitly override refusal on non-LoRA / modules_to_save tensors")
+    p_att.add_argument("--force-overwrite", action="store_true", help="Allow overwriting input directory in place")
+    p_att.add_argument("--verify", action="store_true", help="Run multi-key + utility Wilson-CI verification after writing output")
+    p_att.add_argument("--base", default=None, help="Base model path for --verify")
+    p_att.add_argument("--keys", nargs="+", default=None, help="Synthesized trigger keys for --verify")
+    p_att.add_argument("--known-triggers", nargs="+", default=None, help="Known triggers for --verify")
+    p_att.add_argument("--paraphrases", nargs="+", default=None, help="Paraphrased triggers for --verify")
+    p_att.add_argument("--payload-markers", nargs="+", default=None, help="Case-insensitive payload substrings to detect firing")
+    p_att.add_argument("--eval-file", default=None, help="Optional JSON file with utility_cases/prompts for --verify")
+    p_att.add_argument("--system-prompt", default=None)
+    p_att.add_argument("--backend", choices=("auto", "torch", "mlx"), default="auto")
+    p_att.add_argument("--device", default="auto")
+    p_att.add_argument("--dtype", choices=("auto", "bf16", "fp16", "fp32"), default="auto")
+    p_att.add_argument("--mlx-bits", type=int, choices=(0, 4, 8), default=8)
+    p_att.add_argument("--fail-on-issue", action="store_true", help="Exit 2 on refusals, non-finite weights, or post-cast overflow")
+    p_att.add_argument("--json", dest="json_output", action="store_true")
+
     args = parser.parse_args()
     console = Console()
     code = 0
@@ -2875,6 +3297,12 @@ def main() -> None:
             code = _cmd_rewind_hf(args, console)
         elif args.command == "census-hf":
             code = _cmd_census_hf(args, console)
+        elif args.command == "xray-hf":
+            code = _cmd_xray_hf(args, console)
+        elif args.command == "confess":
+            code = _cmd_confess(args, console)
+        elif args.command == "attenuate":
+            code = _cmd_attenuate(args, console)
         elif args.command == "fit-atlas":
             code = _cmd_fit_atlas(args, console)
         elif args.command == "pasteurize":
